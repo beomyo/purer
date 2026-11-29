@@ -6,7 +6,11 @@ import json
 from pathlib import Path
 
 from .console import bold, cyan, dim, hr
-from .constants import DEFAULT_MIN_VIDEO_SECONDS, DEFAULT_SPRITE_WIDTH
+from .constants import (
+    DEFAULT_COMPRESS_QUALITY,
+    DEFAULT_MIN_VIDEO_SECONDS,
+    DEFAULT_SPRITE_WIDTH,
+)
 from .urls import display_url, is_under, same_location
 
 # ---------------------------------------------------------------------------
@@ -121,6 +125,8 @@ def print_run_summary(
     sprite_width: int = DEFAULT_SPRITE_WIDTH,
     sprite_min_duration: float = 0.0,
     min_video_seconds: float = DEFAULT_MIN_VIDEO_SECONDS,
+    compress_quality: int = DEFAULT_COMPRESS_QUALITY,
+    compress_enabled: bool = False,
 ) -> None:
     print()
     hr("═")
@@ -150,6 +156,12 @@ def print_run_summary(
             f"{pace_note}"
         )
     print(f"  {dim('参数')}      {params}")
+    compress_note = (
+        f"caesiumclt q{compress_quality}（上传前再压一次）"
+        if compress_enabled
+        else "关闭"
+    )
+    print(f"  {dim('压缩')}      {compress_note}")
     hr("═")
     print()
 

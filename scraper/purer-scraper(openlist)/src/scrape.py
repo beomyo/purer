@@ -11,7 +11,7 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
-from . import durations, runtime
+from . import compress, durations, runtime
 from .aviwindow import (
     AviCodecUnsupported,
     AviWindowUnavailable,
@@ -577,6 +577,7 @@ def scrape_one(
             )
             raise exc from fallback_error
         log(f"  {video.name}：局部窗口取帧成功（用时 {time.monotonic() - started:.1f}s）")
+    jpeg = compress.optimize_jpeg(jpeg)
     filename = cache_base_name(video.name, duration) + ".jpg"
     file_url = normalize_folder(mirror_dir) + quote_name(filename)
     if task is not None:
@@ -807,6 +808,7 @@ def backfill_thumbnail_from_sprite(
     try:
         sheet = retry(f"下载雪碧图 {label}", retries, download)
         data = sprite_last_cell(ffmpeg, sheet, grid[0], grid[1], width)
+        data = compress.optimize_jpeg(data)
         retry(f"上传缩略图 {label}", retries, lambda: upload(data))
     except Exception as exc:  # noqa: BLE001 - 补缩略图是顺手的事，失败不能中断扫描
         log(f"  {label}：从雪碧图补缩略图失败（{exc}），下次运行再试")
@@ -1190,6 +1192,8 @@ def scrape_one_sprite(
         exc.context.setdefault("rows", rows)
         exc.context.setdefault("cell_width", cell_width)
         raise
+    sprite_before = len(sprite)
+    sprite = compress.optimize_jpeg(sprite)
     filename = sprite_filename(video.name, duration, cols, rows)
     file_url = normalize_folder(mirror_dir) + quote_name(filename)
     if task is not None:
@@ -1210,7 +1214,10 @@ def scrape_one_sprite(
             ) from exc
 
     retry(f"上传 {filename}", retries, upload)
-    log(f"  {video.name}：雪碧图完成（{len(sprite) // 1024}KB）")
+    saved_note = (
+        f"，压缩前 {sprite_before // 1024}KB" if len(sprite) < sprite_before else ""
+    )
+    log(f"  {video.name}：雪碧图完成（{len(sprite) // 1024}KB{saved_note}）")
 
     # 同时写一张普通缩略图：取雪碧图最后一帧，省得用户再跑一遍缩略图模式。
     # 目标路径已有缩略图时不覆盖；失败也不影响雪碧图本身，下次运行会自动补上。
@@ -1239,6 +1246,7 @@ def scrape_one_sprite(
             if target_width != cell_width:
                 # 单格是按 --sprite-width 抽的；缩略图要跟 --width 一致时再缩一次
                 thumb_frame = scale_thumbnail(ffmpeg, thumb_frame, target_width)
+            thumb_frame = compress.optimize_jpeg(thumb_frame)
             retry(f"上传 {thumb_name}", retries, lambda: upload_thumb(thumb_frame))
             log(
                 f"  {video.name}：缩略图完成（取雪碧图最后一帧，"

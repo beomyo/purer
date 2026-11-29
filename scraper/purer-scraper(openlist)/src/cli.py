@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import runtime
+from . import compress, runtime
 from .browse import browse_folder
 from .cache import shorten
 from .console import (
@@ -27,6 +27,7 @@ from .console import (
 )
 from .constants import (
     CONFIG_VERSION,
+    DEFAULT_COMPRESS_QUALITY,
     DEFAULT_JOBS,
     DEFAULT_MIN_VIDEO_SECONDS,
     DEFAULT_PERCENT,
@@ -193,6 +194,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-log", action="store_true", help="不写日志文件")
     parser.add_argument("--ffmpeg", help="ffmpeg 可执行文件路径")
     parser.add_argument("--ffprobe", help="ffprobe 可执行文件路径")
+    parser.add_argument(
+        "--no-compress", action="store_true",
+        help="关闭上传前的 caesiumclt 压缩（默认对缩略图和雪碧图再压一次）",
+    )
+    parser.add_argument(
+        "--compress-quality", type=int, default=None,
+        help=(
+            f"caesiumclt 压缩质量 1–100，默认 {DEFAULT_COMPRESS_QUALITY}"
+            "（也可写在配置 JSON 的 compress_quality）"
+        ),
+    )
+    parser.add_argument(
+        "--caesium",
+        help=(
+            "caesiumclt 可执行文件路径；默认查找 tools/caesiumclt/ 与 PATH，"
+            "也可写在配置 JSON 的 caesium"
+        ),
+    )
     parser.add_argument("--version", action="version", version=f"Purer 桌面刮削器 {VERSION}")
     return parser.parse_args(argv)
 
@@ -319,6 +338,15 @@ def main(argv: list[str] | None = None) -> int:
         print("--fallback-seconds 不能为负数。")
         runtime.run_summary = "参数无效：fallback-seconds"
         return 2
+    compress_quality = (
+        args.compress_quality
+        if args.compress_quality is not None
+        else config_number(config, "compress_quality", DEFAULT_COMPRESS_QUALITY, int)
+    )
+    if not 1 <= compress_quality <= 100:
+        print("--compress-quality 必须在 1–100 之间。")
+        runtime.run_summary = "参数无效：compress-quality"
+        return 2
 
     print()
     print(f"  {bold(cyan('Purer 桌面端缩略图刮削器'))}  {dim('v' + VERSION)}")
@@ -394,6 +422,19 @@ def main(argv: list[str] | None = None) -> int:
         print(exc)
         runtime.run_summary = "找不到 ffmpeg/ffprobe"
         return 2
+
+    try:
+        caesium_tool = compress.configure(
+            args.caesium or config_text(config, "caesium"),
+            compress_quality,
+            enabled=not args.no_compress,
+        )
+    except FileNotFoundError as exc:
+        print(exc)
+        runtime.run_summary = "找不到 caesiumclt"
+        return 2
+    if caesium_tool:
+        log(f"上传前压缩：caesiumclt 质量 {compress_quality}（{caesium_tool}）")
 
     source_token_bytes = base64.b64encode(f"{user}:{password}".encode("utf-8")) if (user or password) else None
     source_token = source_token_bytes.decode("ascii") if source_token_bytes else None
@@ -523,6 +564,7 @@ def main(argv: list[str] | None = None) -> int:
             server, cache_server, cache_folder, source_folder,
             percent, rate, width, jobs, mode, sprite_grid, sprite_width,
             sprite_min_duration, min_video_seconds,
+            compress_quality=compress_quality, compress_enabled=bool(caesium_tool),
         )
         try:
             choice = input("按 Enter 开始刮削，输入 m 重新选择文件夹：").strip().lower()
@@ -546,12 +588,14 @@ def main(argv: list[str] | None = None) -> int:
                 server, cache_server, cache_folder, source_folder,
                 percent, rate, width, jobs, mode, sprite_grid, sprite_width,
                 sprite_min_duration, min_video_seconds,
+                compress_quality=compress_quality, compress_enabled=bool(caesium_tool),
             )
     else:
         print_run_summary(
             server, cache_server, cache_folder, source_folder,
             percent, rate, width, jobs, mode, sprite_grid, sprite_width,
             sprite_min_duration, min_video_seconds,
+            compress_quality=compress_quality, compress_enabled=bool(caesium_tool),
         )
 
     # 缓存根目录可能还没创建：逐级建好（WebDAV 的 MKCOL 不会自动建父目录）
@@ -563,35 +607,36 @@ def main(argv: list[str] | None = None) -> int:
             runtime.run_summary = "无法创建缓存根目录"
             return 2
 
-    save_config(
-        config_path,
-        {
-            "config_version": CONFIG_VERSION,
-            "server": server,
-            "user": user,
-            "cache_server": cache_server,
-            "cache_user": cache_user,
-            "cache_folder": cache_folder,
-            "source_folder": source_folder,
-            "percent": percent,
-            "rate": rate,
-            "width": width,
-            "jobs": jobs,
-            "mode": mode,
-            "sprite_grid": f"{sprite_grid[0]}x{sprite_grid[1]}",
-            "sprite_width": sprite_width,
-            "sprite_min_duration": sprite_min_duration,
-            "min_video_seconds": min_video_seconds,
-            "sprite_index": sprite_index,
-            "sprite_window": sprite_window,
-            "unsupported_codecs": sorted(unsupported_codecs),
-            "probe_timeout": probe_timeout,
-            "extract_timeout": extract_timeout,
-            "stall_timeout": stall_timeout,
-            "password": password,
-            "cache_password": cache_password,
-        },
-    )
+    saved_config = {
+        "config_version": CONFIG_VERSION,
+        "server": server,
+        "user": user,
+        "cache_server": cache_server,
+        "cache_user": cache_user,
+        "cache_folder": cache_folder,
+        "source_folder": source_folder,
+        "percent": percent,
+        "rate": rate,
+        "width": width,
+        "jobs": jobs,
+        "mode": mode,
+        "sprite_grid": f"{sprite_grid[0]}x{sprite_grid[1]}",
+        "sprite_width": sprite_width,
+        "sprite_min_duration": sprite_min_duration,
+        "min_video_seconds": min_video_seconds,
+        "sprite_index": sprite_index,
+        "sprite_window": sprite_window,
+        "unsupported_codecs": sorted(unsupported_codecs),
+        "probe_timeout": probe_timeout,
+        "extract_timeout": extract_timeout,
+        "stall_timeout": stall_timeout,
+        "password": password,
+        "cache_password": cache_password,
+        "compress_quality": compress_quality,
+    }
+    if caesium_tool:
+        saved_config["caesium"] = caesium_tool
+    save_config(config_path, saved_config)
 
     try:
         stats = scrape(

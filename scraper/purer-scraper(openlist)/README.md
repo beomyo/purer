@@ -47,6 +47,9 @@
 - 文件名已经以 `HH.MM.SS_` 开头（预处理过的视频）时直接采用文件名里的时长，不再 ffprobe / 读 MP4 索引；雪碧图模式下短片在扫描阶段就能判断并跳过
 - 超大 AVI 自动从 1MB 文件头读取时长，并用 `-use_odml 0` 在靠前位置取帧；不会去读尾部索引或整文件
 - **支持 HLS（`.m3u8`）**：读取播放列表得到时长，只拉取目标时间点附近的分片，同样不下载整个视频
+- **上传前再压缩一次**：缩略图和雪碧图先由 ffmpeg 生成，再用项目自带的
+  `tools/caesiumclt` 压一遍（默认质量 80），缓存文件更小；压缩结果不比原图小时保留原图。
+  `--no-compress` 关闭，`--compress-quality` 调质量；找不到工具时自动跳过，不影响刮削
 - 只用 Python 标准库，不需要 `pip install`
 
 ## 项目结构
@@ -71,7 +74,11 @@ src/                   实现代码
   progress.py          并发任务进度与心跳
   console.py           终端颜色、进度区与日志
   pacing.py            每个视频的最低处理时间（跳过太快时随机补足，规避 115 风控）
+  compress.py          上传前用 caesiumclt 压缩缩略图/雪碧图
   ...（urls/errors/rate/retry/settings/constants/paths/runtime）
+tools/
+  caesiumclt/          caesiumclt.exe（上传前压缩用的命令行工具，随项目一起提供）
+  recompress_cache.py  一次性脚本：把缓存里已有的图片重新压缩后上传
 scraper_config.json    配置（首次运行后生成，含明文密码）
 scraper.log            运行日志（完整）
 scraper_success.log    成功记录（每个生成的缩略图/雪碧图一行，含文件夹与源地址）
@@ -90,6 +97,8 @@ duration_cache.json    视频时长缓存（按 URL + 文件大小，可随时�
 - Python 3.8 或更高版本
 - ffmpeg 与 ffprobe（脚本会自动在 PATH、`D:\Program Files\Environment\ffmpeg\bin`
   等常见位置查找，也可以用 `--ffmpeg` / `--ffprobe` 指定）
+- caesiumclt 压缩工具：已放在 `tools/caesiumclt/caesiumclt.exe`，不需要单独安装；
+  也可以用 `--caesium` 指定路径，或加入 PATH。找不到时只是不压缩，刮削照常进行
 
 ## 支持的视频格式
 
@@ -253,6 +262,40 @@ https://host/dav/cache/media/movies/00.10.00_vid.mp4~5x5.jpg
 - 切换到新格子后，新图上传成功会自动删除同视频的旧格子雪碧图；新图失败时旧图保留。
 - 雪碧图失败不写失败标记，也不读写缩略图的失败记录；下次运行只要还没有雪碧图就会自动重试。
   只有对应模式的文件已存在时才跳过，两种模式互不影响。
+
+## 上传前压缩
+
+缩略图和雪碧图由本地 ffmpeg 以较高画质生成，上传前会再用 caesiumclt
+（`tools/caesiumclt/caesiumclt.exe`，随项目提供）压一遍，缓存文件能再小一截：
+
+- 普通缩略图：抽帧/缩放后压一次再上传；雪碧图顺带写出的缩略图、从旧雪碧图补出的
+  缩略图同样会压缩。
+- 雪碧图：25 帧拼好、且已满足 1MB 上限后再压一次，日志里会写「雪碧图完成（xxKB，压缩前 yyKB）」。
+- 默认质量 **80**（`--compress-quality 1–100`，也可写在配置 JSON 的 `compress_quality`）；
+  每张图都单独起一个 caesiumclt 进程，压缩失败、超时、结果比原图大、结果不是 JPEG
+  时一律**保留原图**，不会让刮削失败。
+- `--no-compress` 本次不压缩；也可以用配置 JSON 的 `caesium` 指定工具路径。
+  找不到 caesiumclt 时启动日志提示一次，之后照常上传未压缩的图片。
+- 已经上传到缓存的旧图片（在加入压缩功能之前生成的）不会被刮削流程改动，用下面的
+  脚本批量处理。
+
+### 重新压缩已有缓存（一次性脚本）
+
+`tools/recompress_cache.py` 会递归列出缓存根下的所有 `.jpg`，下载 → 压缩 → 上传覆盖。
+UC 允许 16 并发，所以默认 `--jobs 16`。建议先 dry-run 看能省多少：
+
+```bat
+python tools\recompress_cache.py --dry-run --limit 50
+python tools\recompress_cache.py
+```
+
+- 读取同一个 `scraper_config.json` 里的缓存地址、账号和密码，也可以用
+  `--cache-server` / `--cache-folder` / `--cache-user` / `--cache-password` 覆盖。
+- 只处理 `.jpg`，不读源视频、不动失败标记；下载或上传失败会重试（`--retries`，默认 2），
+  单张失败不影响其它图片。
+- 只有省下的体积达到 `--min-saving`（默认 3%）才上传覆盖，所以**重复运行不会反复压缩**，
+  已经压过的图片会被跳过。
+- 只替换图片内容，文件名和目录不变，App 照常命中缓存。
 
 ## 无效缩略图清理
 
@@ -427,6 +470,9 @@ python purer_scraper.py --retry-failed
 | `--proxy http://127.0.0.1:7890` | WebDAV 和 ffmpeg 都走指定代理；默认直连，不使用系统代理 |
 | `--insecure` | 忽略 HTTPS 自签名证书错误 |
 | `--ffmpeg PATH` / `--ffprobe PATH` | 手动指定 ffmpeg / ffprobe |
+| `--no-compress` | 关闭上传前的 caesiumclt 压缩（默认开启） |
+| `--compress-quality 80` | caesiumclt 压缩质量 1–100（默认 80，也可写在配置 JSON 的 `compress_quality`） |
+| `--caesium PATH` | 手动指定 caesiumclt 路径（默认 `tools/caesiumclt/` 或 PATH） |
 
 完整的非交互示例：
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-VERSION = "1.17.8"
+VERSION = "1.18.0"
 USER_AGENT = f"PurerDesktopScraper/{VERSION}"
 
 # ---- 失败标记（与 App 的 CloudMediaCache / CloudThumbnailScraper 一致） ----
@@ -84,6 +84,10 @@ DEFAULT_SPRITE_MIN_DURATION = 300.0
 # 1–1.5 倍（默认 4–6 秒）。正常取帧通常远超该值，不会额外等待。
 # 设为 0 表示关闭。
 DEFAULT_MIN_VIDEO_SECONDS = 4.0
+# ---- 上传前压缩（caesiumclt） ----
+# 缩略图/雪碧图由 ffmpeg 以高画质编码，上传前再用 caesiumclt 压一遍，缓存更小。
+# 工具放在项目根目录 tools/caesiumclt/；找不到时自动跳过，不影响刮削。
+DEFAULT_COMPRESS_QUALITY = 80
 MIN_SPRITE_CELL = 64
 MAX_SPRITE_CELL = 640
 MAX_SPRITE_FRAMES = 25          # 列*行 的上限，避免一次取太多帧
