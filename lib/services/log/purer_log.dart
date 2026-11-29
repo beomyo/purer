@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:purer/model/settings/settings.dart';
@@ -68,6 +69,30 @@ class PurerLogRecord {
   String toLine() => '$dateTimeText ${level.key.padRight(5)} [${category.key.padRight(6)}] $message';
 
   static String _two(int value) => value.toString().padLeft(2, '0');
+
+  // reads back a line written by `toLine` (the previous launch's log)
+  static PurerLogRecord? fromLine(String line) {
+    final match = _linePattern.firstMatch(line);
+    if (match == null) return null;
+    try {
+      final time = DateTime(
+        int.parse(match.group(1)!),
+        int.parse(match.group(2)!),
+        int.parse(match.group(3)!),
+        int.parse(match.group(4)!),
+        int.parse(match.group(5)!),
+        int.parse(match.group(6)!),
+        int.parse(match.group(7)!),
+      );
+      final level = PurerLogLevel.values.firstWhere((v) => v.key == match.group(8));
+      final category = PurerLogCategory.values.firstWhere((v) => v.key == match.group(9));
+      return PurerLogRecord(time, level, category, match.group(10) ?? '');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static final _linePattern = RegExp(r'^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})\.(\d{3}) ([A-Z]+) +\[([A-Z]+) *\] ?(.*)$');
 }
 
 // In-memory ring buffer of the operations of the app, with an optional
@@ -78,21 +103,36 @@ class PurerLogRecord {
 // (network requests, thumbnail extraction) without growing memory over time.
 class PurerLog {
   static const int maxRecords = 4000;
+  // how much of the previous launch's log is kept in memory for the log page
+  static const int maxPreviousRecords = 2000;
   // a crash/post-mortem copy, capped so it cannot grow without bound
   static const int maxFileBytes = 2 << 20;
+  // records reach the file quickly: after a native crash (or a kill by the
+  // system) only what was already written survives
+  static const int flushDelayMillis = 1000;
+  static const int urgentFlushDelayMillis = 200;
 
   final List<PurerLogRecord> _records = [];
+  final List<PurerLogRecord> _previousRecords = [];
   final ValueNotifier<int> revision = ValueNotifier(0);
 
   final StringBuffer _pending = StringBuffer();
   Timer? _flushTimer;
   File? _file;
+  File? _previousFile;
   bool _fileUnavailable = false;
+  Future<void>? _persistence;
+  Future<void> _flushChain = Future.value();
 
   bool get enabled => settings.cloudLogEnabled;
 
   // oldest first, so the log page can show the newest at the top
   List<PurerLogRecord> get records => _records;
+
+  // The tail of the log of the launch before this one. A crash is diagnosed
+  // from what was written before it; without this the buffer starts empty and
+  // the evidence is gone after every restart.
+  List<PurerLogRecord> get previousRecords => _previousRecords;
 
   void log(PurerLogLevel level, PurerLogCategory category, String message) {
     if (!enabled) return;
@@ -106,7 +146,17 @@ class PurerLog {
       debugPrint('[${category.key}] ${level.key} $message');
     }
     _pending.writeln(record.toLine());
-    _flushTimer ??= Timer(const Duration(seconds: 3), () {
+    _scheduleFlush(urgent: level == PurerLogLevel.warn || level == PurerLogLevel.error);
+  }
+
+  void _scheduleFlush({bool urgent = false}) {
+    if (urgent) {
+      _flushTimer?.cancel();
+      _flushTimer = null;
+    } else if (_flushTimer != null) {
+      return;
+    }
+    _flushTimer = Timer(Duration(milliseconds: urgent ? urgentFlushDelayMillis : flushDelayMillis), () {
       _flushTimer = null;
       unawaited(_flushToFile());
     });
@@ -122,14 +172,73 @@ class PurerLog {
 
   void error(PurerLogCategory category, String message) => log(PurerLogLevel.error, category, message);
 
-  void clear() {
-    _records.clear();
-    _pending.clear();
-    revision.value++;
-    unawaited(_truncateFile());
+  // Called once at startup, before the first log record: the log of the
+  // previous launch is rotated to `purer.previous.log` and its tail is read
+  // back into memory, so the log page shows both launches.
+  Future<void> initPersistence() => _persistence ??= _initPersistence();
+
+  Future<void> _initPersistence() async {
+    try {
+      await _initPersistenceUnsafe();
+    } catch (_) {
+      _fileUnavailable = true;
+    }
   }
 
-  String exportText() => _records.map((r) => r.toLine()).join('\n');
+  Future<void> _initPersistenceUnsafe() async {
+    final dir = await _logDirectory();
+    if (dir == null) return;
+    final current = File('${dir.path}/purer.log');
+    final previous = File('${dir.path}/purer.previous.log');
+    _file = current;
+    if (!await current.exists()) return;
+    try {
+      if (await previous.exists()) await previous.delete();
+      await current.rename(previous.path);
+    } catch (_) {
+      // rotation failed (storage busy): keep appending to the same file instead
+      // of losing the new records
+      _previousFile = null;
+      return;
+    }
+    _previousFile = previous;
+    try {
+      final lines = const LineSplitter().convert(await previous.readAsString());
+      final start = lines.length > maxPreviousRecords ? lines.length - maxPreviousRecords : 0;
+      for (var i = start; i < lines.length; i++) {
+        final record = PurerLogRecord.fromLine(lines[i]);
+        if (record != null) _previousRecords.add(record);
+      }
+      if (_previousRecords.isNotEmpty) revision.value++;
+    } catch (_) {
+      // the history is a bonus; the current session still logs
+    }
+  }
+
+  void clear() {
+    _records.clear();
+    _previousRecords.clear();
+    _pending.clear();
+    revision.value++;
+    unawaited(_truncateFiles());
+  }
+
+  String exportText() {
+    final buffer = StringBuffer();
+    if (_previousRecords.isNotEmpty) {
+      buffer.writeln('===== 上次启动 =====');
+      for (final record in _previousRecords) {
+        buffer.writeln(record.toLine());
+      }
+    }
+    if (_records.isNotEmpty) {
+      buffer.writeln('===== 本次启动 =====');
+      for (final record in _records) {
+        buffer.writeln(record.toLine());
+      }
+    }
+    return buffer.toString().trimRight();
+  }
 
   Future<File?> exportFile() async {
     final file = await _sureFile();
@@ -142,29 +251,48 @@ class PurerLog {
     }
   }
 
-  // The complete log for the user to save: the on-disk history (which outlives
-  // the in-memory ring buffer, so it also holds what happened before the app
-  // was restarted) plus anything still pending. `header` carries what a
-  // diagnosis needs to identify the app, the device and the current transfers.
+  // The complete log for the user to save: the previous launch, then the
+  // on-disk history of this one plus anything still pending. `header` carries
+  // what a diagnosis needs to identify the app, the device and the current
+  // transfers.
   Future<String> exportCompleteText({String? header}) async {
+    await initPersistence();
     await _flushToFile();
     final buffer = StringBuffer();
     if (header != null && header.trim().isNotEmpty) {
       buffer.writeln(header.trimRight());
       buffer.writeln();
     }
-    var body = '';
-    final file = _file;
+    var wrote = false;
+    final previous = await _readFile(_previousFile, fallback: _previousRecords);
+    if (previous.trim().isNotEmpty) {
+      buffer.writeln('===== 上次启动 =====');
+      buffer.writeln(previous.trimRight());
+      buffer.writeln();
+      wrote = true;
+    }
+    final current = await _readFile(_file, fallback: _records);
+    if (current.trim().isNotEmpty) {
+      buffer.writeln('===== 本次启动 =====');
+      buffer.writeln(current.trimRight());
+      wrote = true;
+    }
+    if (!wrote) buffer.writeln('（无日志记录）');
+    return buffer.toString();
+  }
+
+  Future<String> _readFile(File? file, {required List<PurerLogRecord> fallback}) async {
     if (file != null) {
       try {
-        if (await file.exists()) body = await file.readAsString();
+        if (await file.exists()) {
+          final text = await file.readAsString();
+          if (text.trim().isNotEmpty) return text;
+        }
       } catch (_) {
         // fall back to the in-memory records below
       }
     }
-    if (body.trim().isEmpty) body = exportText();
-    buffer.writeln(body.trimRight());
-    return buffer.toString();
+    return fallback.map((r) => r.toLine()).join('\n');
   }
 
   // hides credentials that may be embedded in a URL (`scheme://user:pass@host`),
@@ -180,61 +308,65 @@ class PurerLog {
     return decodeCloudUrl('${url.substring(0, schemeEnd + 3)}***@${url.substring(at + 1)}');
   }
 
-  Future<File?> _sureFile() async {
-    final existing = _file;
-    if (existing != null) return existing;
-    if (_fileUnavailable) return null;
+  Future<Directory?> _logDirectory() async {
     try {
       final root = await storageService.getExternalCacheDirectory();
       final dir = Directory('$root/logs');
       if (!await dir.exists()) {
         await dir.create(recursive: true);
       }
-      final file = File('${dir.path}/purer.log');
-      _file = file;
-      return file;
+      return dir;
     } catch (_) {
       _fileUnavailable = true;
       return null;
     }
   }
 
-  Future<void> _flushToFile() async {
+  Future<File?> _sureFile() async {
+    if (_fileUnavailable) return null;
+    // always wait for the rotation, even when `_file` is already set: it is
+    // assigned before the previous log is moved, and an append racing a rename
+    // would put this launch's first lines into the previous one
+    await initPersistence();
+    return _fileUnavailable ? null : _file;
+  }
+
+  // Flushes are serialized: a timer, an urgent warning and an export can ask
+  // for one at the same time, and two appends reading the same pending buffer
+  // would duplicate lines or lose them.
+  Future<void> _flushToFile() {
+    final next = _flushChain.then((_) => _flushToFileNow());
+    _flushChain = next.catchError((_) {});
+    return next;
+  }
+
+  Future<void> _flushToFileNow() async {
     if (_pending.isEmpty) return;
     final file = await _sureFile();
-    if (file == null) {
-      _pending.clear();
-      return;
-    }
-    if (file.existsSync()) {
-      try {
-        if ((await file.length()) > maxFileBytes) {
-          // keep the in-memory buffer as the new content, so the file does not
-          // silently lose the recent history that matters for a diagnosis
-          await file.writeAsString(exportText(), flush: true);
-          _pending.clear();
-          return;
-        }
-      } catch (_) {
-        // continue and try to append
-      }
-    }
     final text = _pending.toString();
     _pending.clear();
+    if (file == null) return;
     try {
+      if (await file.exists() && await file.length() > maxFileBytes) {
+        // rewrite with the newest history instead of growing without bound;
+        // the previous launch lives in its own file and is not duplicated here
+        await file.writeAsString(_records.map((r) => r.toLine()).join('\n'), flush: true);
+        return;
+      }
       await file.writeAsString(text, mode: FileMode.append, flush: true);
     } catch (_) {
       _fileUnavailable = true;
     }
   }
 
-  Future<void> _truncateFile() async {
-    final file = _file;
-    if (file == null) return;
-    try {
-      if (await file.exists()) await file.writeAsString('', flush: true);
-    } catch (_) {
-      // ignore
+  Future<void> _truncateFiles() async {
+    for (final file in [_file, _previousFile]) {
+      if (file == null) continue;
+      try {
+        if (await file.exists()) await file.writeAsString('', flush: true);
+      } catch (_) {
+        // ignore
+      }
     }
   }
 }

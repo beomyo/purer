@@ -15,6 +15,10 @@ abstract class PurerVideoControllerFactory {
     required PlaybackStateHandler playbackStateHandler,
     required VideoSettings settings,
     int startMillis = 0,
+    // overrides the configured hardware acceleration for this player (the page
+    // uses it to retry with software decoding when the device cannot start a
+    // hardware decoded stream)
+    VideoHardwareAcceleration? hardwareAccelerationOverride,
   });
 }
 
@@ -154,6 +158,10 @@ abstract class PurerVideoController(
   Future<void> mute(bool muted);
 
   Widget buildPlayerWidget(BuildContext context);
+
+  // A one-line description of the decoder/stream state, for the log when the
+  // first frame never arrives (which is otherwise invisible).
+  Future<String?> describePlaybackState() async => null;
 }
 
 enum PlaybackStatus {
@@ -168,6 +176,16 @@ enum PlaybackStatus {
 class VideoEvent;
 
 class LagEvent extends VideoEvent;
+
+// The player could not open the stream or decode it. `message` is meant for the
+// log, not for the UI. `fatal` means playback cannot continue (a recoverable
+// per-track error is reported too, but must not stop the page).
+class PlaybackErrorEvent extends VideoEvent {
+  final String message;
+  final bool fatal;
+
+  new(this.message, {this.fatal = false});
+}
 
 abstract class PlaybackStateHandler {
   Future<int?> getResumeTime({required int entryId, required BuildContext context});

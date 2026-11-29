@@ -79,7 +79,7 @@ class _CloudLogPageState extends State<CloudLogPage> {
       ),
       body: Builder(
         builder: (context) {
-          final records = _filtered();
+          final entries = _entries();
           return Column(
             children: [
               const _TrafficPanel(),
@@ -87,14 +87,17 @@ class _CloudLogPageState extends State<CloudLogPage> {
               _buildHeader(context),
               const Divider(height: 1),
               Expanded(
-                child: records.isEmpty
+                child: entries.isEmpty
                     ? Center(child: Text(l10n.cloudLogEmpty))
                     : ListView.builder(
                         // newest first: the interesting records are the ones
-                        // that just happened
+                        // that just happened, with the previous launch below
                         reverse: true,
-                        itemCount: records.length,
-                        itemBuilder: (context, index) => _buildRecord(context, records[records.length - 1 - index]),
+                        itemCount: entries.length,
+                        itemBuilder: (context, index) {
+                          final entry = entries[entries.length - 1 - index];
+                          return entry is PurerLogRecord ? _buildRecord(context, entry) : _buildSection(context, entry as _LogSection);
+                        },
                       ),
               ),
             ],
@@ -104,15 +107,48 @@ class _CloudLogPageState extends State<CloudLogPage> {
     );
   }
 
-  List<PurerLogRecord> _filtered() {
+  List<PurerLogRecord> _filtered() => _filter(purerLog.records);
+
+  List<PurerLogRecord> _filteredPrevious() => _filter(purerLog.previousRecords);
+
+  List<PurerLogRecord> _filter(List<PurerLogRecord> source) {
     final level = _level;
     final category = _category;
     // a copy: the live list is appended to while the page is open
-    if (level == null && category == null) return List.of(purerLog.records);
+    if (level == null && category == null) return List.of(source);
     return [
-      for (final record in purerLog.records)
+      for (final record in source)
         if ((level == null || record.level == level) && (category == null || record.category == category)) record,
     ];
+  }
+
+  // The previous launch's records are listed below this one's: after a crash
+  // the session that ended abruptly is the interesting one, and the in-memory
+  // buffer of the new launch starts empty.
+  List<Object> _entries() {
+    final previous = _filteredPrevious();
+    final current = _filtered();
+    // the list is rendered reversed (newest at the top), so a heading goes
+    // after the records it introduces
+    final both = previous.isNotEmpty && current.isNotEmpty;
+    return [
+      ...previous,
+      if (previous.isNotEmpty && (both || current.isEmpty)) _LogSection.previous,
+      ...current,
+      if (both) _LogSection.current,
+    ];
+  }
+
+  Widget _buildSection(BuildContext context, _LogSection section) {
+    final l10n = context.l10n;
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsetsDirectional.fromSTEB(16, 12, 16, 4),
+      child: Text(
+        section == _LogSection.previous ? l10n.cloudLogPreviousSession : l10n.cloudLogCurrentSession,
+        style: theme.textTheme.labelLarge?.copyWith(color: theme.colorScheme.primary),
+      ),
+    );
   }
 
   Widget _buildHeader(BuildContext context) {
@@ -164,7 +200,7 @@ class _CloudLogPageState extends State<CloudLogPage> {
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
           child: Text(
-            l10n.cloudLogCount(purerLog.records.length),
+            l10n.cloudLogCountSessions(purerLog.records.length, purerLog.previousRecords.length),
             style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
           ),
         ),
@@ -316,6 +352,8 @@ class _CloudLogPageState extends State<CloudLogPage> {
     }
   }
 }
+
+enum _LogSection { previous, current }
 
 // Live view of the remote transfers the app is running right now.
 //

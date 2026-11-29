@@ -4,7 +4,7 @@ publish_to: none
 
 # version bump checklist:
 # - increase app version: /pubspec.yaml
-version: 1.2.4+37
+version: 1.2.5+38
 
 environment:
   # this project bundles Flutter SDK via `flutter_wrapper`

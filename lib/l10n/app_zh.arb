@@ -57,6 +57,7 @@
   "webdavMediaVideos": "仅视频",
   "webdavShowFileNames": "显示文件名",
   "webdavVideoError": "无法播放此视频",
+  "cloudVideoSoftwareFallback": "硬件解码未能启动，已改用软件解码重试",
   "webdavOrientationPortrait": "竖屏",
   "webdavOrientationLandscape": "横屏",
   "webdavJumpToPath": "跳转到路径",
@@ -349,9 +350,22 @@
   "cloudLogCopied": "日志已复制到剪贴板",
   "cloudLogEmpty": "暂无日志",
   "cloudLogCount": "{count} 条记录",
+  "cloudLogCountSessions": "本次 {current} 条 · 上次 {previous} 条",
+  "@cloudLogCountSessions": {
+    "placeholders": {
+      "current": {
+        "type": "int"
+      },
+      "previous": {
+        "type": "int"
+      }
+    }
+  },
+  "cloudLogPreviousSession": "上次启动",
+  "cloudLogCurrentSession": "本次启动",
   "cloudLogCategoryAll": "全部类别",
   "cloudLogSave": "保存完整日志",
-  "cloudLogSaveDescription": "导出本次会话与历史记录的完整日志，可选择保存位置",
+  "cloudLogSaveDescription": "导出上次启动与本次启动的完整日志，可选择保存位置",
   "cloudLogSaved": "日志已导出",
   "cloudTrafficTitle": "实时流量",
   "cloudTrafficActive": "正在传输 {count} 项",

@@ -49,6 +49,15 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
   PurerVideoController? _controller;
   StreamSubscription<PlaybackStatus>? _statusSub;
   StreamSubscription<int>? _positionSub;
+  StreamSubscription<VideoEvent>? _eventSub;
+  // without a watchdog a device that never produces a first frame (a hung
+  // hardware decoder, a dead stream) leaves the loading spinner up forever
+  Timer? _loadWatchdog;
+  static const _loadWatchdogDuration = Duration(seconds: 20);
+  // a page-local decode override, set when the configured mode could not start
+  // playback (retried with software decoding)
+  VideoHardwareAcceleration? _decodeOverride;
+  bool _failed = false;
   final ValueNotifier<int> _position = ValueNotifier(0);
   final TransformationController _transformationController = TransformationController();
   PlaybackStatus _status = PlaybackStatus.idle;
@@ -119,6 +128,9 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     settings.videoPlaybackActive = false;
     _hideTimer?.cancel();
     _progressTimer?.cancel();
+    _loadWatchdog?.cancel();
+    _loadWatchdog = null;
+    _eventSub?.cancel();
     _saveProgress(persist: true);
     purerLog.info(PurerLogCategory.video, '关闭视频 ${PurerLog.redactUrl(_entry.uri)}');
     _transformationController.removeListener(_onTransformChanged);
@@ -175,30 +187,47 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
   void _createController() {
     _statusSub?.cancel();
     _positionSub?.cancel();
+    _eventSub?.cancel();
+    _loadWatchdog?.cancel();
+    _loadWatchdog = null;
+    _failed = false;
     // the player opens the media paused; hand it the resume position up front so
     // mpv seeks while loading (see `MpvVideoController._init`), then start it
     // once ready
     final neverResume = settings.videoResumptionMode == VideoResumptionMode.never;
     final resume = neverResume ? 0 : (settings.cloudVideoPosition(_storageUri) ?? 0);
     _resumePending = resume > 0;
-    // libmpv is not initialized during app startup: do it when the first player
-    // is actually needed (the call is idempotent)
-    videoControllerFactory.init();
-    final controller = videoControllerFactory.buildController(
-      _entry,
-      // cloud progress is keyed by URL and handled by this page; the controller
-      // handler is disabled because cloud entries have no stable id
-      playbackStateHandler: const _NoopPlaybackStateHandler(),
-      settings: settings,
-      startMillis: resume,
-    );
-    _controller = controller;
-    _status = PlaybackStatus.idle;
-    _loggedReady = false;
-    _loggedPlaying = false;
     final startedAt = DateTime.now();
     final url = PurerLog.redactUrl(_entry.uri);
-    purerLog.info(PurerLogCategory.video, '打开视频 $url resume=${resume}ms decode=${settings.videoHardwareAcceleration.name}');
+    final decode = _decodeOverride ?? settings.videoHardwareAcceleration;
+    // logged before the player is built, so a device that cannot create it at
+    // all still leaves a trace
+    purerLog.info(PurerLogCategory.video, '打开视频 $url resume=${resume}ms decode=${decode.name}');
+    _loggedReady = false;
+    _loggedPlaying = false;
+
+    final PurerVideoController controller;
+    try {
+      // libmpv is not initialized during app startup: do it when the first
+      // player is actually needed (the call is idempotent)
+      videoControllerFactory.init();
+      controller = videoControllerFactory.buildController(
+        _entry,
+        // cloud progress is keyed by URL and handled by this page; the
+        // controller handler is disabled because cloud entries have no stable id
+        playbackStateHandler: const _NoopPlaybackStateHandler(),
+        settings: settings,
+        startMillis: resume,
+        hardwareAccelerationOverride: _decodeOverride,
+      );
+    } catch (error, stack) {
+      purerLog.error(PurerLogCategory.video, '创建播放器失败: $error\n$stack');
+      // the caller (initState / retry's setState) rebuilds the page
+      _failed = true;
+      return;
+    }
+    _controller = controller;
+    _status = PlaybackStatus.idle;
     _statusSub = controller.statusStream.listen((status) {
       if (!mounted) return;
       setState(() => _status = status);
@@ -210,15 +239,26 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
         }
         _scheduleHideControls();
       }
-      if (status == PlaybackStatus.error) {
-        purerLog.error(PurerLogCategory.video, '播放失败 $url');
-      }
     });
     _positionSub = controller.positionStream.listen((position) {
       if (mounted) _position.value = position;
     });
+    _eventSub = controller.eventStream.listen((event) {
+      if (event is! PlaybackErrorEvent) return;
+      purerLog.error(PurerLogCategory.video, '播放器错误${event.fatal ? '' : '（可恢复）'}: ${event.message} $url');
+      // an error before the first frame is a load failure; afterwards mpv can
+      // report recoverable per-track errors, which must not replace the video
+      if (event.fatal && mounted && identical(_controller, controller) && !controller.isReady) {
+        _loadWatchdog?.cancel();
+        _loadWatchdog = null;
+        setState(() => _failed = true);
+      }
+    });
+    _loadWatchdog = Timer(_loadWatchdogDuration, () => unawaited(_onLoadWatchdog(controller, startedAt)));
     controller.untilReady.then((_) {
       if (!mounted || !identical(_controller, controller)) return;
+      _loadWatchdog?.cancel();
+      _loadWatchdog = null;
       if (!_loggedReady) {
         _loggedReady = true;
         purerLog.info(PurerLogCategory.video, '首帧就绪 ${DateTime.now().difference(startedAt).inMilliseconds}ms $url');
@@ -228,6 +268,32 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     _progressTimer?.cancel();
     _progressTimer = Timer.periodic(const Duration(seconds: 5), (_) => _saveProgress());
     _scheduleHideControls();
+  }
+
+  // No first frame after 20 s: dump what the player is doing, then retry once
+  // with software decoding (the usual culprit on older devices is the vendor
+  // decoder). If that also fails, show the error instead of spinning forever.
+  Future<void> _onLoadWatchdog(PurerVideoController controller, DateTime startedAt) async {
+    if (!mounted || !identical(_controller, controller) || controller.isReady) return;
+    _loadWatchdog = null;
+    final elapsed = DateTime.now().difference(startedAt).inSeconds;
+    // the player may be stuck in its own initialization, in which case reading
+    // a property never returns either
+    final state = await controller.describePlaybackState().timeout(const Duration(seconds: 3), onTimeout: () => '（读取状态超时）');
+    purerLog.warn(
+      PurerLogCategory.video,
+      '视频 ${elapsed}s 未出首帧 ${PurerLog.redactUrl(_entry.uri)} mime=${_entry.mimeType} decode=${settings.videoHardwareAcceleration.name} 当前=${_decodeOverride?.name ?? '默认'} ${state ?? '（无状态）'}',
+    );
+    if (!mounted || !identical(_controller, controller) || controller.isReady) return;
+    if (_decodeOverride != VideoHardwareAcceleration.disabled) {
+      purerLog.warn(PurerLogCategory.video, '改用软件解码重新打开');
+      _decodeOverride = VideoHardwareAcceleration.disabled;
+      showFeedback(context, FeedbackType.info, context.l10n.cloudVideoSoftwareFallback);
+      unawaited(_retry());
+      return;
+    }
+    purerLog.error(PurerLogCategory.video, '软件解码仍无法播放');
+    setState(() => _failed = true);
   }
 
   // The resume position is handed to the player as `start` when the media is
@@ -281,6 +347,9 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     if (storageUri == _storageUri) return;
 
     _saveProgress();
+    // a different file: give it the configured decoding, not the fallback of
+    // the previous one
+    _decodeOverride = null;
     // Hand the old player off right away so the new one can start loading
     // without waiting for the exit frame capture or the old player's teardown:
     // the capture runs in the background (as it does when leaving the page).
@@ -605,7 +674,7 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
   @override
   Widget build(BuildContext context) {
     final controller = _controller;
-    final hasError = _status == PlaybackStatus.error;
+    final hasError = _failed || _status == PlaybackStatus.error;
     final ready = controller?.isReady ?? false;
 
     final scaffold = PurerScaffold(

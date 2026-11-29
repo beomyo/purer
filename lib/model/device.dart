@@ -5,7 +5,8 @@ import 'package:package_info_plus/package_info_plus.dart';
 final Device device = Device._private();
 
 class Device {
-  late final String _packageName, _packageVersion, _userAgent;
+  late final String _packageName, _packageVersion, _userAgent, _model, _androidVersion;
+  int _sdkInt = 0;
   late final bool _canAuthenticateUser, _canPinShortcut, _showPinShortcutFeedback;
   late final bool _canRenderSubdivisionFlagEmojis, _canRequestMediaManagementPermission, _canRequestNotificationPermission;
   late final bool _hasGeocoder, _isDynamicColorAvailable, _supportEdgeToEdgeUIMode, _supportPictureInPicture;
@@ -16,6 +17,13 @@ class Device {
   String get packageVersion => _packageVersion;
 
   String get userAgent => _userAgent;
+
+  // what a log needs to identify the device a problem was reported on
+  String get model => _model;
+
+  String get androidVersion => _androidVersion;
+
+  int get sdkInt => _sdkInt;
 
   bool get canAuthenticateUser => _canAuthenticateUser;
 
@@ -56,6 +64,9 @@ class Device {
     _userAgent = '$_packageName/$_packageVersion';
 
     final androidInfo = await androidInfoFuture;
+    _model = '${androidInfo.manufacturer} ${androidInfo.model}'.trim();
+    _androidVersion = androidInfo.version.release;
+    _sdkInt = androidInfo.version.sdkInt;
     _isPhysicalDevice = androidInfo.isPhysicalDevice;
     _isTelevision = androidInfo.systemFeatures.contains('android.software.leanback');
 

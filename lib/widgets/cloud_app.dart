@@ -98,6 +98,9 @@ class _CloudAppState extends State<CloudApp> with WidgetsBindingObserver {
       AccessibilityService.getLongPressTimeout(),
     ).wait;
     await Future.wait([device.init(), settings.init()]);
+    // rotate the previous launch's log and load its tail, so a crash or a kill
+    // does not leave an empty log page behind
+    unawaited(purerLog.initPersistence());
     _recoverFromInterruptedPlayback();
     _settingsSub = settings.updateStream.listen((event) {
       if (event.key == SettingKeys.hideSystemStatusBarKey) {
@@ -121,7 +124,10 @@ class _CloudAppState extends State<CloudApp> with WidgetsBindingObserver {
     imageCache.maximumSize = 1000;
     // libmpv is only needed for video playback and the mpv frame fallback and
     // is initialized on first use, so it does not delay the first screen
-    purerLog.info(PurerLogCategory.app, '应用启动');
+    purerLog.info(
+      PurerLogCategory.app,
+      '应用启动 ${device.packageVersion} ${device.model} Android ${device.androidVersion} (SDK ${device.sdkInt}) decode=${settings.videoHardwareAcceleration.name}',
+    );
   }
 
   @override

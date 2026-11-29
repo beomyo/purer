@@ -22,10 +22,12 @@ class MpvVideoControllerFactory extends PurerVideoControllerFactory {
     required PlaybackStateHandler playbackStateHandler,
     required VideoSettings settings,
     int startMillis = 0,
+    VideoHardwareAcceleration? hardwareAccelerationOverride,
   }) => MpvVideoController(
     entry,
     playbackStateHandler: playbackStateHandler,
     settings: settings,
     startMillis: startMillis,
+    hardwareAccelerationOverride: hardwareAccelerationOverride,
   );
 }

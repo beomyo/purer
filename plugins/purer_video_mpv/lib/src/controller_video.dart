@@ -20,6 +20,9 @@ class MpvVideoController(
   required super.settings,
   // position to seek to when the media is first opened (resume)
   final int startMillis = 0,
+  // overrides the configured hardware acceleration (the page retries with
+  // software decoding when a device cannot start a hardware decoded stream)
+  final VideoHardwareAcceleration? hardwareAccelerationOverride,
 }) extends PurerVideoController {
   late Player _mkPlayer;
   late PlaybackStatus _status;
@@ -62,6 +65,8 @@ class MpvVideoController(
 
   @override
   final ValueNotifier<double?> sarNotifier = ValueNotifier(null);
+
+  VideoHardwareAcceleration get _hardwareAcceleration => hardwareAccelerationOverride ?? settings.videoHardwareAcceleration;
 
   this {
     _status = .idle;
@@ -220,7 +225,10 @@ class MpvVideoController(
     } catch (error) {
       // the page can be closed while the stream is still opening: libmpv then
       // rejects the pending calls and there is nothing left to set up
-      if (!_disposed) debugPrint('mpv open failed: $error');
+      if (!_disposed) {
+        debugPrint('mpv open failed: $error');
+        _emitEvent(PlaybackErrorEvent('open: $error', fatal: true));
+      }
     }
   }
 
@@ -319,14 +327,24 @@ class MpvVideoController(
     final newController =
         VideoController(
             _mkPlayer,
-            configuration: _toControllerConfiguration(settings.videoHardwareAcceleration),
+            configuration: _toControllerConfiguration(_hardwareAcceleration),
           )
-          ..waitUntilFirstFrameRendered.then((v) {
-            if (_disposed) return;
-            unawaited(_updateSlowMotionFactor());
-            _firstFrameRendered = true;
-            if (!_statusStreamController.isClosed) _statusStreamController.add(_status);
-          });
+          ..waitUntilFirstFrameRendered.then(
+            (v) {
+              if (_disposed) return;
+              unawaited(_updateSlowMotionFactor());
+              _firstFrameRendered = true;
+              if (!_statusStreamController.isClosed) _statusStreamController.add(_status);
+            },
+            onError: (Object error) {
+              // the video output could not be created (SurfaceProducer or
+              // decoder failure): report it instead of waiting for a frame that
+              // can never arrive
+              if (_disposed) return;
+              debugPrint('mpv video output failed: $error');
+              _emitEvent(PlaybackErrorEvent('video-output: $error', fatal: true));
+            },
+          );
     _mkControllerNotifier.value = newController;
     oldController?.dispose();
   }
@@ -365,12 +383,56 @@ class MpvVideoController(
   void _onPlayerLog(PlayerLog log) {
     debugPrint('libmpv log: $log');
     if (log.prefix == 'cplayer' && log.level == 'warn' && log.text == 'Audio device underrun detected.') {
-      _eventStreamController.add(LagEvent());
+      _emitEvent(LagEvent());
+    }
+    // errors are what explain a stream that never produces a frame; warnings
+    // are too noisy for the app log
+    if (log.level == 'error' || log.level == 'fatal') {
+      _emitEvent(PlaybackErrorEvent('${log.prefix}: ${log.text}'));
     }
   }
 
   void _onPlayerError(String error) {
     debugPrint('libmpv error: $error');
+    _emitEvent(PlaybackErrorEvent(error, fatal: true));
+  }
+
+  void _emitEvent(VideoEvent event) {
+    if (_disposed || _eventStreamController.isClosed) return;
+    _eventStreamController.add(event);
+  }
+
+  // Queried when the first frame does not arrive: it tells a stalled network
+  // (cache/vo empty, paused-for-cache) from a decoder that never configured.
+  @override
+  Future<String?> describePlaybackState() async {
+    final platform = _mkPlayer.platform;
+    if (platform is! NativePlayer || _disposed) return null;
+    const keys = [
+      'hwdec-current',
+      'video-params',
+      'track-list/count',
+      'cache-buffering-state',
+      'paused-for-cache',
+      'demuxer-cache-time',
+      'file-format',
+      'idle-active',
+      'core-idle',
+      'vo-configured',
+      'width',
+      'height',
+    ];
+    final parts = <String>[];
+    for (final key in keys) {
+      try {
+        var value = await platform.getProperty(key);
+        if (value.length > 160) value = '${value.substring(0, 160)}…';
+        parts.add('$key=$value');
+      } catch (_) {
+        // a property may not exist until the stream is loaded
+      }
+    }
+    return parts.isEmpty ? null : '${parts.join(' ')} hwdec=${_hardwareAcceleration.name}';
   }
 
   @override
