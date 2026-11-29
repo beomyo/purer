@@ -7,7 +7,12 @@ class SettingsDefaults {
   // video
   static const videoAutoPlayMode = VideoAutoPlayMode.disabled;
   static const videoBackgroundMode = VideoBackgroundMode.disabled;
-  static const videoHardwareAcceleration = VideoHardwareAcceleration.forced;
+  // `enabled` maps to mpv's `auto-safe`, which only uses the copy flavour of
+  // MediaCodec (`mediacodec-copy`). The forced `mediacodec` path keeps the
+  // frames on a vendor surface and converts them in the video output, which
+  // freezes/crashes the whole app on a number of Android devices, so it is an
+  // explicit choice, not the default.
+  static const videoHardwareAcceleration = VideoHardwareAcceleration.enabled;
   static const videoLoopMode = VideoLoopMode.shortOnly;
   static const videoLongPressSpeed = 3.0;
   static const videoResumptionMode = VideoResumptionMode.always;

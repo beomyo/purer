@@ -1178,6 +1178,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       _folders.value = folders;
       _media.value = media;
       _state.value = _LoadState.ready;
+      if (media.any((e) => e.isVideo)) _warmUpVideoBackend();
       // durations learned by a previous scrape (on this or another device):
       // the mirrored cache folder is listed once instead of probing each video
       unawaited(_applyFolderCache(url, media));
@@ -2162,6 +2163,19 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   }
 
   static String _mimeForResource(CloudResource resource) => cloudMimeForResource(resource);
+
+  // Loading libmpv takes long enough to be felt between the tap and the first
+  // frame. A folder with videos is the first hint that one may be opened, so
+  // the library is loaded once the tiles are laid out, not on the tap.
+  static bool _videoBackendLoaded = false;
+
+  void _warmUpVideoBackend() {
+    if (_videoBackendLoaded) return;
+    _videoBackendLoaded = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      Future.delayed(const Duration(milliseconds: 600), videoControllerFactory.init);
+    });
+  }
 
   void _openFolder(CloudResource folder) => _navigateTo(folder.url);
 

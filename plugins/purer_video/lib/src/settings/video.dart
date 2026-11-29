@@ -26,6 +26,13 @@ mixin VideoSettings on SettingsAccess {
 
   set videoResumptionMode(VideoResumptionMode newValue) => set(SettingKeys.videoResumptionModeKey, newValue.name);
 
+  // true while a video player is open. It is cleared when the page is closed or
+  // the app leaves the foreground, so a value still set at startup means the
+  // process died during playback (crash or a kill by the system).
+  bool get videoPlaybackActive => getBool(SettingKeys.videoPlaybackActiveKey) ?? false;
+
+  set videoPlaybackActive(bool newValue) => set(SettingKeys.videoPlaybackActiveKey, newValue);
+
   List<VideoThumbnailMethod> get videoThumbnailMethods => getEnumListOrDefault(SettingKeys.videoThumbnailMethodsKey, SettingsDefaults.videoThumbnailMethods, VideoThumbnailMethod.values);
 
   set videoThumbnailMethods(List<VideoThumbnailMethod> newValue) => set(SettingKeys.videoThumbnailMethodsKey, newValue.map((v) => v.name).toList());

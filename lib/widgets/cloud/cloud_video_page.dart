@@ -45,7 +45,7 @@ class CloudVideoPage extends StatefulWidget {
   State<CloudVideoPage> createState() => _CloudVideoPageState();
 }
 
-class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin {
+class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, WidgetsBindingObserver {
   PurerVideoController? _controller;
   StreamSubscription<PlaybackStatus>? _statusSub;
   StreamSubscription<int>? _positionSub;
@@ -86,17 +86,37 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin {
   // guards against a second back press while the exit frame is being captured
   bool _leaving = false;
 
+  // first-frame/play timings, logged once per player so a slow open can be
+  // told apart from a slow network or a slow decoder
+  bool _loggedReady = false, _loggedPlaying = false;
+
   @override
   void initState() {
     super.initState();
     _entry = widget.entry;
     _storageUri = widget.storageUri ?? widget.entry.uri;
+    WidgetsBinding.instance.addObserver(this);
+    // `videoPlaybackActive` stays set until the page closes or the app leaves
+    // the foreground, so a process that dies during playback is recognised on
+    // the next launch (see `_CloudAppState._setup`)
+    settings.videoPlaybackActive = true;
     _transformationController.addListener(_onTransformChanged);
     _createController();
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // a background kill (the user dismissing the task, the system reclaiming a
+    // paused app) is not a playback crash, so the marker is dropped while the
+    // app is not in front
+    final active = state == AppLifecycleState.resumed;
+    if (settings.videoPlaybackActive != active) settings.videoPlaybackActive = active;
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    settings.videoPlaybackActive = false;
     _hideTimer?.cancel();
     _progressTimer?.cancel();
     _saveProgress(persist: true);
@@ -174,14 +194,24 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin {
     );
     _controller = controller;
     _status = PlaybackStatus.idle;
-    purerLog.info(PurerLogCategory.video, '打开视频 ${PurerLog.redactUrl(_entry.uri)} resume=${resume}ms');
+    _loggedReady = false;
+    _loggedPlaying = false;
+    final startedAt = DateTime.now();
+    final url = PurerLog.redactUrl(_entry.uri);
+    purerLog.info(PurerLogCategory.video, '打开视频 $url resume=${resume}ms decode=${settings.videoHardwareAcceleration.name}');
     _statusSub = controller.statusStream.listen((status) {
       if (!mounted) return;
       setState(() => _status = status);
       _setKeepScreenOn(status == PlaybackStatus.playing);
-      if (status == PlaybackStatus.playing) _scheduleHideControls();
+      if (status == PlaybackStatus.playing) {
+        if (!_loggedPlaying) {
+          _loggedPlaying = true;
+          purerLog.info(PurerLogCategory.video, '开始播放 ${DateTime.now().difference(startedAt).inMilliseconds}ms $url');
+        }
+        _scheduleHideControls();
+      }
       if (status == PlaybackStatus.error) {
-        purerLog.error(PurerLogCategory.video, '播放失败 ${PurerLog.redactUrl(_entry.uri)}');
+        purerLog.error(PurerLogCategory.video, '播放失败 $url');
       }
     });
     _positionSub = controller.positionStream.listen((position) {
@@ -189,6 +219,10 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin {
     });
     controller.untilReady.then((_) {
       if (!mounted || !identical(_controller, controller)) return;
+      if (!_loggedReady) {
+        _loggedReady = true;
+        purerLog.info(PurerLogCategory.video, '首帧就绪 ${DateTime.now().difference(startedAt).inMilliseconds}ms $url');
+      }
       unawaited(_resumeAndPlay(controller, resume));
     });
     _progressTimer?.cancel();

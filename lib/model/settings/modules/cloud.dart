@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:purer/model/source/cloud/cloud_server.dart';
@@ -1116,8 +1117,35 @@ mixin CloudSettings on SettingsAccess {
   static const maxCloudDecodeMemoryLimitMb = 4096;
   static const defaultCloudDecodeMemoryLimitMb = 512;
 
+  // The default until the user picks a budget follows the device: an eighth of
+  // its RAM, between 256 MB and 2 GB. A fixed 512 MB is a lot for a 2-3 GB
+  // phone that also has the video player's native buffers alive next to it.
+  static int? _adaptiveDecodeMemoryLimitMbCache;
+
+  static int get _adaptiveDecodeMemoryLimitMb {
+    final cached = _adaptiveDecodeMemoryLimitMbCache;
+    if (cached != null) return cached;
+    var totalMb = 0;
+    try {
+      final match = RegExp(r'^MemTotal:\s+(\d+)\s+kB', multiLine: true).firstMatch(File('/proc/meminfo').readAsStringSync());
+      if (match != null) totalMb = int.parse(match.group(1)!) ~/ 1024;
+    } catch (_) {
+      // /proc is not readable: fall back to the historical value
+    }
+    if (totalMb <= 0) return _adaptiveDecodeMemoryLimitMbCache = defaultCloudDecodeMemoryLimitMb;
+    final eighth = totalMb ~/ 8;
+    final value = eighth >= 2048
+        ? 2048
+        : eighth >= 1024
+        ? 1024
+        : eighth >= 512
+        ? 512
+        : 256;
+    return _adaptiveDecodeMemoryLimitMbCache = value;
+  }
+
   int get cloudDecodeMemoryLimitMb {
-    final val = getInt(SettingKeys.cloudDecodeMemoryLimitKey) ?? defaultCloudDecodeMemoryLimitMb;
+    final val = getInt(SettingKeys.cloudDecodeMemoryLimitKey) ?? _adaptiveDecodeMemoryLimitMb;
     if (val <= 0) return 0;
     return val.clamp(minCloudDecodeMemoryLimitMb, maxCloudDecodeMemoryLimitMb);
   }

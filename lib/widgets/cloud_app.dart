@@ -7,6 +7,7 @@ import 'package:purer/model/settings/enums/theme_brightness.dart';
 import 'package:purer/model/settings/settings.dart';
 import 'package:purer/services/accessibility_service.dart';
 import 'package:purer/services/common/services.dart';
+import 'package:purer/services/media/cloud_fetch_service.dart';
 import 'package:purer/services/log/purer_log.dart';
 import 'package:purer/theme/system_ui.dart';
 import 'package:purer/theme/themes.dart';
@@ -57,6 +58,36 @@ class _CloudAppState extends State<CloudApp> with WidgetsBindingObserver {
     }
   }
 
+  @override
+  void didHaveMemoryPressure() {
+    // the decoded bitmap cache is the largest allocation the app owns, and it
+    // sits next to the video player's native buffers. Android is telling us the
+    // process is about to be killed: hand the pictures back instead of losing
+    // the playback (and the process) to the low memory killer.
+    imageCache.clear();
+    imageCache.clearLiveImages();
+    // decoded sprite sheets are held outside `imageCache`; dropping them costs a
+    // re-decode of the visible tiles, not a network request
+    resetCloudThumbnailCaches();
+    purerLog.warn(PurerLogCategory.app, '系统内存紧张，已释放图片缓存');
+  }
+
+  // A video player is a native component: when the process dies while one is
+  // open, the hardware decoder is the most likely culprit (and a native crash
+  // cannot be caught). The next launch then switches to software decoding once
+  // instead of crashing again on the same video.
+  void _recoverFromInterruptedPlayback() {
+    if (!settings.videoPlaybackActive) return;
+    settings.videoPlaybackActive = false;
+    final previous = settings.videoHardwareAcceleration;
+    if (previous == VideoHardwareAcceleration.disabled) {
+      purerLog.warn(PurerLogCategory.video, '上次播放视频时应用异常退出（当前已是软件解码）');
+      return;
+    }
+    settings.videoHardwareAcceleration = VideoHardwareAcceleration.disabled;
+    purerLog.warn(PurerLogCategory.video, '上次播放视频时应用异常退出，已自动切换为软件解码（原设置：${previous.name}）');
+  }
+
   void _applySystemUiMode() => unawaited(applyAppSystemUiMode(fullScreen: settings.hideSystemStatusBar));
 
   Future<void> _setup() async {
@@ -67,6 +98,7 @@ class _CloudAppState extends State<CloudApp> with WidgetsBindingObserver {
       AccessibilityService.getLongPressTimeout(),
     ).wait;
     await Future.wait([device.init(), settings.init()]);
+    _recoverFromInterruptedPlayback();
     _settingsSub = settings.updateStream.listen((event) {
       if (event.key == SettingKeys.hideSystemStatusBarKey) {
         _applySystemUiMode();

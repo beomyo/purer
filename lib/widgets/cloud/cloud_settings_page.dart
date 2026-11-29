@@ -88,6 +88,12 @@ class CloudSettingsPage extends StatelessWidget {
                 subtitle: Text('${settings.videoLongPressSpeed}x'),
                 onTap: () => _pickLongPressSpeed(context),
               ),
+              ListTile(
+                leading: const Icon(Icons.videocam_outlined),
+                title: Text(l10n.settingsVideoDecode),
+                subtitle: Text(_decodeLabel(context, settings.videoHardwareAcceleration)),
+                onTap: () => _pickVideoDecode(context),
+              ),
               const Divider(),
               // thumbnails and scraping belong together: the cache is what makes a
               // later scrape skip a video, and both live on the same settings page
@@ -314,6 +320,25 @@ class CloudSettingsPage extends StatelessWidget {
       label: (value) => '${value}x',
     );
     if (selected != null) settings.videoLongPressSpeed = selected;
+  }
+
+  static String _decodeLabel(BuildContext context, VideoHardwareAcceleration mode) => switch (mode) {
+    VideoHardwareAcceleration.enabled => context.l10n.settingsVideoDecodeEnabled,
+    VideoHardwareAcceleration.forced => context.l10n.settingsVideoDecodeForced,
+    VideoHardwareAcceleration.disabled => context.l10n.settingsVideoDecodeDisabled,
+  };
+
+  Future<void> _pickVideoDecode(BuildContext context) async {
+    // `enabled` (mpv's `auto-safe`) first: it is the one that works everywhere
+    const values = [VideoHardwareAcceleration.enabled, VideoHardwareAcceleration.forced, VideoHardwareAcceleration.disabled];
+    final selected = await _showRadioDialog<VideoHardwareAcceleration>(
+      context,
+      title: context.l10n.settingsVideoDecode,
+      values: values,
+      current: settings.videoHardwareAcceleration,
+      label: (value) => _decodeLabel(context, value),
+    );
+    if (selected != null) settings.videoHardwareAcceleration = selected;
   }
 
   // `0` is the 'no budget' choice, which the label spells out instead of

@@ -126,6 +126,9 @@ class SettingKeys {
   static const videoLoopModeKey = 'video_loop';
   static const videoLongPressSpeedKey = 'video_long_press_speed';
   static const videoResumptionModeKey = 'video_resumption_mode';
+  // set while a video player is open, so a process that dies during playback is
+  // recognised on the next launch
+  static const videoPlaybackActiveKey = 'video_playback_active';
   static const videoThumbnailMethodsKey = 'video_thumbnail_methods';
   static const videoControlActionsKey = 'video_control_actions';
   static const videoGestureDoubleTapTogglePlayKey = 'video_gesture_double_tap_toggle_play';

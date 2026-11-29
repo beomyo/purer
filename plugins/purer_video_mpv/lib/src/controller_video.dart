@@ -24,6 +24,7 @@ class MpvVideoController(
   late Player _mkPlayer;
   late PlaybackStatus _status;
   bool _firstFrameRendered = false, _abRepeatSeeking = false;
+  bool _disposed = false;
   final ValueNotifier<VideoController?> _mkControllerNotifier = ValueNotifier(null);
   final List<StreamSubscription> _subscriptions = [];
   final StreamController<PlaybackStatus> _statusStreamController = StreamController.broadcast();
@@ -71,6 +72,9 @@ class MpvVideoController(
         title: entry.bestTitle ?? entry.uri,
         libass: false,
         logLevel: .warn,
+        // `media_kit` applies this to both the forward and the backward
+        // demuxer cache, so a 4K stream cannot grow them without bound
+        bufferSize: 32 * 1024 * 1024,
         protocolWhitelist: protocolWhitelist,
       ),
     );
@@ -82,6 +86,7 @@ class MpvVideoController(
 
   @override
   Future<void> dispose() async {
+    _disposed = true;
     _stopListening();
     _stopTrackFetchTimer();
     await _statusStreamController.close();
@@ -193,14 +198,33 @@ class MpvVideoController(
   }
 
   Future<void> _updateSlowMotionFactor() async {
+    if (_disposed) return;
     final playbackFps = _videoTracks.firstOrNull?.fps;
-    slowMotionFactor = await MpvVideoMetadataFetcher.computeSlowMotionFactor(_mkPlayer, playbackFps);
-    canSetSpeedNotifier.value = !isSlowMotion;
+    try {
+      final factor = await MpvVideoMetadataFetcher.computeSlowMotionFactor(_mkPlayer, playbackFps);
+      if (_disposed) return;
+      slowMotionFactor = factor;
+      canSetSpeedNotifier.value = !isSlowMotion;
+    } catch (error) {
+      // the page can be closed while the metadata is being read
+      if (!_disposed) debugPrint('mpv metadata failed: $error');
+    }
   }
 
   Future<void> _applyLoop() => enableLoop(settings.videoLoopMode.shouldLoop(entry));
 
   Future<void> _init({int? resumeMillis}) async {
+    if (_disposed) return;
+    try {
+      await _open(resumeMillis: resumeMillis);
+    } catch (error) {
+      // the page can be closed while the stream is still opening: libmpv then
+      // rejects the pending calls and there is nothing left to set up
+      if (!_disposed) debugPrint('mpv open failed: $error');
+    }
+  }
+
+  Future<void> _open({int? resumeMillis}) async {
     final playing = _mkPlayer.state.playing;
     final start = resumeMillis ?? startMillis;
 
@@ -210,7 +234,11 @@ class MpvVideoController(
     // and switching from a supported file to an unsupported file crashes:
     // cf https://github.com/media-kit/media-kit/issues/1061
 
-    await _applyLoop();
+    // The loop mode, the cache bounds and the network options are independent,
+    // so they are issued together: each property is a platform round trip, and
+    // waiting for them one at a time sits between the tap and the first byte.
+    final setup = <Future<void>>[_applyLoop()];
+    final platform = _mkPlayer.platform;
 
     // some remote sources carry credentials in the URL (e.g. WebDAV):
     // hand them to the player as an Authorization header, which mpv forwards,
@@ -226,33 +254,42 @@ class MpvVideoController(
       mediaUri = parsedUri.replace(userInfo: '').toString();
     }
 
+    if (platform is NativePlayer) {
+      // grabbing a frame of a hardware decoded stream through the GPU is what
+      // crashes on some drivers: let mpv grab the exit frame in software
+      setup.add(platform.setProperty('screenshot-sw', 'yes'));
+    }
+
     // network streams: favour a fast start over deep buffering
-    if (parsedUri != null && (parsedUri.scheme == 'http' || parsedUri.scheme == 'https')) {
-      final platform = _mkPlayer.platform;
-      if (platform is NativePlayer) {
-        await platform.setProperty('cache', 'yes');
+    if (parsedUri != null && (parsedUri.scheme == 'http' || parsedUri.scheme == 'https') && platform is NativePlayer) {
+      setup.addAll([
         // `media_kit` enables the on-disk demuxer cache by default, which makes
         // every network read hit the filesystem too; keep it in memory instead
-        await platform.setProperty('cache-on-disk', 'no');
+        platform.setProperty('cache-on-disk', 'no'),
         // do not wait for the cache to fill before starting/resuming
-        await platform.setProperty('cache-pause-initial', 'no');
-        // bound how far ahead we buffer so the first frame is not delayed
-        await platform.setProperty('cache-secs', '10');
-        await platform.setProperty('demuxer-readahead-secs', '2');
-        await platform.setProperty('demuxer-max-bytes', '${64 * 1024 * 1024}');
+        platform.setProperty('cache-pause-initial', 'no'),
+        // bound how far ahead we buffer. Seconds are not a bound in bytes: a
+        // high bitrate 4K stream turns them into hundreds of MB, which is what
+        // gets the app killed on low memory devices. The demuxer caches are
+        // capped by `PlayerConfiguration.bufferSize` (32 MB each).
+        platform.setProperty('cache-secs', '8'),
+        platform.setProperty('demuxer-readahead-secs', '2'),
         // `libavformat` probes the container before the first frame is decoded;
         // the container headers are enough for the formats we stream, so bound
         // the probe (defaults are much larger and mostly waste time on network)
-        await platform.setProperty('demuxer-lavf-analyzeduration', '1');
-        await platform.setProperty('demuxer-lavf-probesize', '${1024 * 1024}');
+        platform.setProperty('demuxer-lavf-analyzeduration', '1'),
+        platform.setProperty('demuxer-lavf-probesize', '${1024 * 1024}'),
         // read the stream in larger chunks to cut down on round trips
-        await platform.setProperty('stream-buffer-size', '${2 * 1024 * 1024}');
+        platform.setProperty('stream-buffer-size', '${2 * 1024 * 1024}'),
         // report network stalls sooner than mpv's default instead of blocking
-        await platform.setProperty('network-timeout', '10');
+        platform.setProperty('network-timeout', '10'),
         // recover from transient drops instead of restarting the stream
-        await platform.setProperty('stream-lavf-o', 'reconnect=1,reconnect_on_network_error=1');
-      }
+        platform.setProperty('stream-lavf-o', 'reconnect=1,reconnect_on_network_error=1'),
+      ]);
     }
+
+    await Future.wait(setup);
+    if (_disposed) return;
 
     // seek while loading (mpv's `start` option) instead of after the first
     // frame: a post-ready seek on a network stream is slow (mpv must know the
@@ -266,13 +303,16 @@ class MpvVideoController(
       ),
       play: playing,
     );
+    if (_disposed) return;
     await _mkPlayer.setSubtitleTrack(SubtitleTrack.no());
+    if (_disposed) return;
 
     _fetchTracks();
-    _statusStreamController.add(_mkPlayer.state.playing ? .playing : .paused);
+    if (!_statusStreamController.isClosed) _statusStreamController.add(_mkPlayer.state.playing ? .playing : .paused);
   }
 
   void _initController() {
+    if (_disposed) return;
     _firstFrameRendered = false;
 
     final oldController = _mkControllerNotifier.value;
@@ -282,9 +322,10 @@ class MpvVideoController(
             configuration: _toControllerConfiguration(settings.videoHardwareAcceleration),
           )
           ..waitUntilFirstFrameRendered.then((v) {
-            _updateSlowMotionFactor();
+            if (_disposed) return;
+            unawaited(_updateSlowMotionFactor());
             _firstFrameRendered = true;
-            _statusStreamController.add(_status);
+            if (!_statusStreamController.isClosed) _statusStreamController.add(_status);
           });
     _mkControllerNotifier.value = newController;
     oldController?.dispose();
@@ -302,7 +343,10 @@ class MpvVideoController(
         // mediacodec is not safe. It forces RGB conversion (not with -copy) and
         // how well it handles non-standard colorspaces is not known.
         // In the rare cases where 10-bit is supported the bit depth of the output will be reduced to 8.
-        hwdec = 'mediacodec'; // seems similar with 'mediacodec-copy'
+        // `auto-safe` (the default) never picks this one: it uses
+        // `mediacodec-copy` for the codecs on `hwdec-codecs`, which copies each
+        // frame instead of rendering a vendor surface into the video output.
+        hwdec = 'mediacodec';
     }
     // as of `media_kit_video` v2.0.1, the following properties are set internally:
     // - 'gpu-context': 'android',
