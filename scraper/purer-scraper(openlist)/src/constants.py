@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-VERSION = "1.18.1"
+VERSION = "1.19.0"
 USER_AGENT = f"PurerDesktopScraper/{VERSION}"
 
 # ---- 失败标记（与 App 的 CloudMediaCache / CloudThumbnailScraper 一致） ----
@@ -84,6 +84,16 @@ DEFAULT_SPRITE_MIN_DURATION = 300.0
 # 1–1.5 倍（默认 4–6 秒）。正常取帧通常远超该值，不会额外等待。
 # 设为 0 表示关闭。
 DEFAULT_MIN_VIDEO_SECONDS = 4.0
+# ---- 运行节奏保护（长时间运行 / 5xx 风控） ----
+# 连续运行这么久后主动休息一次（分钟）。0 表示不按时间休息。
+DEFAULT_RUN_MINUTES = 119.0
+# 每次休息的时长（分钟）。
+DEFAULT_REST_MINUTES = 23.0
+# 视频级 5xx 失败时先暂停这么久（分钟），仍未恢复则按下面的倍数递增。
+# 设为 0 恢复旧行为：连续 5 个视频 5xx 后停止本轮。
+DEFAULT_SERVER_PAUSE_MINUTES = 23.0
+# 5xx 暂停的递增倍数：23 → 34.5 → 51.75 ……
+DEFAULT_SERVER_PAUSE_FACTOR = 1.5
 # ---- 上传前压缩（caesiumclt） ----
 # 缩略图/雪碧图由 ffmpeg 以高画质编码，上传前再用 caesiumclt 压一遍，缓存更小。
 # 工具放在项目根目录 tools/caesiumclt/；找不到时自动跳过，不影响刮削。

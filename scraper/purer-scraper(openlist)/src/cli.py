@@ -32,7 +32,11 @@ from .constants import (
     DEFAULT_MIN_VIDEO_SECONDS,
     DEFAULT_PERCENT,
     DEFAULT_RATE,
+    DEFAULT_REST_MINUTES,
     DEFAULT_RETRIES,
+    DEFAULT_RUN_MINUTES,
+    DEFAULT_SERVER_PAUSE_FACTOR,
+    DEFAULT_SERVER_PAUSE_MINUTES,
     DEFAULT_SPRITE_GRID,
     DEFAULT_SPRITE_MIN_DURATION,
     DEFAULT_SPRITE_WIDTH,
@@ -268,6 +272,14 @@ def main(argv: list[str] | None = None) -> int:
             config, "min_video_seconds", DEFAULT_MIN_VIDEO_SECONDS, float
         )
     )
+    run_minutes = config_number(config, "run_minutes", DEFAULT_RUN_MINUTES, float)
+    rest_minutes = config_number(config, "rest_minutes", DEFAULT_REST_MINUTES, float)
+    server_pause_minutes = config_number(
+        config, "server_pause_minutes", DEFAULT_SERVER_PAUSE_MINUTES, float
+    )
+    server_pause_factor = config_number(
+        config, "server_pause_factor", DEFAULT_SERVER_PAUSE_FACTOR, float
+    )
     try:
         sprite_grid = parse_sprite_grid(
             args.sprite_grid or config_text(config, "sprite_grid") or DEFAULT_SPRITE_GRID
@@ -321,6 +333,14 @@ def main(argv: list[str] | None = None) -> int:
     if min_video_seconds < 0:
         print("--min-video-seconds 不能为负数（0 表示关闭）。")
         runtime.run_summary = "参数无效：min-video-seconds"
+        return 2
+    if run_minutes < 0 or rest_minutes < 0 or server_pause_minutes < 0:
+        print("配置项 run_minutes / rest_minutes / server_pause_minutes 不能为负数。")
+        runtime.run_summary = "参数无效：运行暂停配置"
+        return 2
+    if server_pause_factor < 1:
+        print("配置项 server_pause_factor 不能小于 1。")
+        runtime.run_summary = "参数无效：server_pause_factor"
         return 2
     if args.limit is not None and args.limit < 1:
         print("--limit 必须是正整数。")
@@ -624,6 +644,10 @@ def main(argv: list[str] | None = None) -> int:
         "sprite_width": sprite_width,
         "sprite_min_duration": sprite_min_duration,
         "min_video_seconds": min_video_seconds,
+        "run_minutes": run_minutes,
+        "rest_minutes": rest_minutes,
+        "server_pause_minutes": server_pause_minutes,
+        "server_pause_factor": server_pause_factor,
         "sprite_index": sprite_index,
         "sprite_window": sprite_window,
         "unsupported_codecs": sorted(unsupported_codecs),
@@ -667,6 +691,10 @@ def main(argv: list[str] | None = None) -> int:
             sprite_width=sprite_width,
             sprite_min_duration=sprite_min_duration,
             min_video_seconds=min_video_seconds,
+            run_minutes=run_minutes,
+            rest_minutes=rest_minutes,
+            server_pause_minutes=server_pause_minutes,
+            server_pause_factor=server_pause_factor,
             sprite_index=sprite_index,
             sprite_window=sprite_window,
             unsupported_codecs=unsupported_codecs,

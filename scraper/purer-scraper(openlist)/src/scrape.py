@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 
 from . import compress, durations, runtime
@@ -51,6 +51,10 @@ from .constants import (
     LARGE_VIDEO_BYTES,
     AVI_SAFE_POSITIONS,
     DEFAULT_MIN_VIDEO_SECONDS,
+    DEFAULT_REST_MINUTES,
+    DEFAULT_RUN_MINUTES,
+    DEFAULT_SERVER_PAUSE_FACTOR,
+    DEFAULT_SERVER_PAUSE_MINUTES,
     DEFAULT_SPRITE_MIN_DURATION,
     DEFAULT_SPRITE_WIDTH,
     EXTRACT_TIMEOUT,
@@ -79,6 +83,7 @@ from .httpcache import start_cache_proxy
 from .mp4sprite import SpriteIndexUnavailable, prepare_sprite_index
 from .mp4window import extract_frame_window
 from .pacing import hold_min_seconds
+from .pauses import RestScheduler
 from .tswindow import TsWindowUnavailable, extract_ts_frames, prepare_ts_window
 from .paths import DEFAULT_FAILED
 from .progress import TaskProgress, TaskTracker
@@ -1287,11 +1292,16 @@ def scrape(
     sprite_width: int = DEFAULT_SPRITE_WIDTH,
     sprite_min_duration: float = DEFAULT_SPRITE_MIN_DURATION,
     min_video_seconds: float = DEFAULT_MIN_VIDEO_SECONDS,
+    run_minutes: float = DEFAULT_RUN_MINUTES,
+    rest_minutes: float = DEFAULT_REST_MINUTES,
+    server_pause_minutes: float = DEFAULT_SERVER_PAUSE_MINUTES,
+    server_pause_factor: float = DEFAULT_SERVER_PAUSE_FACTOR,
     sprite_index: bool = True,
     sprite_window: bool = True,
     unsupported_codecs: frozenset[str] | None = None,
 ) -> Stats:
     runtime.cancel_event.clear()
+    runtime.clear_pause()
     stats = Stats(started_at=time.monotonic())
     skip_codecs = frozenset(
         (item.upper() for item in (unsupported_codecs or DEFAULT_UNSUPPORTED_CODECS))
@@ -1328,6 +1338,12 @@ def scrape(
         )
 
     tracker = TaskTracker(board, summary_line)
+    scheduler = RestScheduler(
+        run_minutes,
+        rest_minutes,
+        server_pause_minutes,
+        server_pause_factor,
+    )
 
     def show_status(folder_url: str, done: int, total: int) -> None:
         with state_lock:
@@ -1398,6 +1414,8 @@ def scrape(
                 else "关闭"
             )
         )
+        if scheduler.enabled:
+            log(f"运行保护：{scheduler.describe()}。")
 
         while stack:
             if runtime.cancel_event.is_set():
@@ -1682,13 +1700,40 @@ def scrape(
             executor = ThreadPoolExecutor(max_workers=max(1, jobs))
             futures: dict = {}
             completed = False
-            try:
-                for video in todo:
-                    if runtime.cancel_event.is_set():
-                        break
+            pending = iter(todo)
+
+            def note_server_failure(task_started_at: float) -> bool:
+                """视频级 5xx：默认暂停后继续；暂停关闭时退回「连续 5 个就停止」。"""
+                if scheduler.server_seconds > 0:
+                    scheduler.server_error(task_started_at)
+                    return False
+                nonlocal server_streak
+                server_streak += 1
+                if server_streak >= server_streak_limit:
+                    _abort_on_server_errors(server_streak)
+                    return True
+                return False
+
+            def submit_until_full() -> None:
+                while len(futures) < max(1, jobs) and not runtime.cancel_event.is_set():
+                    video = next(pending, None)
+                    if video is None:
+                        return
+                    # 长时间连续运行保护：在打开下一个文件前休息，不打断正在处理的视频
+                    scheduler.rest_if_due()
                     futures[executor.submit(handle, video)] = video
-                for future in as_completed(futures):
-                    video = futures[future]
+
+            def completed_pairs():
+                """边等结果边补充新任务，保证暂停期间不会提前打开下一个文件。"""
+                submit_until_full()
+                while futures:
+                    finished, _ = wait(futures, return_when=FIRST_COMPLETED)
+                    for future in finished:
+                        yield future, futures.pop(future)
+                    submit_until_full()
+
+            try:
+                for future, video in completed_pairs():
                     done_count += 1
                     elapsed = time.monotonic() - started_at.get(video.url, time.monotonic())
                     show_status(folder, done_count, len(todo))
@@ -1697,6 +1742,7 @@ def scrape(
                         stats.bump(generated=1)
                         stats.add_elapsed(elapsed)
                         server_streak = 0
+                        scheduler.video_ok()
                         suffix = "" if duration is None else f" · {duration:.0f}s"
                         log(
                             f"  {green('✓')} [{done_count}/{len(todo)}] {filename}{suffix}"
@@ -1735,6 +1781,7 @@ def scrape(
                         # 时长低于雪碧图下限：主动跳过并记录，后续运行直接按记录跳过
                         stats.bump(skipped_short=1)
                         server_streak = 0
+                        scheduler.video_ok()
                         log(
                             f"  {dim('已跳过')} [{done_count}/{len(todo)}] {video.name}：{exc}"
                             f" · 用时 {elapsed:.1f}s"
@@ -1747,6 +1794,7 @@ def scrape(
                         # 编码不在支持列表：主动跳过，不计失败、不写失败标记
                         stats.bump(skipped_unsupported=1)
                         server_streak = 0
+                        scheduler.video_ok()
                         log(
                             f"  {dim('已跳过')} [{done_count}/{len(todo)}] {video.name}：{exc}"
                             f" · 用时 {elapsed:.1f}s"
@@ -1779,9 +1827,9 @@ def scrape(
                             )
                             log_failure_details(details)
                             if reason == "server":
-                                server_streak += 1
-                                if server_streak >= server_streak_limit:
-                                    _abort_on_server_errors(server_streak)
+                                if note_server_failure(
+                                    started_at.get(video.url, time.monotonic())
+                                ):
                                     break
                             else:
                                 server_streak = 0
@@ -1829,9 +1877,9 @@ def scrape(
                         )
                         log_failure_details(details)
                         if reason == "server":
-                            server_streak += 1
-                            if server_streak >= server_streak_limit:
-                                _abort_on_server_errors(server_streak)
+                            if note_server_failure(
+                                started_at.get(video.url, time.monotonic())
+                            ):
                                 break
                         else:
                             server_streak = 0

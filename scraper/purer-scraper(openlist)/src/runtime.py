@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -34,6 +35,40 @@ board: "StatusBoard | None" = None
 cancel_event = threading.Event()
 running_processes: set[subprocess.Popen] = set()
 running_lock = threading.Lock()
+
+
+# 暂停闸门：长时间运行休息、5xx 退避时设置截止时间。主线程在打开下一个
+# 视频前等待；已经在并发中的任务在每次 Range/抽帧前（RateLimiter.wait）也会等待。
+pause_lock = threading.Lock()
+pause_until = 0.0
+
+
+def set_pause_deadline(deadline: float) -> None:
+    global pause_until
+    with pause_lock:
+        pause_until = max(pause_until, deadline)
+
+
+def clear_pause() -> None:
+    global pause_until
+    with pause_lock:
+        pause_until = 0.0
+
+
+def pause_remaining() -> float:
+    with pause_lock:
+        deadline = pause_until
+    return max(0.0, deadline - time.monotonic())
+
+
+def wait_if_paused() -> None:
+    """暂停期间阻塞；Ctrl+C 时立刻返回，由各调用点自行检查 cancel_event。"""
+    while True:
+        remaining = pause_remaining()
+        if remaining <= 0:
+            return
+        if cancel_event.wait(min(remaining, 1.0)):
+            return
 
 
 def cancel_running() -> None:

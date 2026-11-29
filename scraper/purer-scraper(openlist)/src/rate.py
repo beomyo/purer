@@ -4,6 +4,7 @@ from __future__ import annotations
 import threading
 import time
 
+from . import runtime
 from .constants import MIN_RATE
 from .urls import _url_key
 
@@ -20,6 +21,8 @@ class RateLimiter:
         self._next_at: dict[tuple[str, str, str], float] = {}
 
     def wait(self, folder: str) -> None:
+        # 长时间休息或 5xx 退避期间，已经在跑的任务也不要再发新请求。
+        runtime.wait_if_paused()
         key = _url_key(folder)
         with self._lock:
             now = time.monotonic()
