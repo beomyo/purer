@@ -39,6 +39,7 @@ from .constants import (
     DEFAULT_SERVER_PAUSE_MINUTES,
     DEFAULT_SPRITE_GRID,
     DEFAULT_SPRITE_MIN_DURATION,
+    DEFAULT_SPRITE_MIN_SECONDS,
     DEFAULT_SPRITE_WIDTH,
     DEFAULT_UNSUPPORTED_CODECS,
     EXTRACT_TIMEOUT,
@@ -129,6 +130,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "雪碧图只处理时长超过该秒数的视频，默认 "
             f"{DEFAULT_SPRITE_MIN_DURATION:g}（缩略图模式不限制）；0 表示不限制"
+        ),
+    )
+    parser.add_argument(
+        "--sprite-min-seconds", type=float, default=None,
+        help=(
+            "雪碧图每个视频的最低处理时间（秒），默认 "
+            f"{DEFAULT_SPRITE_MIN_SECONDS:g}；帧读取会按时间均匀铺开，"
+            "本身就超过这个时长的视频不额外等待；0 表示关闭节奏控制"
         ),
     )
     parser.add_argument(
@@ -265,6 +274,13 @@ def main(argv: list[str] | None = None) -> int:
             config, "sprite_min_duration", DEFAULT_SPRITE_MIN_DURATION, float
         )
     )
+    sprite_min_seconds = (
+        args.sprite_min_seconds
+        if args.sprite_min_seconds is not None
+        else config_number(
+            config, "sprite_min_seconds", DEFAULT_SPRITE_MIN_SECONDS, float
+        )
+    )
     min_video_seconds = (
         args.min_video_seconds
         if args.min_video_seconds is not None
@@ -329,6 +345,10 @@ def main(argv: list[str] | None = None) -> int:
     if sprite_min_duration < 0:
         print("--sprite-min-duration 不能为负数（0 表示不限制）。")
         runtime.run_summary = "参数无效：sprite-min-duration"
+        return 2
+    if sprite_min_seconds < 0:
+        print("--sprite-min-seconds 不能为负数（0 表示关闭节奏控制）。")
+        runtime.run_summary = "参数无效：sprite-min-seconds"
         return 2
     if min_video_seconds < 0:
         print("--min-video-seconds 不能为负数（0 表示关闭）。")
@@ -533,6 +553,7 @@ def main(argv: list[str] | None = None) -> int:
             sprite_grid=sprite_grid,
             sprite_width=sprite_width,
             sprite_min_duration=sprite_min_duration,
+            sprite_min_seconds=sprite_min_seconds,
             min_video_seconds=min_video_seconds,
             sprite_index=sprite_index,
             sprite_window=sprite_window,
@@ -583,7 +604,7 @@ def main(argv: list[str] | None = None) -> int:
         print_run_summary(
             server, cache_server, cache_folder, source_folder,
             percent, rate, width, jobs, mode, sprite_grid, sprite_width,
-            sprite_min_duration, min_video_seconds,
+            sprite_min_duration, sprite_min_seconds, min_video_seconds,
             compress_quality=compress_quality, compress_enabled=bool(caesium_tool),
         )
         try:
@@ -607,14 +628,14 @@ def main(argv: list[str] | None = None) -> int:
             print_run_summary(
                 server, cache_server, cache_folder, source_folder,
                 percent, rate, width, jobs, mode, sprite_grid, sprite_width,
-                sprite_min_duration, min_video_seconds,
+                sprite_min_duration, sprite_min_seconds, min_video_seconds,
                 compress_quality=compress_quality, compress_enabled=bool(caesium_tool),
             )
     else:
         print_run_summary(
             server, cache_server, cache_folder, source_folder,
             percent, rate, width, jobs, mode, sprite_grid, sprite_width,
-            sprite_min_duration, min_video_seconds,
+            sprite_min_duration, sprite_min_seconds, min_video_seconds,
             compress_quality=compress_quality, compress_enabled=bool(caesium_tool),
         )
 
@@ -643,6 +664,7 @@ def main(argv: list[str] | None = None) -> int:
         "sprite_grid": f"{sprite_grid[0]}x{sprite_grid[1]}",
         "sprite_width": sprite_width,
         "sprite_min_duration": sprite_min_duration,
+        "sprite_min_seconds": sprite_min_seconds,
         "min_video_seconds": min_video_seconds,
         "run_minutes": run_minutes,
         "rest_minutes": rest_minutes,
@@ -690,6 +712,7 @@ def main(argv: list[str] | None = None) -> int:
             sprite_grid=sprite_grid,
             sprite_width=sprite_width,
             sprite_min_duration=sprite_min_duration,
+            sprite_min_seconds=sprite_min_seconds,
             min_video_seconds=min_video_seconds,
             run_minutes=run_minutes,
             rest_minutes=rest_minutes,
@@ -798,6 +821,7 @@ def main(argv: list[str] | None = None) -> int:
                     sprite_grid=sprite_grid,
                     sprite_width=sprite_width,
                     sprite_min_duration=sprite_min_duration,
+                    sprite_min_seconds=sprite_min_seconds,
                     min_video_seconds=min_video_seconds,
                     sprite_index=sprite_index,
                     sprite_window=sprite_window,

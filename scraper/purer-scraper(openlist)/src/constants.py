@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-VERSION = "1.19.0"
+VERSION = "1.20.0"
 USER_AGENT = f"PurerDesktopScraper/{VERSION}"
 
 # ---- 失败标记（与 App 的 CloudMediaCache / CloudThumbnailScraper 一致） ----
@@ -84,6 +84,11 @@ DEFAULT_SPRITE_MIN_DURATION = 300.0
 # 1–1.5 倍（默认 4–6 秒）。正常取帧通常远超该值，不会额外等待。
 # 设为 0 表示关闭。
 DEFAULT_MIN_VIDEO_SECONDS = 4.0
+# 雪碧图每个视频的最低处理时间（秒）。快速路径 30–100 秒就能取完一个视频，
+# 连续切换文件过快会触发 115 风控；这里把各帧的上游读取按时间均匀铺开，
+# 让每个视频至少用这么久（处理结束时不足再补足）。本来就超过的视频不额外等待。
+# 设为 0 表示关闭节奏控制。
+DEFAULT_SPRITE_MIN_SECONDS = 75.0
 # ---- 运行节奏保护（长时间运行 / 5xx 风控） ----
 # 连续运行这么久后主动休息一次（分钟）。0 表示不按时间休息。
 DEFAULT_RUN_MINUTES = 119.0

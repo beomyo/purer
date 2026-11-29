@@ -56,6 +56,7 @@ from .constants import (
     DEFAULT_SERVER_PAUSE_FACTOR,
     DEFAULT_SERVER_PAUSE_MINUTES,
     DEFAULT_SPRITE_MIN_DURATION,
+    DEFAULT_SPRITE_MIN_SECONDS,
     DEFAULT_SPRITE_WIDTH,
     EXTRACT_TIMEOUT,
     GOOD_THUMBNAIL_BYTES,
@@ -82,7 +83,7 @@ from .ffmpeg import extract_frame, probe_duration
 from .httpcache import start_cache_proxy
 from .mp4sprite import SpriteIndexUnavailable, prepare_sprite_index
 from .mp4window import extract_frame_window
-from .pacing import hold_min_seconds
+from .pacing import SpritePacer, hold_min_seconds
 from .pauses import RestScheduler
 from .tswindow import TsWindowUnavailable, extract_ts_frames, prepare_ts_window
 from .paths import DEFAULT_FAILED
@@ -842,6 +843,7 @@ def scrape_one_sprite(
     source_client: WebDav | None = None,
     stall_timeout: float = STALL_TIMEOUT,
     min_duration: float = DEFAULT_SPRITE_MIN_DURATION,
+    min_seconds: float = DEFAULT_SPRITE_MIN_SECONDS,
     sprite_index: bool = True,
     sprite_window: bool = True,
     unsupported_codecs: frozenset[str] | None = None,
@@ -856,9 +858,21 @@ def scrape_one_sprite(
     真正需要的字节，再拼成稀疏本地文件在本地抽帧；格式不支持或索引不完整时退回
     逐帧远程读取（每帧仍然只做输入端定位，不会顺序读取整个文件）。
     时长不超过 min_duration（默认 300 秒）的视频主动跳过，不计入失败。
+    min_seconds 控制节奏：每个视频至少处理这么久（默认 75 秒），各帧的上游读取
+    按时间均匀铺开；本来就超过这个时长的视频不会额外等待。0 表示关闭。
     """
     count = cols * rows
-    log(f"  {cyan('▶')} {video.name}：开始生成雪碧图（{cols}x{rows}，{count} 帧）")
+    # 节奏从视频开始处理时计时；下面的索引/文件头读取花掉的时间会让后面的
+    # 时间点自然顺延，帧本身仍按绝对时间均匀发出。
+    pacer = SpritePacer(count, min_seconds)
+    pace_note = (
+        f"，每 {pacer.interval():.1f}s 一帧、至少 {min_seconds:g}s"
+        if pacer.enabled
+        else ""
+    )
+    log(
+        f"  {cyan('▶')} {video.name}：开始生成雪碧图（{cols}x{rows}，{count} 帧{pace_note}）"
+    )
     large_video = bool(video.size and video.size >= LARGE_VIDEO_BYTES)
     if large_video:
         log(
@@ -971,6 +985,7 @@ def scrape_one_sprite(
                 extract_timeout=extract_timeout,
                 serial=large_video,
                 task=task,
+                pacer=pacer,
             )
         except VideoSkipped:
             raise
@@ -1051,6 +1066,7 @@ def scrape_one_sprite(
                 extract_timeout=extract_timeout,
                 serial=large_video,
                 task=task,
+                pacer=pacer,
             )
         except TsWindowUnavailable as exc:
             ts_error = str(exc)
@@ -1083,6 +1099,7 @@ def scrape_one_sprite(
                 extract_timeout=extract_timeout,
                 serial=large_video,
                 task=task,
+                pacer=pacer,
             )
         except AviWindowUnavailable as exc:
             avi_error = str(exc)
@@ -1119,6 +1136,8 @@ def scrape_one_sprite(
                     raise VideoError("timeout", "已取消", phase="取帧")
                 if task is not None:
                     task.advance(index, count)
+                # 每帧一次时间点；重试不再额外等待
+                pacer.wait()
 
                 def grab(position: float = position, index: int = index) -> bytes:
                     limiter.wait(folder)
@@ -1262,6 +1281,11 @@ def scrape_one_sprite(
                 existing_thumbnails.add(thumb_name)
         except Exception as exc:  # noqa: BLE001 - 雪碧图已经上传成功，缩略图失败下次再补
             log(f"  {video.name}：缩略图生成失败（{exc}），下次运行会从雪碧图补上")
+    waited = pacer.finish()
+    if waited > 0.5:
+        log(
+            f"  {video.name}：按每视频至少 {min_seconds:g}s 的节奏等待 {waited:.1f}s"
+        )
     return filename, duration
 
 def scrape(
@@ -1291,6 +1315,7 @@ def scrape(
     sprite_grid: tuple[int, int] = (3, 3),
     sprite_width: int = DEFAULT_SPRITE_WIDTH,
     sprite_min_duration: float = DEFAULT_SPRITE_MIN_DURATION,
+    sprite_min_seconds: float = DEFAULT_SPRITE_MIN_SECONDS,
     min_video_seconds: float = DEFAULT_MIN_VIDEO_SECONDS,
     run_minutes: float = DEFAULT_RUN_MINUTES,
     rest_minutes: float = DEFAULT_REST_MINUTES,
@@ -1391,6 +1416,11 @@ def scrape(
                 )
             if skip_codecs:
                 log("不支持的编码直接跳过： " + ", ".join(sorted(skip_codecs)))
+            if sprite_min_seconds > 0:
+                log(
+                    f"取帧节奏：每个视频至少 {sprite_min_seconds:g}s，帧读取按时间均匀铺开"
+                    "（可用 --sprite-min-seconds 调整，0 表示关闭）"
+                )
             if sprite_min_duration > 0:
                 log(
                     f"只处理时长超过 {sprite_min_duration:g}s 的视频"
@@ -1665,6 +1695,7 @@ def scrape(
                         source_client=source_client,
                         stall_timeout=stall_timeout,
                         min_duration=sprite_min_duration,
+                        min_seconds=sprite_min_seconds,
                         sprite_index=sprite_index,
                         sprite_window=sprite_window,
                         unsupported_codecs=skip_codecs,
