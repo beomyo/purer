@@ -15,6 +15,7 @@ import 'package:purer/widgets/cloud/cloud_folder_display.dart';
 import 'package:purer/widgets/cloud/cloud_folder_picker.dart';
 import 'package:purer/widgets/cloud/cloud_log_page.dart';
 import 'package:purer/widgets/cloud/cloud_scrape_page.dart';
+import 'package:purer/widgets/common/basic/info_tooltip.dart';
 import 'package:purer/widgets/common/basic/scaffold.dart';
 import 'package:purer/widgets/common/extensions/build_context.dart';
 import 'package:purer_model/purer_model.dart';
@@ -69,8 +70,7 @@ class CloudSettingsPage extends StatelessWidget {
               ),
               SwitchListTile(
                 secondary: const Icon(Icons.fullscreen),
-                title: Text(l10n.settingsFullScreen),
-                subtitle: Text(l10n.settingsFullScreenDescription),
+                title: _titleWithInfo(l10n.settingsFullScreen, l10n.settingsFullScreenDescription),
                 value: settings.hideSystemStatusBar,
                 onChanged: (value) => settings.hideSystemStatusBar = value,
               ),
@@ -102,22 +102,19 @@ class CloudSettingsPage extends StatelessWidget {
               // opened: the option that a metered connection or a huge folder needs
               SwitchListTile(
                 secondary: const Icon(Icons.image_outlined),
-                title: Text(l10n.cloudShowThumbnails),
-                subtitle: Text(l10n.cloudShowThumbnailsDescription),
+                title: _titleWithInfo(l10n.cloudShowThumbnails, l10n.cloudShowThumbnailsDescription),
                 value: settings.cloudShowThumbnails,
                 onChanged: (value) => settings.cloudShowThumbnails = value,
               ),
               SwitchListTile(
                 secondary: const Icon(Icons.movie_outlined),
-                title: Text(l10n.cloudShowVideoThumbnails),
-                subtitle: Text(l10n.cloudShowVideoThumbnailsDescription),
+                title: _titleWithInfo(l10n.cloudShowVideoThumbnails, l10n.cloudShowVideoThumbnailsDescription),
                 value: settings.cloudVideoThumbnails,
                 onChanged: (value) => settings.cloudVideoThumbnails = value,
               ),
               SwitchListTile(
                 secondary: const Icon(Icons.cloud_upload_outlined),
-                title: Text(l10n.cloudThumbnailCacheEnable),
-                subtitle: Text(l10n.cloudThumbnailCacheEnableDescription),
+                title: _titleWithInfo(l10n.cloudThumbnailCacheEnable, l10n.cloudThumbnailCacheEnableDescription),
                 value: settings.cloudThumbnailCacheEnabled,
                 onChanged: (value) async {
                   if (!value) {
@@ -179,22 +176,19 @@ class CloudSettingsPage extends StatelessWidget {
               _SectionHeader(text: l10n.cloudLocalCacheSection),
               ListTile(
                 leading: const Icon(Icons.memory_outlined),
-                title: Text(l10n.cloudDecodeMemoryLimit),
-                subtitle: Text(l10n.cloudDecodeMemoryLimitDescription),
+                title: _titleWithInfo(l10n.cloudDecodeMemoryLimit, l10n.cloudDecodeMemoryLimitDescription),
                 trailing: Text(_decodeMemoryLabel(context, settings.cloudDecodeMemoryLimitMb)),
                 onTap: () => _pickDecodeMemoryLimit(context),
               ),
               ListTile(
                 leading: const Icon(Icons.sd_storage_outlined),
-                title: Text(l10n.cloudDiskCacheSize),
-                subtitle: Text(l10n.cloudDiskCacheSizeDescription),
+                title: _titleWithInfo(l10n.cloudDiskCacheSize, l10n.cloudDiskCacheSizeDescription),
                 trailing: Text(_sizeLabel(context, settings.cloudDiskCacheSizeMb)),
                 onTap: () => _pickDiskCacheSize(context),
               ),
               SwitchListTile(
                 secondary: const Icon(Icons.photo_size_select_large_outlined),
-                title: Text(l10n.cloudThumbnailDiskCache),
-                subtitle: Text(l10n.cloudThumbnailDiskCacheDescription),
+                title: _titleWithInfo(l10n.cloudThumbnailDiskCache, l10n.cloudThumbnailDiskCacheDescription),
                 value: settings.cloudThumbnailDiskCacheEnabled,
                 onChanged: (value) => settings.cloudThumbnailDiskCacheEnabled = value,
               ),
@@ -224,6 +218,17 @@ class CloudSettingsPage extends StatelessWidget {
           );
         },
       ),
+    );
+  }
+
+  // the explanation is behind an "i" instead of a subtitle line: the list
+  // stays compact, and the text is one tap away
+  static Widget _titleWithInfo(String title, String description) {
+    return Row(
+      children: [
+        Flexible(child: Text(title)),
+        InfoTooltip(description),
+      ],
     );
   }
 

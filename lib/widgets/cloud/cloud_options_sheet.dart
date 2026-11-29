@@ -1,4 +1,5 @@
 import 'package:purer/widgets/common/extensions/build_context.dart';
+import 'package:purer/widgets/common/basic/info_tooltip.dart';
 import 'package:material_ui/material_ui.dart';
 
 // Shared layout of the two option sheets (browser view options and viewer
@@ -103,10 +104,15 @@ class CloudOptionSection extends StatelessWidget {
 }
 
 // label above a row of choice chips
-Widget cloudOptionSectionTitle(BuildContext context, String text) {
+Widget cloudOptionSectionTitle(BuildContext context, String text, {String? info}) {
   return Padding(
     padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
-    child: Text(text, style: Theme.of(context).textTheme.titleSmall),
+    child: Row(
+      children: [
+        Flexible(child: Text(text, style: Theme.of(context).textTheme.titleSmall)),
+        if (info != null) InfoTooltip(info),
+      ],
+    ),
   );
 }
 
@@ -129,6 +135,8 @@ class CloudNumberStepper extends StatelessWidget {
   final ValueChanged<double> onChanged;
   final VoidCallback onTapValue;
   final bool enabled;
+  // shown behind an "i" next to the label instead of as a line below the row
+  final String? info;
 
   const new({
     super.key,
@@ -141,6 +149,7 @@ class CloudNumberStepper extends StatelessWidget {
     required this.onChanged,
     required this.onTapValue,
     this.enabled = true,
+    this.info,
   });
 
   double _stepped(int direction) {
@@ -161,7 +170,14 @@ class CloudNumberStepper extends StatelessWidget {
       child: Row(
         children: [
           const SizedBox(width: 8),
-          Expanded(child: Text(label, style: theme.textTheme.bodyMedium)),
+          Expanded(
+            child: Row(
+              children: [
+                Flexible(child: Text(label, style: theme.textTheme.bodyMedium)),
+                if (info != null) InfoTooltip(info!),
+              ],
+            ),
+          ),
           IconButton(
             visualDensity: VisualDensity.compact,
             icon: const Icon(Icons.remove_circle_outline, size: 22),

@@ -8,6 +8,7 @@ import 'package:purer/services/common/services.dart';
 import 'package:purer/services/log/purer_log.dart';
 import 'package:purer/services/media/cloud_traffic.dart';
 import 'package:purer/utils/file_utils.dart';
+import 'package:purer/widgets/common/basic/info_tooltip.dart';
 import 'package:purer/widgets/common/basic/scaffold.dart';
 import 'package:purer/widgets/common/extensions/build_context.dart';
 import 'package:flutter/services.dart';
@@ -159,8 +160,12 @@ class _CloudLogPageState extends State<CloudLogPage> {
       children: [
         SwitchListTile(
           secondary: const Icon(Icons.receipt_long_outlined),
-          title: Text(l10n.cloudLogEnable),
-          subtitle: Text(l10n.cloudLogEnableDescription),
+          title: Row(
+            children: [
+              Flexible(child: Text(l10n.cloudLogEnable)),
+              InfoTooltip(l10n.cloudLogEnableDescription),
+            ],
+          ),
           value: settings.cloudLogEnabled,
           onChanged: (value) => setState(() => settings.cloudLogEnabled = value),
         ),

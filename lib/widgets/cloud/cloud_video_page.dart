@@ -786,7 +786,12 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
       duration = controller.duration;
       // record the duration even when the user did not watch past the start
       if (duration > 0) settings.setCloudVideoDuration(storageUri, duration);
-      if (controller.currentPosition > 0) {
+      // a video that already has a thumbnail (scraped, extracted while
+      // browsing, or captured on an earlier exit) is left alone: capturing and
+      // uploading again would overwrite the same mirror file and pay for the
+      // frame twice
+      final hasThumbnail = await cloudVideoThumbnailExists(storageUri);
+      if (!hasThumbnail && controller.currentPosition > 0) {
         // bounded, so a stuck player cannot keep the controller alive forever
         bytes = await controller.captureFrame().timeout(const Duration(seconds: 2), onTimeout: () => null);
       }

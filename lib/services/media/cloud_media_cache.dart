@@ -389,6 +389,18 @@ class CloudMediaCache {
 
   // ---- frames ----
 
+  // whether the mirror already holds a frame for this video. It only lists the
+  // folder (memoized), so asking costs no download; used to avoid replacing an
+  // existing thumbnail and re-uploading it.
+  Future<bool> hasFrame(String uri) async {
+    if (!isReady) return false;
+    final unavailableUntil = _unavailableUntil;
+    if (unavailableUntil != null && DateTime.now().isBefore(unavailableUntil)) return false;
+    final folder = CloudSettings.cloudParentUrl(uri);
+    final frames = (await listing(folder)).frames;
+    return frames.containsKey(nameFor(uri));
+  }
+
   // reads a cached frame, or null when the cache is off, unconfigured, or the
   // frame is not there yet. Every failure is a miss, never an error shown to
   // the tile: extraction can always rebuild the frame.

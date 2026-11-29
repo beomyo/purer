@@ -719,9 +719,20 @@ Future<(ui.Image, int, int)?> loadCloudSpriteSheet(String uri, {required int cel
 // stop competing with the listing of the folder being opened
 void abandonCloudImages(Iterable<String> uris) => cloudImageLoader.abandon(uris);
 
+// whether a thumbnail already exists for this video, locally or in the shared
+// mirror, without downloading anything
+Future<bool> cloudVideoThumbnailExists(String uri) async {
+  if (await cloudDiskCache.has('${CloudAwareMediaFetchService._videoThumbnailCachePrefix}$uri')) return true;
+  return cloudMediaCache.hasFrame(uri);
+}
+
 // stores a frame captured while the user was watching the video, so the grid can
 // show a thumbnail without asking the server to extract one
 Future<void> saveCloudVideoThumbnail(String uri, Uint8List bytes, {int? durationMillis}) async {
+  // a frame already there (scraped, extracted, or captured on an earlier exit)
+  // must not be replaced: the upload would spend traffic to overwrite the same
+  // mirror file
+  if (await cloudVideoThumbnailExists(uri)) return;
   await cloudDiskCache.put('${CloudAwareMediaFetchService._videoThumbnailCachePrefix}$uri', bytes);
   await cloudMediaCache.put(
     uri,

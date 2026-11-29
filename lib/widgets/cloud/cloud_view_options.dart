@@ -4,6 +4,7 @@ import 'package:purer/services/media/cloud_fetch_service.dart';
 import 'package:purer/theme/icons.dart';
 import 'package:purer/widgets/cloud/cloud_options_sheet.dart';
 import 'package:purer/widgets/common/extensions/build_context.dart';
+import 'package:purer/widgets/common/basic/info_tooltip.dart';
 import 'package:material_ui/material_ui.dart';
 
 Future<void> showCloudViewOptions(
@@ -489,13 +490,17 @@ class CloudViewOptionsSheet extends StatelessWidget {
     final l10n = context.l10n;
     return [
       SwitchListTile(
-        title: Text(l10n.cloudSeamlessSwitch),
-        subtitle: Text(l10n.cloudSeamlessSwitchDescription),
+        title: Row(
+          children: [
+            Flexible(child: Text(l10n.cloudSeamlessSwitch)),
+            InfoTooltip(l10n.cloudSeamlessSwitchDescription),
+          ],
+        ),
         value: settings.cloudSeamlessSwitch,
         onChanged: (v) => settings.cloudSeamlessSwitch = v,
       ),
       const Divider(height: 8),
-      _sectionTitle(context, l10n.cloudThumbnailQuality),
+      _sectionTitle(context, l10n.cloudThumbnailQuality, info: l10n.cloudThumbnailQualityDescription),
       _chips<String>(
         values: CloudSettings.cloudThumbnailQualities,
         selected: settings.cloudThumbnailQuality,
@@ -510,13 +515,6 @@ class CloudViewOptionsSheet extends StatelessWidget {
           cache.clear();
           cache.clearLiveImages();
         },
-      ),
-      Padding(
-        padding: const EdgeInsets.fromLTRB(16, 2, 16, 0),
-        child: Text(
-          l10n.cloudThumbnailQualityDescription,
-          style: Theme.of(context).textTheme.bodySmall,
-        ),
       ),
       // the decoded bitmap budget is a local cache setting and only exists on
       // the app settings page: editing it from here too made two places write
@@ -548,6 +546,7 @@ class CloudViewOptionsSheet extends StatelessWidget {
       if (videoThumbnails) ...[
         CloudNumberStepper(
           label: l10n.cloudVideoThumbnailPosition,
+          info: l10n.cloudVideoThumbnailPositionDescription,
           valueLabel: '${videoThumbnailPercent.toStringAsFixed(0)}%',
           value: videoThumbnailPercent,
           min: CloudSettings.minVideoThumbnailPercent,
@@ -555,13 +554,6 @@ class CloudViewOptionsSheet extends StatelessWidget {
           step: 5,
           onChanged: (v) => settings.cloudVideoThumbnailPercent = v,
           onTapValue: () => _showCustomVideoPercentDialog(context),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
-          child: Text(
-            l10n.cloudVideoThumbnailPositionDescription,
-            style: Theme.of(context).textTheme.bodySmall,
-          ),
         ),
         SwitchListTile(
           title: Text(l10n.cloudThumbnailRatePerFolder),
@@ -874,7 +866,7 @@ class CloudViewOptionsSheet extends StatelessWidget {
     action();
   }
 
-  Widget _sectionTitle(BuildContext context, String text) => cloudOptionSectionTitle(context, text);
+  Widget _sectionTitle(BuildContext context, String text, {String? info}) => cloudOptionSectionTitle(context, text, info: info);
 
   Widget _chipRow(BuildContext context, String label, String selected, ValueChanged<String> onSelected) {
     return Padding(
