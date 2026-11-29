@@ -76,9 +76,7 @@ src/                   实现代码
   pacing.py            每个视频的最低处理时间（跳过太快时随机补足，规避 115 风控）
   compress.py          上传前用 caesiumclt 压缩缩略图/雪碧图
   ...（urls/errors/rate/retry/settings/constants/paths/runtime）
-tools/
-  caesiumclt/          caesiumclt.exe（上传前压缩用的命令行工具，随项目一起提供）
-  recompress_cache.py  一次性脚本：把缓存里已有的图片重新压缩后上传
+tools/caesiumclt/     caesiumclt.exe（上传前压缩用的命令行工具，随项目一起提供）
 scraper_config.json    配置（首次运行后生成，含明文密码）
 scraper.log            运行日志（完整）
 scraper_success.log    成功记录（每个生成的缩略图/雪碧图一行，含文件夹与源地址）
@@ -276,26 +274,8 @@ https://host/dav/cache/media/movies/00.10.00_vid.mp4~5x5.jpg
   时一律**保留原图**，不会让刮削失败。
 - `--no-compress` 本次不压缩；也可以用配置 JSON 的 `caesium` 指定工具路径。
   找不到 caesiumclt 时启动日志提示一次，之后照常上传未压缩的图片。
-- 已经上传到缓存的旧图片（在加入压缩功能之前生成的）不会被刮削流程改动，用下面的
-  脚本批量处理。
-
-### 重新压缩已有缓存（一次性脚本）
-
-`tools/recompress_cache.py` 会递归列出缓存根下的所有 `.jpg`，下载 → 压缩 → 上传覆盖。
-UC 允许 16 并发，所以默认 `--jobs 16`。建议先 dry-run 看能省多少：
-
-```bat
-python tools\recompress_cache.py --dry-run --limit 50
-python tools\recompress_cache.py
-```
-
-- 读取同一个 `scraper_config.json` 里的缓存地址、账号和密码，也可以用
-  `--cache-server` / `--cache-folder` / `--cache-user` / `--cache-password` 覆盖。
-- 只处理 `.jpg`，不读源视频、不动失败标记；下载或上传失败会重试（`--retries`，默认 2），
-  单张失败不影响其它图片。
-- 只有省下的体积达到 `--min-saving`（默认 3%）才上传覆盖，所以**重复运行不会反复压缩**，
-  已经压过的图片会被跳过。
-- 只替换图片内容，文件名和目录不变，App 照常命中缓存。
+- 已经上传到缓存的旧图片（在加入压缩功能之前生成的）不会被刮削流程改动；
+  新生成的缩略图和雪碧图都会自动压缩。
 
 ## 无效缩略图清理
 
