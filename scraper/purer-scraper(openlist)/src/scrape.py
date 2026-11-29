@@ -89,6 +89,7 @@ from .urls import (
     cache_base_name,
     cache_bust,
     display_url,
+    duration_from_name,
     is_avi_url,
     is_hls_url,
     is_under,
@@ -288,49 +289,57 @@ def scrape_one(
             if task is not None:
                 task.set_phase("读时长")
             header_value: float | None = None
-            if avi and range_ok and source_client is not None and hasattr(source_client, "probe_avi_duration"):
-                header_reader = getattr(source_client, "probe_avi_header", None)
-                if header_reader is not None:
-                    real_avi, header_value = header_reader(video.url)
-                else:
-                    real_avi, header_value = True, source_client.probe_avi_duration(video.url)
-                if not real_avi:
-                    # 扩展名是 .avi，但封装不是 AVI：AVI 专属参数会失效，按普通视频处理
-                    avi = False
-                    header_value = None
-                    log(f"  {video.name}：扩展名是 .avi，但封装不是 AVI，改用普通方式取帧")
-            if header_value is not None:
-                duration = header_value
-                header_duration = True
-                log(f"  {video.name}：从 AVI 文件头读取时长 {header_value:.0f}s")
-            elif range_ok:
-                try:
-                    duration = _probe_duration_cached(
-                        ffprobe,
-                        ffmpeg_url,
-                        ffmpeg_token,
-                        insecure,
-                        cache_url=video.url,
-                        cache_size=video.size,
-                        timeout=current_probe_timeout,
-                        label=f"{video.name} 读时长",
-                        stall_timeout=stall_timeout,
-                        task=task,
-                    )
-                except VideoError as exc:
-                    # 卡死（不可重试）直接放弃远端读取：马上改走局部窗口兜底，
-                    # 不必再花一个卡死周期去尝试抽帧。
-                    if (
-                        runtime.cancel_event.is_set()
-                        or not exc.retryable
-                        or exc.reason in ("notfound", "auth")
-                        or not fallback_retry
-                    ):
-                        raise
-                    probe_error = exc
-                    duration = None
+            name_duration = duration_from_name(video.name)
+            if name_duration is not None and not avi and range_ok:
+                # 预处理过的视频把时长写在文件名里：直接用，省掉一次远程读时长。
+                # .avi 例外：扩展名可能不准，仍要读文件头顺便确认封装格式；
+                # 服务器不支持 Range 时也不用：此时按时长跳到 80% 会顺序读整个大文件。
+                duration = name_duration
+                log(f"  {video.name}：文件名带时长 {name_duration:.0f}s，跳过读时长")
             else:
-                duration = None
+                if avi and range_ok and source_client is not None and hasattr(source_client, "probe_avi_duration"):
+                    header_reader = getattr(source_client, "probe_avi_header", None)
+                    if header_reader is not None:
+                        real_avi, header_value = header_reader(video.url)
+                    else:
+                        real_avi, header_value = True, source_client.probe_avi_duration(video.url)
+                    if not real_avi:
+                        # 扩展名是 .avi，但封装不是 AVI：AVI 专属参数会失效，按普通视频处理
+                        avi = False
+                        header_value = None
+                        log(f"  {video.name}：扩展名是 .avi，但封装不是 AVI，改用普通方式取帧")
+                if header_value is not None:
+                    duration = header_value
+                    header_duration = True
+                    log(f"  {video.name}：从 AVI 文件头读取时长 {header_value:.0f}s")
+                elif range_ok:
+                    try:
+                        duration = _probe_duration_cached(
+                            ffprobe,
+                            ffmpeg_url,
+                            ffmpeg_token,
+                            insecure,
+                            cache_url=video.url,
+                            cache_size=video.size,
+                            timeout=current_probe_timeout,
+                            label=f"{video.name} 读时长",
+                            stall_timeout=stall_timeout,
+                            task=task,
+                        )
+                    except VideoError as exc:
+                        # 卡死（不可重试）直接放弃远端读取：马上改走局部窗口兜底，
+                        # 不必再花一个卡死周期去尝试抽帧。
+                        if (
+                            runtime.cancel_event.is_set()
+                            or not exc.retryable
+                            or exc.reason in ("notfound", "auth")
+                            or not fallback_retry
+                        ):
+                            raise
+                        probe_error = exc
+                        duration = None
+                else:
+                    duration = None
             probe_done = True
 
         safe_avi = (
@@ -865,7 +874,15 @@ def scrape_one_sprite(
             context={"url": video.url},
         )
 
-    duration: float | None = None
+    # 预处理过的视频把时长写在文件名里：直接采用，后面可以省掉读索引/ffprobe
+    name_duration = duration_from_name(video.name)
+    if name_duration is not None and min_duration > 0 and name_duration <= min_duration:
+        # 短片：不读索引、不 ffprobe，连 TS/AVI 探测都省掉
+        raise VideoSkipped(
+            f"时长 {name_duration:.0f}s 未超过雪碧图下限 {min_duration:g}s",
+            duration=name_duration,
+        )
+    duration: float | None = name_duration
     frames: list[bytes] | None = None
 
     # ---- TS/M2TS：先花 4KB 判断是不是 TS，是的话跳过 MP4 索引 ----
@@ -961,7 +978,7 @@ def scrape_one_sprite(
         if index_error is not None:
             log(f"  {video.name}：MP4 索引快速路径不可用（{index_error}），改用远程抽帧")
             frames = None
-            duration = None
+            duration = name_duration
 
     # ---- 兜底：逐帧远程读取（行为与旧版一致） ----
     if (
@@ -1509,17 +1526,23 @@ def scrape(
                                     stats.bump(removed=removed_here)
                                     log(f"  已清理旧格子雪碧图 {removed_here} 个：{video.name}")
                     else:
-                        cached_duration = durations.get(video.url, video.size)
+                        name_duration = duration_from_name(video.name)
+                        known_duration = (
+                            name_duration
+                            if name_duration is not None
+                            else durations.get(video.url, video.size)
+                        )
                         if (
                             not dry_run
                             and sprite_min_duration > 0
-                            and cached_duration is not None
-                            and cached_duration <= sprite_min_duration
+                            and known_duration is not None
+                            and known_duration <= sprite_min_duration
                         ):
-                            # 之前已经记录过是短片：不再创建任务、不再读时长
+                            # 文件名带时长或之前记录过是短片：不再创建任务、不再读时长
                             skipped_short_scan += 1
+                            origin = "文件名" if name_duration is not None else "已记录"
                             log_short(
-                                f"{video.name} · 已记录 {cached_duration:.0f}s"
+                                f"{video.name} · {origin} {known_duration:.0f}s"
                                 f" ≤ {sprite_min_duration:g}s · "
                                 f"{display_url(folder)} · {video.url}"
                             )

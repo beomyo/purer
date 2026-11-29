@@ -98,6 +98,22 @@ def is_under(url: str, root: str) -> bool:
     return u[0] == r[0] and u[1] == r[1] and (u[2] == r[2] or u[2].startswith(r[2] + "/"))
 
 
+def duration_from_name(name: str) -> float | None:
+    """从文件名开头的 ``HH.MM.SS_`` 前缀读出时长（秒）；没有前缀返回 None。
+
+    预处理过的视频把时长写进了文件名，直接用它就不用再 ffprobe 或读 MP4 索引，
+    省掉一次远程读取；转出来的时长与 App 从同名缩略图前缀还原的完全一致。
+    """
+    match = DURATION_PREFIX.match(name)
+    if match is None:
+        return None
+    hours, minutes, seconds = (int(part) for part in match.groups())
+    if minutes >= 60 or seconds >= 60:
+        return None
+    total = hours * 3600 + minutes * 60 + seconds
+    return float(total) if total > 0 else None
+
+
 def duration_prefix(duration_seconds: float) -> str:
     total = int(math.floor(duration_seconds + 0.5))
     hours = total // 3600
