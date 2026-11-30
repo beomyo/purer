@@ -55,6 +55,9 @@ mixin FeedbackMixin {
   // provide the messenger if feedback happens as the widget is disposed
   void showFeedbackWithMessenger(BuildContext context, ScaffoldMessengerState messenger, FeedbackType type, String message, [SnackBarAction? action]) {
     settings.timeToTakeAction.getSnackBarDuration(action != null).then((duration) {
+      // the duration may come from a platform channel (the accessibility
+      // timing): the page can be gone by the time it answers
+      if (!context.mounted) return;
       final start = DateTime.now();
       final theme = Theme.of(context);
       final snackBarTheme = theme.snackBarTheme;

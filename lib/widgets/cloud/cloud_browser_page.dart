@@ -126,6 +126,11 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   DateTime _endGuardUntil = DateTime.fromMillisecondsSinceEpoch(0);
   final Map<String, DateTime> _siblingRetryAfter = {};
   int _snapshotEntryCount = 0;
+  // The listing request whose result may be applied. A folder can be opened
+  // again while an earlier listing is still in flight (a slow server, and the
+  // user going back and forth); the old response must neither overwrite the
+  // newer listing nor turn a successful page into an error.
+  int _fetchToken = 0;
 
   // over-scroll progress towards the next sibling folder (mosaic only)
   final ValueNotifier<double> _nextFolderProgress = ValueNotifier(0);
@@ -237,9 +242,15 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
         SettingKeys.cloudVideoLayoutKey,
         SettingKeys.cloudFolderLayoutsKey,
         SettingKeys.cloudLayoutPerFolderKey,
+        // the horizontal/vertical mosaic is a different widget tree, not just a
+        // paint option: without this the setting only applied on a later rebuild
+        SettingKeys.cloudMosaicScrollDirectionKey,
         // the decode quality is part of the tile keys, so a change rebuilds
         // them and re-resolves their providers at the new cap
         SettingKeys.cloudThumbnailQualityKey,
+        // the list layout reads the loading state directly (only the tiles of
+        // the other layouts select it)
+        SettingKeys.cloudVideoThumbnailsKey,
         // sprite animation options change how the tiles animate
         SettingKeys.cloudSpriteAnimationEnabledKey,
         SettingKeys.cloudSpriteAnimationSpeedKey,
@@ -990,9 +1001,8 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
 
   bool _onScrollNotification(ScrollNotification notification) {
     if (notification.depth != 0) return false;
-    if (notification is ScrollUpdateNotification) {
-      _updateSpritePlaybackBand();
-    }
+    // the playback band is already refreshed by the controller listener
+    // (`_onScroll`); doing it here too ran the same layout work twice per tick
     if (notification is ScrollEndNotification) {
       _overscrollLocked = false;
     }
@@ -1152,12 +1162,16 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   // fresh listing replaces them
   Future<void> _fetch({bool keepContent = false}) async {
     final url = _currentUrl;
+    final token = ++_fetchToken;
     if (!keepContent) {
       _state.value = _LoadState.loading;
       _folders.value = [];
       _media.value = [];
       // sprite availability belongs to the folder being left
       _spriteUris = {};
+      // ... and so does the knowledge that this folder's sprite index is known:
+      // the filter must stay inactive until the new mirror listing answers
+      _spriteIndexUrl = null;
     }
     try {
       final client = cloudRegistry.clientForServer(widget.server);
@@ -1165,7 +1179,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
         throw StateError('找不到该服务');
       }
       final resources = await client.list(url);
-      if (!mounted || url != _currentUrl) return;
+      if (!mounted || url != _currentUrl || token != _fetchToken) return;
 
       final previous = keepContent ? {for (final entry in _media.value) entry.uri: entry} : const <String, PurerEntry>{};
       final snapshot = _snapshotFrom(resources, previous: previous);
@@ -1206,9 +1220,10 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
         }
       });
     } catch (error) {
-      if (!mounted || url != _currentUrl) return;
+      if (!mounted || url != _currentUrl || token != _fetchToken) return;
       if (keepContent) {
-        ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(cloudErrorText(error))));
+        // a pull-to-refresh keeps the tiles: report the failure in place
+        _showMessage(cloudErrorText(error), type: FeedbackType.warn);
         return;
       }
       _error.value = cloudErrorText(error);
@@ -1364,9 +1379,12 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     );
   }
 
-  void _showMessage(String message) {
+  // every result of an action goes through the app's own feedback widget, so
+  // the browser shows the same colors, durations and accessibility timing as
+  // the other pages (a plain `SnackBar` looked different from the rest)
+  void _showMessage(String message, {FeedbackType type = FeedbackType.info}) {
     if (!mounted) return;
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(message)));
+    showFeedback(context, type, message);
   }
 
   Future<bool> _confirm({required String title, required String message}) async {
@@ -1608,7 +1626,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     if (picked == null || !mounted) return null;
     final (server, folder) = picked;
     if (server.id != widget.server.id) {
-      _showMessage(context.l10n.cloudMoveSameServerOnly);
+      _showMessage(context.l10n.cloudMoveSameServerOnly, type: FeedbackType.warn);
       return null;
     }
     return (server, folder.endsWith('/') ? folder : '$folder/');
@@ -1703,7 +1721,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     if (picked == null || !mounted) return;
     final targetFolder = picked.$2;
     if (_sameFolder(targetFolder, _currentUrl)) {
-      _showMessage(context.l10n.cloudMoveSameFolder);
+      _showMessage(context.l10n.cloudMoveSameFolder, type: FeedbackType.warn);
       return;
     }
     final entriesByOldUri = {for (final entry in selected) entry.uri: entry};
@@ -1787,7 +1805,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       await client.move(oldUri, newUri);
     } catch (error) {
       if (!mounted) return;
-      _showMessage('${context.l10n.cloudRenameFailed}: ${cloudErrorText(error)}');
+      _showMessage('${context.l10n.cloudRenameFailed}: ${cloudErrorText(error)}', type: FeedbackType.warn);
       return;
     }
     if (!mounted) return;
@@ -1806,7 +1824,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     final source = CloudSettings.cloudFolderKey(folder.url);
     if (_sameFolder(targetUrl, folder.url)) return;
     if (targetUrl.startsWith(source)) {
-      _showMessage(context.l10n.cloudMoveIntoItself);
+      _showMessage(context.l10n.cloudMoveIntoItself, type: FeedbackType.warn);
       return;
     }
     final client = cloudRegistry.clientForServer(widget.server);
@@ -1815,7 +1833,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       await client.move(folder.url, targetUrl);
     } catch (error) {
       if (!mounted) return;
-      _showMessage('${context.l10n.cloudMoveFailed}: ${cloudErrorText(error)}');
+      _showMessage('${context.l10n.cloudMoveFailed}: ${cloudErrorText(error)}', type: FeedbackType.warn);
       return;
     }
     await _syncFolderMove(folder.url, targetUrl);
@@ -1835,7 +1853,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       await client.move(folder.url, targetUrl);
     } catch (error) {
       if (!mounted) return;
-      _showMessage('${context.l10n.cloudRenameFailed}: ${cloudErrorText(error)}');
+      _showMessage('${context.l10n.cloudRenameFailed}: ${cloudErrorText(error)}', type: FeedbackType.warn);
       return;
     }
     await _syncFolderMove(folder.url, targetUrl);
@@ -1901,7 +1919,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   Future<void> _regenerateSelectedThumbnails() async {
     final entries = _selectedEntries.where((e) => e.isVideo).toList();
     if (entries.isEmpty) {
-      _showMessage(context.l10n.cloudRegenerateNone);
+      _showMessage(context.l10n.cloudRegenerateNone, type: FeedbackType.warn);
       return;
     }
     final service = mediaFetchService;
@@ -1977,7 +1995,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     if (service is! CloudAwareMediaFetchService) return;
     final videos = _media.value.where((e) => e.isVideo).toList();
     if (videos.isEmpty) {
-      _showMessage(context.l10n.cloudSpriteNone);
+      _showMessage(context.l10n.cloudSpriteNone, type: FeedbackType.warn);
       return;
     }
     final progress = ValueNotifier<(int, int)>((0, videos.length));
@@ -2050,7 +2068,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       });
     } catch (error) {
       if (!mounted) return;
-      _showMessage('${context.l10n.cloudDeleteFailed}: ${cloudErrorText(error)}');
+      _showMessage('${context.l10n.cloudDeleteFailed}: ${cloudErrorText(error)}', type: FeedbackType.warn);
     }
   }
 
@@ -2087,7 +2105,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     if (result == true) {
       _showMessage(context.l10n.genericSuccessFeedback);
     } else if (result == false) {
-      _showMessage(context.l10n.genericFailureFeedback);
+      _showMessage(context.l10n.genericFailureFeedback, type: FeedbackType.warn);
     }
   }
 
@@ -2107,10 +2125,10 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
         _showMessage(context.l10n.cloudProgressImported(count));
         if (mounted) setState(() {});
       } else {
-        _showMessage(context.l10n.genericFailureFeedback);
+        _showMessage(context.l10n.genericFailureFeedback, type: FeedbackType.warn);
       }
     } catch (_) {
-      _showMessage(context.l10n.genericFailureFeedback);
+      _showMessage(context.l10n.genericFailureFeedback, type: FeedbackType.warn);
     }
   }
 
@@ -3443,9 +3461,16 @@ class _CloudTile extends StatelessWidget {
         onImageInfo: (info) => onImageInfo?.call(entry, info),
       );
     }
-    // videos already watched are dimmed
+    // videos already watched are dimmed. A translucent overlay looks the same
+    // as `Opacity` but does not push a save layer for every tile of the grid.
     if (watched) {
-      content = Opacity(opacity: 0.55, child: content);
+      content = Stack(
+        fit: StackFit.expand,
+        children: [
+          content,
+          const ColoredBox(color: Color(0x73000000)),
+        ],
+      );
     }
     if (showName || showSize || showDimensions) {
       final sizeBytes = entry.sizeBytes;

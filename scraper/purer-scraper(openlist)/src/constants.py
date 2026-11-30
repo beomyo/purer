@@ -41,7 +41,7 @@ FAILURE_LABELS = {
 
 # ---- 与 App 一致的抽帧频率与超时 ----
 
-DEFAULT_PERCENT = 80.0      # 桌面端默认取 80% 位置（App 默认 20%；可用 --percent 改）
+DEFAULT_PERCENT = 80.0      # 与 App 默认一致（80%；可用 --percent 改）
 DEFAULT_RATE = 1.0          # 次/秒（115 风控敏感，桌面端默认降到 1）
 MIN_RATE = 1.0
 MAX_RATE = 20.0             # App 设置范围为 1–20

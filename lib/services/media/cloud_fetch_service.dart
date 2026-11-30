@@ -243,13 +243,30 @@ const String _thumbCopyMetaPrefix = 'thumb-copy-meta:';
 // above this the copy is resized down: a larger copy would cost more CPU and
 // disk for a tile that is rarely shown that large
 const int _thumbCopyMaxDim = 1600;
-// at most this many encodes run (serialized) at once, so browsing a large
-// folder never queues hundreds of background encodes
+// at most this many copies wait for the next idle moment, so browsing a large
+// folder never holds hundreds of decoded images (or encodes) at once
 const int _thumbCopyMaxPending = 3;
+// a picture decoded during a scroll is not encoded at once: the queue only
+// drains once no new tile has been decoded for this long. Encoding every tile
+// the user scrolled past meant a fresh isolate and a full RGBA readback for
+// each picture, competing with the scroll itself.
+const Duration _thumbCopyIdleDelay = Duration(milliseconds: 900);
 
 final Map<String, int> _thumbCopyDims = {};
 final Set<String> _thumbCopyQueued = {};
-int _thumbCopyPending = 0;
+final List<_ThumbCopyJob> _thumbCopyJobs = [];
+Timer? _thumbCopyIdleTimer;
+bool _thumbCopyDraining = false;
+
+class _ThumbCopyJob {
+  final String uri;
+  // a clone of the decoded image: the tile disposes its own `ImageInfo` as soon
+  // as it is replaced, while this copy is only read when the queue drains
+  final ui.Image image;
+  final int targetDim;
+
+  new(this.uri, this.image, this.targetDim);
+}
 
 String _thumbCopyDataKey(String uri) => '$_thumbCopyDataPrefix$uri';
 String _thumbCopyMetaKey(String uri) => '$_thumbCopyMetaPrefix$uri';
@@ -279,9 +296,9 @@ Future<Uint8List?> _smallThumbnailOf(String uri, int maxDim) async {
   return bytes;
 }
 
-// Stores a JPEG copy of a cloud image that was just displayed. Called from the
-// thumbnail widget, on the UI isolate, but the encoding itself runs in a
-// separate isolate and never blocks a frame.
+// Queues a JPEG copy of a cloud image that was just displayed. The copy is
+// encoded after a short idle period, in a separate isolate, so it never blocks
+// a frame or competes with the tiles of a scroll.
 Future<void> cacheCloudThumbnailCopy(String uri, ui.Image image) async {
   if (!isCloudUri(uri) || !settings.cloudThumbnailDiskCacheEnabled) return;
   final width = image.width;
@@ -291,29 +308,80 @@ Future<void> cacheCloudThumbnailCopy(String uri, ui.Image image) async {
   final targetDim = math.min(longest, _thumbCopyMaxDim);
   final known = await _thumbCopyDim(uri);
   if (known >= targetDim * 0.9) return;
-  // a queue is already draining: this picture gets its copy on a later visit
-  if (_thumbCopyPending >= _thumbCopyMaxPending) return;
   if (!_thumbCopyQueued.add(uri)) return;
-  _thumbCopyPending++;
+  ui.Image? copy;
   try {
+    copy = image.clone();
+  } catch (_) {
+    copy = null;
+  }
+  if (copy == null) {
+    _thumbCopyQueued.remove(uri);
+    return;
+  }
+  // keep the newest few: when the queue is full the oldest picture is the one
+  // most likely to be far off screen by now
+  if (_thumbCopyJobs.length >= _thumbCopyMaxPending) {
+    final dropped = _thumbCopyJobs.removeAt(0);
+    dropped.image.dispose();
+    _thumbCopyQueued.remove(dropped.uri);
+  }
+  _thumbCopyJobs.add(_ThumbCopyJob(uri, copy, targetDim));
+  _scheduleThumbCopyDrain();
+}
+
+// Restarts the idle timer on every decoded picture: the queue is encoded only
+// once the tiles have settled.
+void _scheduleThumbCopyDrain() {
+  _thumbCopyIdleTimer?.cancel();
+  _thumbCopyIdleTimer = Timer(_thumbCopyIdleDelay, () {
+    _thumbCopyIdleTimer = null;
+    _drainThumbCopyJobs();
+  });
+}
+
+void _drainThumbCopyJobs() {
+  if (_thumbCopyDraining || _thumbCopyJobs.isEmpty) return;
+  final jobs = List.of(_thumbCopyJobs);
+  _thumbCopyJobs.clear();
+  _thumbCopyDraining = true;
+  unawaited(() async {
+    try {
+      for (final job in jobs) {
+        await _encodeThumbCopy(job);
+      }
+    } finally {
+      _thumbCopyDraining = false;
+      // pictures decoded while these were encoding wait for the next pause
+      if (_thumbCopyJobs.isNotEmpty) _scheduleThumbCopyDrain();
+    }
+  }());
+}
+
+Future<void> _encodeThumbCopy(_ThumbCopyJob job) async {
+  final image = job.image;
+  try {
+    final width = image.width;
+    final height = image.height;
+    final longest = math.max(width, height);
+    final scale = longest > job.targetDim ? job.targetDim / longest : 1.0;
     final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
     if (data == null) return;
     final rgba = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
-    final scale = longest > _thumbCopyMaxDim ? _thumbCopyMaxDim / longest : 1.0;
     final jpeg = await Isolate.run(() => _encodeThumbnailJpeg(rgba, width, height, scale));
     if (jpeg == null || jpeg.isEmpty) return;
     final encodedDim = (longest * scale).round();
-    if ((_thumbCopyDims[uri] ?? 0) >= encodedDim) return;
-    await cloudDiskCache.put(_thumbCopyDataKey(uri), jpeg);
+    if ((_thumbCopyDims[job.uri] ?? 0) >= encodedDim) return;
+    await cloudDiskCache.put(_thumbCopyDataKey(job.uri), jpeg);
     final meta = ByteData(4)..setUint32(0, encodedDim);
-    await cloudDiskCache.put(_thumbCopyMetaKey(uri), meta.buffer.asUint8List());
+    await cloudDiskCache.put(_thumbCopyMetaKey(job.uri), meta.buffer.asUint8List());
     if (_thumbCopyDims.length > 4000) _thumbCopyDims.clear();
-    _thumbCopyDims[uri] = encodedDim;
+    _thumbCopyDims[job.uri] = encodedDim;
   } catch (error) {
-    purerLog.debug(PurerLogCategory.thumbnail, '缓存缩略图副本失败 ${PurerLog.redactUrl(uri)} error=$error');
+    purerLog.debug(PurerLogCategory.thumbnail, '缓存缩略图副本失败 ${PurerLog.redactUrl(job.uri)} error=$error');
   } finally {
-    _thumbCopyQueued.remove(uri);
-    _thumbCopyPending--;
+    image.dispose();
+    _thumbCopyQueued.remove(job.uri);
   }
 }
 
@@ -329,6 +397,12 @@ Future<void> evictCloudThumbnailCopy(String uri) async {
 void resetCloudThumbnailCaches() {
   _thumbCopyDims.clear();
   _thumbCopyQueued.clear();
+  _thumbCopyIdleTimer?.cancel();
+  _thumbCopyIdleTimer = null;
+  for (final job in _thumbCopyJobs) {
+    job.image.dispose();
+  }
+  _thumbCopyJobs.clear();
   for (final key in _decodedSpriteSheets.keys.toList()) {
     final entry = _decodedSpriteSheets.remove(key)!;
     entry.evicted = true;

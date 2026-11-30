@@ -36,6 +36,9 @@ class _CloudVideoBrowserSheetState extends State<CloudVideoBrowserSheet> {
   late String _folderUrl;
   List<CloudResource> _folders = const [];
   List<CloudResource> _videos = const [];
+  // only the latest listing may be applied: opening a folder and going up again
+  // quickly could show the listing of the folder that was just left
+  int _fetchToken = 0;
 
   @override
   void initState() {
@@ -65,6 +68,7 @@ class _CloudVideoBrowserSheetState extends State<CloudVideoBrowserSheet> {
   bool get _canGoUp => _folderUrl != _serverRoot;
 
   Future<void> _fetch() async {
+    final token = ++_fetchToken;
     _state.value = .loading;
     _error.value = '';
     final client = cloudRegistry.clientForUrl(_folderUrl);
@@ -75,13 +79,13 @@ class _CloudVideoBrowserSheetState extends State<CloudVideoBrowserSheet> {
     }
     try {
       final resources = await client.list(_folderUrl);
-      if (!mounted) return;
+      if (!mounted || token != _fetchToken) return;
       final descending = settings.cloudSort == 'nameDesc';
       _folders = sortCloudResourcesByName(resources.where((v) => v.isCollection), descending: descending);
       _videos = sortCloudResourcesByName(resources.where((v) => !v.isCollection && MimeTypes.isVideo(cloudMimeForResource(v))), descending: descending);
       _state.value = .ready;
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || token != _fetchToken) return;
       _error.value = cloudErrorText(error);
       _state.value = .error;
     }

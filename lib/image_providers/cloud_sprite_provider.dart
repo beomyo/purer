@@ -16,13 +16,28 @@ final ValueNotifier<Rect?> cloudSpritePlaybackBand = ValueNotifier(null);
 // tile overlay that draws the progress ring around the play icon. A sheet's
 // animation is the only writer; every tile of that video listens to the same
 // notifier, so the ring always matches the frame on screen.
-final Map<String, ValueNotifier<double>> _spriteProgressNotifiers = {};
+//
+// A tile that is rebuilt (or a folder that is revisited) must find the same
+// instance the animation is writing to, so the notifiers are kept, but only
+// the most recently used ones: a long session over a large library would
+// otherwise keep one per video forever. They are removed from the map (not
+// disposed) because a tile may still be listening to one that is evicted.
+const int _maxSpriteProgressNotifiers = 4096;
+final Map<String, ValueNotifier<double>> _spriteProgressNotifiers = <String, ValueNotifier<double>>{};
 
 ValueNotifier<double> cloudSpriteProgressNotifier(String uri) {
-  // the notifiers are never removed: a tile that is rebuilt (or a folder that
-  // is revisited) must find the same instance the animation is writing to.
-  // One double per video seen in the session is a negligible memo.
-  return _spriteProgressNotifiers.putIfAbsent(uri, () => ValueNotifier<double>(0));
+  final existing = _spriteProgressNotifiers.remove(uri);
+  if (existing != null) {
+    // re-insert so the map stays in least-recently-used order
+    _spriteProgressNotifiers[uri] = existing;
+    return existing;
+  }
+  final notifier = ValueNotifier<double>(0);
+  _spriteProgressNotifiers[uri] = notifier;
+  if (_spriteProgressNotifiers.length > _maxSpriteProgressNotifiers) {
+    _spriteProgressNotifiers.remove(_spriteProgressNotifiers.keys.first);
+  }
+  return notifier;
 }
 
 // One clock for every sheet animation on screen: a tile switches to its next
