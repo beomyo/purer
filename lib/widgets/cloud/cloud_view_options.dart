@@ -154,7 +154,7 @@ class CloudViewOptionsSheet extends StatelessWidget {
             icon: Icons.visibility_outlined,
             title: l10n.cloudTabDisplay,
             summary: '${mediaName(context, settings.cloudMediaFilter)} · ${sortName(context, settings.cloudSort)}',
-            children: _displaySection(context),
+            children: _displaySection(context, isMosaic: isMosaic),
           ),
           CloudOptionSection(
             icon: Icons.dashboard_customize_outlined,
@@ -419,7 +419,7 @@ class CloudViewOptionsSheet extends StatelessWidget {
   }
 
   // list contents and the browser chrome
-  List<Widget> _displaySection(BuildContext context) {
+  List<Widget> _displaySection(BuildContext context, {required bool isMosaic}) {
     final l10n = context.l10n;
     return [
       _sectionTitle(context, l10n.webdavMediaType),
@@ -466,6 +466,18 @@ class CloudViewOptionsSheet extends StatelessWidget {
           value: settings.cloudShowNames,
           onChanged: (v) => settings.cloudShowNames = v,
         ),
+        // a tile of the mosaic is narrow: a long name is scrolled instead of cut
+        if (isMosaic)
+          SwitchListTile(
+            title: Row(
+              children: [
+                Flexible(child: Text(l10n.cloudFileNameScroll)),
+                InfoTooltip(l10n.cloudMosaicNameScrollDescription),
+              ],
+            ),
+            value: settings.cloudMosaicNameScroll,
+            onChanged: (v) => settings.cloudMosaicNameScroll = v,
+          ),
         SwitchListTile(
           title: Text(l10n.cloudShowFileSizes),
           value: settings.cloudShowSizes,

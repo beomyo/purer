@@ -16,6 +16,7 @@ import 'package:purer/widgets/cloud/cloud_transfer_dialog.dart';
 import 'package:purer/widgets/cloud/cloud_video_browser_sheet.dart';
 import 'package:purer/widgets/common/action_mixins/feedback.dart';
 import 'package:purer/widgets/common/basic/scaffold.dart';
+import 'package:purer/widgets/common/basic/text/scrolling_text.dart';
 import 'package:purer/widgets/common/extensions/build_context.dart';
 import 'package:purer/widgets/viewer/visual/video/video_view.dart';
 import 'package:purer_model/purer_model.dart';
@@ -63,7 +64,7 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
   PlaybackStatus _status = PlaybackStatus.idle;
   bool _showControls = true;
   bool _keepScreenOn = false;
-  bool _zoomed = false;
+  bool _transformed = false;
   bool _landscape = false;
   Timer? _hideTimer;
   Timer? _progressTimer;
@@ -153,8 +154,12 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
   }
 
   void _onTransformChanged() {
-    final zoomed = _transformationController.value.getMaxScaleOnAxis() > 1.01;
-    if (zoomed != _zoomed) setState(() => _zoomed = zoomed);
+    // both directions count: the video can be enlarged or shrunk into a small
+    // area, and while it is not at its natural size one finger pans it instead
+    // of scrubbing
+    final scale = _transformationController.value.getMaxScaleOnAxis();
+    final transformed = (scale - 1).abs() > .01;
+    if (transformed != _transformed) setState(() => _transformed = transformed);
   }
 
   // remember where we stopped, so the video can resume later
@@ -487,7 +492,7 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
 
   void _onLongPressStart(LongPressStartDetails details) {
     final controller = _controller;
-    if (controller == null || _zoomed) return;
+    if (controller == null || _transformed) return;
     if (!controller.isPlaying || !controller.canSetSpeedNotifier.value) return;
     _speedBeforeLongPress = controller.speed;
     controller.setSpeed(settings.videoLongPressSpeed);
@@ -523,7 +528,7 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
       _abortScrub();
       return;
     }
-    if (_zoomed) return;
+    if (_transformed) return;
     _activePointer = event.pointer;
     _scrubPointerStart = event.position;
     _scrubbing = false;
@@ -700,9 +705,11 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
                   onLongPressEnd: _onLongPressEnd,
                   child: InteractiveViewer(
                     transformationController: _transformationController,
-                    minScale: 1,
+                    // below 1 so a large screen can play the video in a small
+                    // area, e.g. while doing something else beside it
+                    minScale: .2,
                     maxScale: 5,
-                    panEnabled: _zoomed,
+                    panEnabled: _transformed,
                     child: Center(
                       child: VideoView(entry: _entry, controller: controller),
                     ),
@@ -839,10 +846,10 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(
+                      ScrollingText(
                         title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                        // no point animating a title nobody can see
+                        enabled: _showControls && settings.cloudVideoTitleScroll,
                         style: const TextStyle(color: Colors.white, fontSize: 16),
                       ),
                       if (subtitle != null) Text(subtitle, style: const TextStyle(color: Colors.white70, fontSize: 12)),

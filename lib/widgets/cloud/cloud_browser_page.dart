@@ -26,6 +26,7 @@ import 'package:purer/utils/file_utils.dart';
 import 'package:purer/widgets/common/action_mixins/feedback.dart';
 import 'package:purer/widgets/common/basic/draggable_scrollbar/scrollbar.dart';
 import 'package:purer/widgets/common/basic/scaffold.dart';
+import 'package:purer/widgets/common/basic/text/scrolling_text.dart';
 import 'package:purer/widgets/common/behaviour/eager_scale_gesture_recognizer.dart';
 import 'package:purer/widgets/common/extensions/build_context.dart';
 import 'package:purer/widgets/common/identity/empty.dart';
@@ -2395,7 +2396,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
               child: ListView.builder(
                 padding: EdgeInsets.zero,
                 itemCount: sortedFolders.length,
-                itemBuilder: (context, index) => _buildFolderTile(context, sortedFolders[index]),
+                itemBuilder: (context, index) => _buildFolderTile(context, sortedFolders[index], showDivider: index > 0),
               ),
             ),
           Expanded(
@@ -2737,11 +2738,11 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   Widget _buildFolderSliver(BuildContext context, List<CloudResource> folders) {
     return SliverList.builder(
       itemCount: folders.length,
-      itemBuilder: (context, index) => _buildFolderTile(context, folders[index]),
+      itemBuilder: (context, index) => _buildFolderTile(context, folders[index], showDivider: index > 0),
     );
   }
 
-  Widget _buildFolderTile(BuildContext context, CloudResource folder) {
+  Widget _buildFolderTile(BuildContext context, CloudResource folder, {bool showDivider = false}) {
     final disabledColor = Theme.of(context).disabledColor;
     final hintColor = Theme.of(context).hintColor;
     // O(1) via the cached lookup; collection URLs may differ by a slash
@@ -2750,7 +2751,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     // "loaded/total" for an image folder, "opened/total" for a folder of
     // folders; one level deep, nothing is counted recursively
     final progress = settings.cloudFolderProgressText(folder.url);
-    return ListTile(
+    final tile = ListTile(
       minLeadingWidth: 56,
       leading: SizedBox(
         width: 56,
@@ -2774,6 +2775,22 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       title: Text(folder.name, style: TextStyle(color: color)),
       onTap: () => _openFolder(folder),
       onLongPress: () => _showFolderActions(folder),
+    );
+    if (!showDivider) return tile;
+    // a hairline between folders, aligned under the names: enough to tell the
+    // rows apart without drawing a box around each one
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Divider(
+          height: .5,
+          thickness: .5,
+          indent: 72,
+          endIndent: 16,
+          color: Theme.of(context).colorScheme.outlineVariant.withValues(alpha: .5),
+        ),
+        tile,
+      ],
     );
   }
 
@@ -3457,10 +3474,11 @@ class _CloudTile extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   if (nameText != null)
-                    Text(
+                    ScrollingText(
                       nameText,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                      // only the mosaic scrolls: a wall of moving names would be
+                      // noisy, and grid tiles are too small to read anyway
+                      enabled: isMosaic && context.select<Settings, bool>((s) => s.cloudMosaicNameScroll),
                       style: const TextStyle(color: Colors.white, fontSize: 11),
                     ),
                   if (detailsText.isNotEmpty)

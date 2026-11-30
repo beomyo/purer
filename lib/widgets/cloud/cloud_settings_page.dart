@@ -88,6 +88,12 @@ class CloudSettingsPage extends StatelessWidget {
                 subtitle: Text('${settings.videoLongPressSpeed}x'),
                 onTap: () => _pickLongPressSpeed(context),
               ),
+              SwitchListTile(
+                secondary: const Icon(Icons.text_fields),
+                title: _titleWithInfo(l10n.cloudFileNameScroll, l10n.cloudVideoTitleScrollDescription),
+                value: settings.cloudVideoTitleScroll,
+                onChanged: (value) => settings.cloudVideoTitleScroll = value,
+              ),
               ListTile(
                 leading: const Icon(Icons.videocam_outlined),
                 title: Text(l10n.settingsVideoDecode),

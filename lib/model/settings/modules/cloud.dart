@@ -180,6 +180,17 @@ mixin CloudSettings on SettingsAccess {
 
   set cloudShowNames(bool newValue) => set(SettingKeys.cloudShowNamesKey, newValue);
 
+  // a file name longer than its tile scrolls sideways in the mosaic instead of
+  // ending in an ellipsis. The viewer/player title has its own switch, since a
+  // wall of scrolling names is noisier than one scrolling title.
+  bool get cloudMosaicNameScroll => getBool(SettingKeys.cloudMosaicNameScrollKey) ?? true;
+
+  set cloudMosaicNameScroll(bool newValue) => set(SettingKeys.cloudMosaicNameScrollKey, newValue);
+
+  bool get cloudVideoTitleScroll => getBool(SettingKeys.cloudVideoTitleScrollKey) ?? true;
+
+  set cloudVideoTitleScroll(bool newValue) => set(SettingKeys.cloudVideoTitleScrollKey, newValue);
+
   bool get cloudShowSizes => getBool(SettingKeys.cloudShowSizesKey) ?? false;
 
   set cloudShowSizes(bool newValue) => set(SettingKeys.cloudShowSizesKey, newValue);

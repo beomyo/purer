@@ -44,6 +44,11 @@ class CloudOptionsSheet extends StatelessWidget {
               builder: (context, constraints) {
                 final headerWidget = header;
                 final twoColumns = constraints.maxWidth >= wideBreakpoint && children.length > 1;
+                // two independent columns, not a `Wrap`: expanding a section in
+                // one column used to grow the wrap row and push the other
+                // column's sections down with it. Each column now keeps its own
+                // height, so only the tapped column moves.
+                final half = (children.length + 1) ~/ 2;
                 return ListView(
                   padding: const EdgeInsets.only(bottom: 24),
                   children: [
@@ -51,13 +56,21 @@ class CloudOptionsSheet extends StatelessWidget {
                     if (!twoColumns)
                       ...children
                     else
-                      Wrap(
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          for (final child in children)
-                            SizedBox(
-                              width: constraints.maxWidth / 2,
-                              child: child,
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: children.sublist(0, half),
                             ),
+                          ),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: children.sublist(half),
+                            ),
+                          ),
                         ],
                       ),
                   ],

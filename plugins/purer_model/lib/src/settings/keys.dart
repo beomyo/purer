@@ -177,6 +177,9 @@ class SettingKeys {
   static const cloudFolderLayoutsKey = 'cloud_folder_layouts';
   static const cloudMediaFilterKey = 'cloud_media_filter';
   static const cloudShowNamesKey = 'cloud_show_names';
+  // long file names scroll sideways instead of being cut with an ellipsis
+  static const cloudMosaicNameScrollKey = 'cloud_mosaic_name_scroll';
+  static const cloudVideoTitleScrollKey = 'cloud_video_title_scroll';
   static const cloudShowSizesKey = 'cloud_show_sizes';
   static const cloudShowDimensionsKey = 'cloud_show_dimensions';
   static const cloudImageDimensionsKey = 'cloud_image_dimensions';
