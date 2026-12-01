@@ -94,6 +94,9 @@ class _CloudLogPageState extends State<CloudLogPage> {
                         // newest first: the interesting records are the ones
                         // that just happened, with the previous launch below
                         reverse: true,
+                        // the newest records sit at the bottom edge, over the
+                        // system navigation bar
+                        padding: EdgeInsets.only(bottom: MediaQuery.paddingOf(context).bottom),
                         itemCount: entries.length,
                         itemBuilder: (context, index) {
                           final entry = entries[entries.length - 1 - index];

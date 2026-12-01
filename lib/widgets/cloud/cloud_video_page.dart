@@ -153,6 +153,24 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     await controller?.dispose();
   }
 
+  // A double tap returns to the natural size. Without it a slightly shrunken
+  // or zoomed video stays transformed, which disables scrubbing and long-press
+  // speed and left no way back except pinching exactly.
+  void _resetZoom() {
+    _transformationController.value = Matrix4.identity();
+    _scheduleHideControls();
+  }
+
+  // Pinch gestures rarely land exactly on 1.0x; a scale close to it snaps back
+  // so the picture is not stuck at 0.97x (where panning/scrubbing stay off).
+  void _snapZoom(ScaleEndDetails details) {
+    final scale = _transformationController.value.getMaxScaleOnAxis();
+    if ((scale - 1).abs() < .05) {
+      _transformationController.value = Matrix4.identity();
+    }
+    _scheduleHideControls();
+  }
+
   void _onTransformChanged() {
     // both directions count: the video can be enlarged or shrunk into a small
     // area, and while it is not at its natural size one finger pans it instead
@@ -706,6 +724,7 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
                   onTap: _toggleControls,
                   onLongPressStart: _onLongPressStart,
                   onLongPressEnd: _onLongPressEnd,
+                  onDoubleTap: _resetZoom,
                   child: InteractiveViewer(
                     transformationController: _transformationController,
                     // below 1 so a large screen can play the video in a small
@@ -713,6 +732,7 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
                     minScale: .2,
                     maxScale: 5,
                     panEnabled: _transformed,
+                    onInteractionEnd: _snapZoom,
                     child: Center(
                       child: VideoView(entry: _entry, controller: controller),
                     ),
@@ -722,7 +742,9 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
             ),
           if (controller != null && _scrubbing) _buildScrubHud(context, controller),
           if (_longPressing && controller != null) _buildSpeedHud(context),
-          if (controller != null && ready && !controller.isPlaying && _showControls)
+          // scrubbing pauses the player for the duration of the gesture: the
+          // big play button is only for a deliberate pause
+          if (controller != null && ready && !controller.isPlaying && _showControls && !_scrubbing && !_longPressing)
             Center(
               child: IconButton(
                 iconSize: 72,
@@ -832,7 +854,14 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
           ignoring: !_showControls,
           child: Container(
             width: double.infinity,
-            padding: EdgeInsets.only(top: MediaQuery.paddingOf(context).top + 4, bottom: 24),
+            // a notch or a rounded corner in landscape covers the system bars,
+            // so the row keeps clear of the left/right insets too
+            padding: EdgeInsets.only(
+              top: MediaQuery.paddingOf(context).top + 4,
+              bottom: 24,
+              left: MediaQuery.paddingOf(context).left,
+              right: MediaQuery.paddingOf(context).right,
+            ),
             decoration: const BoxDecoration(
               gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [Colors.black87, Colors.transparent]),
             ),
@@ -902,14 +931,19 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
           ignoring: !_showControls,
           child: Container(
             width: double.infinity,
-            padding: EdgeInsets.only(top: 24, bottom: MediaQuery.paddingOf(context).bottom + 8),
+            padding: EdgeInsets.only(
+              top: 24,
+              bottom: MediaQuery.paddingOf(context).bottom + 8,
+              left: MediaQuery.paddingOf(context).left,
+              right: MediaQuery.paddingOf(context).right,
+            ),
             decoration: const BoxDecoration(
               gradient: LinearGradient(begin: Alignment.bottomCenter, end: Alignment.topCenter, colors: [Colors.black87, Colors.transparent]),
             ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                _SeekBar(controller: controller, position: _position),
+                _SeekBar(controller: controller, position: _position, onInteract: _scheduleHideControls),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                   children: [
@@ -939,14 +973,34 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
                     IconButton(
                       color: Colors.white,
                       icon: Icon(muted ? AIcons.mute : AIcons.unmute),
-                      onPressed: () => controller.mute(!muted),
+                      onPressed: () {
+                        controller.mute(!muted);
+                        _scheduleHideControls();
+                      },
                     ),
                     PopupMenuButton<double>(
                       tooltip: '',
                       itemBuilder: (context) => [
-                        for (final s in CloudVideoPage._speeds) PopupMenuItem(value: s, child: Text(_formatSpeed(s))),
+                        for (final s in CloudVideoPage._speeds)
+                          PopupMenuItem(
+                            value: s,
+                            child: Row(
+                              children: [
+                                // the current rate is marked instead of only
+                                // being shown on the button
+                                SizedBox(
+                                  width: 22,
+                                  child: s == speed ? const Icon(Icons.check, size: 18) : null,
+                                ),
+                                Text(_formatSpeed(s)),
+                              ],
+                            ),
+                          ),
                       ],
-                      onSelected: (v) => controller.setSpeed(v),
+                      onSelected: (v) {
+                        controller.setSpeed(v);
+                        _scheduleHideControls();
+                      },
                       child: Padding(
                         padding: const EdgeInsets.all(12),
                         child: Text(_formatSpeed(speed), style: const TextStyle(color: Colors.white, fontSize: 14)),
@@ -975,16 +1029,29 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
 class _SeekBar extends StatefulWidget {
   final PurerVideoController controller;
   final ValueListenable<int> position;
+  // keeps the controls (and this bar) on screen while the user drags
+  final VoidCallback? onInteract;
 
-  const new({required this.controller, required this.position});
+  const new({required this.controller, required this.position, this.onInteract});
 
   @override
   State<_SeekBar> createState() => _SeekBarState();
 }
 
 class _SeekBarState extends State<_SeekBar> {
-  static const _timeStyle = TextStyle(color: Colors.white70, fontSize: 12);
+  // tabular digits keep the slider from shifting as the seconds change
+  static const _timeStyle = TextStyle(color: Colors.white70, fontSize: 12, fontFeatures: [FontFeature.tabularFigures()]);
   int? _dragPosition;
+
+  Widget _time(String text) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 6),
+    // a fixed minimum keeps the two sides aligned; beyond it the label grows
+    // instead of clipping (a video over an hour no longer loses its hour)
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(minWidth: 52),
+      child: Text(text, textAlign: TextAlign.center, style: _timeStyle),
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -995,34 +1062,27 @@ class _SeekBarState extends State<_SeekBar> {
         final current = (_dragPosition ?? position).clamp(0, duration <= 0 ? 1 : duration);
         return Row(
           children: [
-            SizedBox(
-              width: 56,
-              child: Text(
-                formatFriendlyDuration(Duration(milliseconds: current)),
-                textAlign: TextAlign.center,
-                style: _timeStyle,
-              ),
-            ),
+            _time(formatFriendlyDuration(Duration(milliseconds: current))),
             Expanded(
               child: Slider(
                 value: duration > 0 ? (current / duration).clamp(0.0, 1.0) : 0.0,
-                onChanged: duration > 0 ? (v) => setState(() => _dragPosition = (v * duration).round()) : null,
+                onChanged: duration > 0
+                    ? (v) {
+                        widget.onInteract?.call();
+                        setState(() => _dragPosition = (v * duration).round());
+                      }
+                    : null,
+                onChangeStart: duration > 0 ? (_) => widget.onInteract?.call() : null,
                 onChangeEnd: duration > 0
                     ? (v) {
+                        widget.onInteract?.call();
                         widget.controller.seekTo((v * duration).round());
                         setState(() => _dragPosition = null);
                       }
                     : null,
               ),
             ),
-            SizedBox(
-              width: 56,
-              child: Text(
-                formatFriendlyDuration(Duration(milliseconds: duration)),
-                textAlign: TextAlign.center,
-                style: _timeStyle,
-              ),
-            ),
+            _time(formatFriendlyDuration(Duration(milliseconds: duration))),
           ],
         );
       },

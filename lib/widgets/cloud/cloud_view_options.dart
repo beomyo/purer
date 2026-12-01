@@ -35,16 +35,16 @@ Future<void> showCloudViewOptions(
         visualDensity: VisualDensity.compact,
         listTileTheme: const ListTileThemeData(dense: true),
       ),
-      child: SizedBox.expand(
-        child: CloudViewOptionsSheet(
-          url: url,
-          video: video,
-          onRebuildThumbnails: onRebuildThumbnails,
-          onExportProgress: onExportProgress,
-          onImportProgress: onImportProgress,
-          onClearProgress: onClearProgress,
-          onLoadSprites: onLoadSprites,
-        ),
+      // no forced full height: the sheet grows with its content, so a fully
+      // collapsed panel is a short card instead of a tall empty one
+      child: CloudViewOptionsSheet(
+        url: url,
+        video: video,
+        onRebuildThumbnails: onRebuildThumbnails,
+        onExportProgress: onExportProgress,
+        onImportProgress: onImportProgress,
+        onClearProgress: onClearProgress,
+        onLoadSprites: onLoadSprites,
       ),
     ),
   );
@@ -327,7 +327,11 @@ class CloudViewOptionsSheet extends StatelessWidget {
       _sectionTitle(context, l10n.cloudScrollDirection),
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16),
-        child: Row(
+        // a Wrap: the chips move to a second line on a narrow sheet instead of
+        // overflowing the horizontal Row
+        child: Wrap(
+          spacing: 8,
+          runSpacing: 8,
           children: [
             ChoiceChip(
               label: Text(l10n.cloudDirectionVertical),
@@ -336,7 +340,6 @@ class CloudViewOptionsSheet extends StatelessWidget {
                 if (selected) settings.cloudMosaicScrollDirection = 'vertical';
               },
             ),
-            const SizedBox(width: 8),
             ChoiceChip(
               label: Text(l10n.cloudDirectionHorizontal),
               selected: settings.cloudMosaicScrollDirection == 'horizontal',
@@ -436,16 +439,16 @@ class CloudViewOptionsSheet extends StatelessWidget {
       _sectionTitle(context, l10n.cloudSort),
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16),
-        child: Row(
+        child: Wrap(
+          spacing: 8,
+          runSpacing: 8,
           children: [
-            for (final field in sortFields) ...[
+            for (final field in sortFields)
               ChoiceChip(
                 label: Text(_sortFieldName(context, field)),
                 selected: _sortFieldOf(settings.cloudSort) == field,
                 onSelected: (_) => settings.cloudSort = _sortValue(field, settings.cloudSort.endsWith('Desc')),
               ),
-              const SizedBox(width: 8),
-            ],
             ChoiceChip(
               avatar: Icon(settings.cloudSort.endsWith('Desc') ? Icons.arrow_downward : Icons.arrow_upward, size: 18),
               label: Text(settings.cloudSort.endsWith('Desc') ? l10n.cloudSortDescending : l10n.cloudSortAscending),

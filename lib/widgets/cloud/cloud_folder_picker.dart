@@ -130,104 +130,113 @@ class _CloudFolderPickerPageState extends State<CloudFolderPickerPage> {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final server = _server;
-    return PurerScaffold(
-      appBar: AppBar(
-        title: Text(widget.title),
-        actions: [
-          if (_servers.length > 1)
-            PopupMenuButton<CloudServer>(
-              tooltip: l10n.cloudFolderPickerServer,
-              icon: const Icon(AIcons.cloud),
-              onSelected: (selected) {
-                if (selected == _server) return;
-                setState(() => _selectServer(selected));
-              },
-              itemBuilder: (context) => [
-                for (final option in _servers)
-                  PopupMenuItem<CloudServer>(
-                    value: option,
-                    child: Text(option.displayName),
-                  ),
-              ],
-            ),
-        ],
-      ),
-      body: _servers.isEmpty
-          ? EmptyContent(
-              icon: AIcons.cloud,
-              text: l10n.cloudFolderPickerNoServers,
-            )
-          : Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsetsDirectional.fromSTEB(4, 4, 8, 4),
-                  child: Row(
-                    children: [
-                      IconButton(
-                        tooltip: MaterialLocalizations.of(context).backButtonTooltip,
-                        icon: const Icon(Icons.arrow_upward),
-                        onPressed: _atRoot ? null : _goUp,
-                      ),
-                      Expanded(
-                        child: Text(
-                          '${server?.displayName ?? ''}  $_relativePath',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleSmall,
+    // the system back gesture walks up the tree instead of closing the picker
+    // (and losing the folder already navigated to)
+    return PopScope(
+      canPop: _servers.isEmpty || _atRoot,
+      onPopInvokedWithResult: (didPop, result) {
+        if (didPop) return;
+        _goUp();
+      },
+      child: PurerScaffold(
+        appBar: AppBar(
+          title: Text(widget.title),
+          actions: [
+            if (_servers.length > 1)
+              PopupMenuButton<CloudServer>(
+                tooltip: l10n.cloudFolderPickerServer,
+                icon: const Icon(AIcons.cloud),
+                onSelected: (selected) {
+                  if (selected == _server) return;
+                  setState(() => _selectServer(selected));
+                },
+                itemBuilder: (context) => [
+                  for (final option in _servers)
+                    PopupMenuItem<CloudServer>(
+                      value: option,
+                      child: Text(option.displayName),
+                    ),
+                ],
+              ),
+          ],
+        ),
+        body: _servers.isEmpty
+            ? EmptyContent(
+                icon: AIcons.cloud,
+                text: l10n.cloudFolderPickerNoServers,
+              )
+            : Column(
+                children: [
+                  Padding(
+                    padding: const EdgeInsetsDirectional.fromSTEB(4, 4, 8, 4),
+                    child: Row(
+                      children: [
+                        IconButton(
+                          tooltip: MaterialLocalizations.of(context).backButtonTooltip,
+                          icon: const Icon(Icons.arrow_upward),
+                          onPressed: _atRoot ? null : _goUp,
                         ),
-                      ),
-                      IconButton(
-                        tooltip: context.l10n.webdavRefresh,
-                        icon: const Icon(Icons.refresh),
-                        onPressed: _loading ? null : _load,
-                      ),
-                    ],
-                  ),
-                ),
-                const Divider(height: 1),
-                Expanded(
-                  child: _loading
-                      ? const Center(child: CircularProgressIndicator())
-                      : _error != null
-                      ? EmptyContent(
-                          icon: AIcons.error,
-                          text: '${l10n.cloudFolderPickerLoadError}\n$_error',
-                          bottom: Padding(
-                            padding: const EdgeInsets.only(top: 16),
-                            child: OutlinedButton(onPressed: _load, child: Text(l10n.webdavRefresh)),
+                        Expanded(
+                          child: Text(
+                            '${server?.displayName ?? ''}  $_relativePath',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.titleSmall,
                           ),
-                        )
-                      : _folders.isEmpty
-                      ? EmptyContent(icon: AIcons.folder, text: l10n.cloudFolderPickerEmpty)
-                      : ListView.builder(
-                          itemCount: _folders.length,
-                          itemBuilder: (context, index) {
-                            final folder = _folders[index];
-                            return ListTile(
-                              leading: const Icon(AIcons.folder),
-                              title: Text(folder.name),
-                              trailing: const Icon(Icons.chevron_right),
-                              onTap: () => _enter(folder),
-                            );
-                          },
                         ),
-                ),
-                SafeArea(
-                  top: false,
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-                    child: SizedBox(
-                      width: double.infinity,
-                      child: FilledButton.icon(
-                        icon: const Icon(Icons.check),
-                        label: Text(l10n.cloudFolderPickerSelect),
-                        onPressed: server == null || _loading ? null : () => Navigator.pop(context, (server, _folder)),
+                        IconButton(
+                          tooltip: context.l10n.webdavRefresh,
+                          icon: const Icon(Icons.refresh),
+                          onPressed: _loading ? null : _load,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const Divider(height: 1),
+                  Expanded(
+                    child: _loading
+                        ? const Center(child: CircularProgressIndicator())
+                        : _error != null
+                        ? EmptyContent(
+                            icon: AIcons.error,
+                            text: '${l10n.cloudFolderPickerLoadError}\n$_error',
+                            bottom: Padding(
+                              padding: const EdgeInsets.only(top: 16),
+                              child: OutlinedButton(onPressed: _load, child: Text(l10n.webdavRefresh)),
+                            ),
+                          )
+                        : _folders.isEmpty
+                        ? EmptyContent(icon: AIcons.folder, text: l10n.cloudFolderPickerEmpty)
+                        : ListView.builder(
+                            itemCount: _folders.length,
+                            itemBuilder: (context, index) {
+                              final folder = _folders[index];
+                              return ListTile(
+                                leading: const Icon(AIcons.folder),
+                                title: Text(folder.name),
+                                trailing: const Icon(Icons.chevron_right),
+                                onTap: () => _enter(folder),
+                              );
+                            },
+                          ),
+                  ),
+                  SafeArea(
+                    top: false,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                      child: SizedBox(
+                        width: double.infinity,
+                        child: FilledButton.icon(
+                          icon: const Icon(Icons.check),
+                          label: Text(l10n.cloudFolderPickerSelect),
+                          onPressed: server == null || _loading ? null : () => Navigator.pop(context, (server, _folder)),
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ],
-            ),
+                ],
+              ),
+      ),
     );
   }
 }

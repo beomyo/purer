@@ -53,7 +53,8 @@ class CloudSettingsPage extends StatelessWidget {
           // screen; the settings keep a readable column, centred instead
           final side = math.max(0.0, (constraints.maxWidth - 720) / 2);
           return ListView(
-            padding: EdgeInsets.fromLTRB(side, 0, side, 24),
+            // clear the system navigation bar/gesture area
+            padding: EdgeInsets.fromLTRB(side, 0, side, 24 + MediaQuery.paddingOf(context).bottom),
             children: [
               _SectionHeader(text: l10n.settingsThemeBrightnessTile),
               ListTile(

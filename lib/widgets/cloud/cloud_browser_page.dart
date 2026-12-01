@@ -2389,21 +2389,21 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
             ),
           Expanded(
             child: LayoutBuilder(
-              builder: (context, constraints) => RefreshIndicator(
-                onRefresh: () => _fetch(keepContent: true),
-                child: NotificationListener<ScrollNotification>(
-                  onNotification: _onScrollNotification,
-                  // the vertical layouts get the draggable scrollbar; a
-                  // horizontal one at least shows where the user is
-                  child: Scrollbar(
+              builder: (context, constraints) => NotificationListener<ScrollNotification>(
+                onNotification: _onScrollNotification,
+                // no RefreshIndicator: a vertical pull cannot be recognized
+                // by a horizontally scrolling list, so the app bar's refresh
+                // action is the way to reload this folder
+                child: Scrollbar(
+                  controller: _scrollController,
+                  child: CustomScrollView(
+                    key: ValueKey<int>(_scrollGeneration),
                     controller: _scrollController,
-                    child: CustomScrollView(
-                      key: ValueKey<int>(_scrollGeneration),
-                      controller: _scrollController,
-                      scrollDirection: Axis.horizontal,
-                      physics: _magnifying ? const NeverScrollableScrollPhysics() : _LockedScrollPhysics(isLocked: () => _magnifying),
-                      scrollCacheExtent: const ScrollCacheExtent.viewport(.5),
-                      slivers: _buildHorizontalMosaicSlivers(
+                    scrollDirection: Axis.horizontal,
+                    physics: _magnifying ? const NeverScrollableScrollPhysics() : _LockedScrollPhysics(isLocked: () => _magnifying),
+                    scrollCacheExtent: const ScrollCacheExtent.viewport(.5),
+                    slivers: [
+                      ..._buildHorizontalMosaicSlivers(
                         context,
                         sortedVisible,
                         columns,
@@ -2412,7 +2412,9 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
                         showDimensions,
                         height: math.max(constraints.maxHeight, 120),
                       ),
-                    ),
+                      // landscape notches/rounded corners sit on the sides
+                      SliverPadding(padding: EdgeInsets.only(right: MediaQuery.paddingOf(context).right)),
+                    ],
                   ),
                 ),
               ),
@@ -2422,64 +2424,61 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       );
     }
 
-    return Listener(
-      onPointerDown: (_) => _pointerCount++,
-      onPointerUp: (_) {
-        _pointerCount = math.max(0, _pointerCount - 1);
-        if (_pointerCount == 0) _overscrollLocked = false;
+    // the page-level Listener already counts pointers in every layout;
+    // counting them again here made a single finger look like a pinch
+    return RawGestureDetector(
+      gestures: {
+        EagerScaleGestureRecognizer: GestureRecognizerFactoryWithHandlers<EagerScaleGestureRecognizer>(
+          () => EagerScaleGestureRecognizer(debugOwner: this),
+          (instance) {
+            instance
+              ..onStart = _onScaleStart
+              ..onUpdate = _onScaleUpdate
+              ..onEnd = _onScaleEnd;
+          },
+        ),
       },
-      onPointerCancel: (_) {
-        _pointerCount = math.max(0, _pointerCount - 1);
-        if (_pointerCount == 0) _overscrollLocked = false;
-      },
-      child: RawGestureDetector(
-        gestures: {
-          EagerScaleGestureRecognizer: GestureRecognizerFactoryWithHandlers<EagerScaleGestureRecognizer>(
-            () => EagerScaleGestureRecognizer(debugOwner: this),
-            (instance) {
-              instance
-                ..onStart = _onScaleStart
-                ..onUpdate = _onScaleUpdate
-                ..onEnd = _onScaleEnd;
-            },
-          ),
-        },
-        child: DraggableScrollbar(
-          backgroundColor: Colors.white,
-          scrollThumbSize: PurerScrollThumb.thumbSize,
-          scrollThumbBuilder: PurerScrollThumb.builder(
-            height: PurerScrollThumb.thumbHeight,
-            backgroundColor: Colors.white,
-          ),
-          controller: _scrollController,
-          padding: EdgeInsets.only(top: immersiveEnabled ? 0 : headerHeight),
-          labelTextBuilder: (offsetY) => Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: Text(_folderName, style: const TextStyle(color: Colors.black87)),
-          ),
-          crumbTextBuilder: (label) => const SizedBox.shrink(),
-          child: RefreshIndicator(
-            // refresh keeps the current tiles (and their image providers) in
-            // place: clearing them made every video frame look regenerated
-            onRefresh: () => _fetch(keepContent: true),
-            child: NotificationListener<ScrollNotification>(
-              onNotification: _onScrollNotification,
-              child: CustomScrollView(
-                // a new position per folder, created at that folder's saved
-                // offset instead of starting at the top and jumping
-                key: ValueKey<int>(_scrollGeneration),
-                controller: _scrollController,
-                physics: _magnifying ? const NeverScrollableScrollPhysics() : _LockedScrollPhysics(isLocked: () => _magnifying),
-                // build half a screen ahead: every remote thumbnail is a full
-                // download, and preloading a whole extra screen queued dozens of
-                // files the user may never look at, delaying the visible ones
-                // and the next folder's listing
-                scrollCacheExtent: layout == 'mosaic' || layout == 'grid' ? const ScrollCacheExtent.viewport(.5) : const ScrollCacheExtent.pixels(800),
-                slivers: [
-                  _buildAppBar(context, immersiveEnabled, videoMode, layout: layout),
-                  ...contentSlivers,
-                ],
-              ),
+      child: DraggableScrollbar(
+        // follow the theme instead of a hard-coded white thumb, which was
+        // nearly invisible on a light theme
+        backgroundColor: Theme.of(context).colorScheme.primary,
+        scrollThumbSize: PurerScrollThumb.thumbSize,
+        scrollThumbBuilder: PurerScrollThumb.builder(
+          height: PurerScrollThumb.thumbHeight,
+          backgroundColor: Theme.of(context).colorScheme.primary,
+        ),
+        controller: _scrollController,
+        // in immersive mode the bar still has to start below the floating
+        // toolbar buttons, which no longer occupy a sliver
+        padding: EdgeInsets.only(top: immersiveEnabled ? MediaQuery.paddingOf(context).top + kToolbarHeight : headerHeight),
+        labelTextBuilder: (offsetY) => Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          child: Text(_folderName, style: const TextStyle(color: Colors.black87)),
+        ),
+        crumbTextBuilder: (label) => const SizedBox.shrink(),
+        child: RefreshIndicator(
+          // refresh keeps the current tiles (and their image providers) in
+          // place: clearing them made every video frame look regenerated
+          onRefresh: () => _fetch(keepContent: true),
+          child: NotificationListener<ScrollNotification>(
+            onNotification: _onScrollNotification,
+            child: CustomScrollView(
+              // a new position per folder, created at that folder's saved
+              // offset instead of starting at the top and jumping
+              key: ValueKey<int>(_scrollGeneration),
+              controller: _scrollController,
+              physics: _magnifying ? const NeverScrollableScrollPhysics() : _LockedScrollPhysics(isLocked: () => _magnifying),
+              // build half a screen ahead: every remote thumbnail is a full
+              // download, and preloading a whole extra screen queued dozens of
+              // files the user may never look at, delaying the visible ones
+              // and the next folder's listing
+              scrollCacheExtent: layout == 'mosaic' || layout == 'grid' ? const ScrollCacheExtent.viewport(.5) : const ScrollCacheExtent.pixels(800),
+              slivers: [
+                _buildAppBar(context, immersiveEnabled, videoMode, layout: layout),
+                ...contentSlivers,
+                // the last row must clear the system navigation bar
+                SliverPadding(padding: EdgeInsets.only(bottom: MediaQuery.paddingOf(context).bottom)),
+              ],
             ),
           ),
         ),
@@ -2878,8 +2877,12 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     var aspectSum = 0.0;
     void flushRow({required bool complete}) {
       if (items.isEmpty) return;
-      final height = complete ? width / aspectSum : targetHeight;
-      rows.add((List.of(items), height.clamp(48.0, targetHeight * 2.4)));
+      var height = complete ? width / aspectSum : targetHeight;
+      height = height.clamp(48.0, targetHeight * 2.4);
+      // the 48 px minimum can make a row of very wide pictures wider than the
+      // viewport; scale it back so the Row never overflows
+      if (aspectSum * height > width) height = width / aspectSum;
+      rows.add((List.of(items), height));
       items = [];
       aspectSum = 0;
     }
@@ -2910,8 +2913,12 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     var invAspectSum = 0.0;
     void flushCol({required bool complete}) {
       if (items.isEmpty) return;
-      final w = complete ? height / invAspectSum : targetWidth;
-      cols.add((List.of(items), w.clamp(48.0, targetWidth * 2.4)));
+      var w = complete ? height / invAspectSum : targetWidth;
+      w = w.clamp(48.0, targetWidth * 2.4);
+      // same as a row: a minimum width must not make the column taller than
+      // the viewport it is drawn in
+      if (invAspectSum * w > height) w = height / invAspectSum;
+      cols.add((List.of(items), w));
       items = [];
       invAspectSum = 0;
     }

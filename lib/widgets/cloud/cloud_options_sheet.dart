@@ -23,7 +23,10 @@ class CloudOptionsSheet extends StatelessWidget {
   Widget build(BuildContext context) {
     return SafeArea(
       top: false,
+      // the sheet follows its content instead of always filling the route's
+      // maximum height: with every group collapsed it is a short card
       child: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
           Padding(
             padding: const EdgeInsetsDirectional.fromSTEB(16, 0, 8, 0),
@@ -50,6 +53,7 @@ class CloudOptionsSheet extends StatelessWidget {
                 // height, so only the tapped column moves.
                 final half = (children.length + 1) ~/ 2;
                 return ListView(
+                  shrinkWrap: true,
                   padding: const EdgeInsets.only(bottom: 24),
                   children: [
                     ?headerWidget,
@@ -104,6 +108,9 @@ class CloudOptionSection extends StatelessWidget {
   Widget build(BuildContext context) {
     final subtitle = summary;
     return ExpansionTile(
+      // a stable key keeps the expanded state when the groups are rebuilt or
+      // reordered (the mosaic-only sections come and go)
+      key: ValueKey('cloud-option-$title'),
       leading: Icon(icon, color: Theme.of(context).colorScheme.primary),
       title: Text(title),
       subtitle: subtitle == null || subtitle.isEmpty ? null : Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.bodySmall),

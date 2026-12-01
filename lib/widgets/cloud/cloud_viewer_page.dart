@@ -53,7 +53,10 @@ class CloudViewerPage extends StatefulWidget {
 }
 
 class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
-  static const double _stripHeight = 76;
+  // 52 px thumbnail + 2 * 10 vertical margin + 2 * 4 list padding: the height
+  // must cover the item's full extent, otherwise the strip container clips or
+  // overflows by the difference
+  static const double _stripHeight = 80;
   static const double _stripWidth = 68;
   static const double _barWidth = 48;
 
@@ -1176,6 +1179,9 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
                         },
                         itemCount: entries.length,
                         itemBuilder: (context, index) => _RemoteImagePage(
+                          // switching albums replaces the entries: a page keyed
+                          // by the old picture kept its zoom/pan otherwise
+                          key: ValueKey(entries[index].uri),
                           entry: entries[index],
                           onBlockPaging: (value) => _blockPaging.value = value,
                           onTap: _onImmersiveTapScreen,
@@ -1193,6 +1199,9 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
                   left: 0,
                   right: 0,
                   child: SafeArea(
+                    // the bottom inset is the thumbnail strip/progress bar's
+                    // business: applying it here lifted the bar off the top
+                    bottom: false,
                     child: Row(
                       children: [
                         IconButton(
@@ -1270,7 +1279,8 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
               if (_immersive && _showExitImmersiveButton && !_magnifying)
                 Positioned(
                   top: MediaQuery.paddingOf(context).top + 16,
-                  right: 16,
+                  // clear of the rounded corner/notch in landscape
+                  right: 16 + MediaQuery.paddingOf(context).right,
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -1308,16 +1318,21 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
                             onPointerDown: (_) => _onImmersiveProgressTouch(),
                             onPointerUp: (_) => _onImmersiveProgressRelease(),
                             onPointerCancel: (_) => _onImmersiveProgressRelease(),
-                            child: AnimatedOpacity(
-                              opacity: _immersive ? (_showProgressBarInImmersive ? 1.0 : 0.0) : 1.0,
-                              duration: const Duration(milliseconds: 200),
-                              child: SizedBox(
-                                width: _barWidth,
-                                child: _ImageProgressBar(
-                                  count: entries.length,
-                                  index: _indexNotifier,
-                                  onIndexChanged: _goTo,
-                                  axis: Axis.vertical,
+                            child: IgnorePointer(
+                              // a bar faded out in immersive mode must not
+                              // catch taps meant for the picture
+                              ignoring: _immersive && !_showProgressBarInImmersive,
+                              child: AnimatedOpacity(
+                                opacity: _immersive ? (_showProgressBarInImmersive ? 1.0 : 0.0) : 1.0,
+                                duration: const Duration(milliseconds: 200),
+                                child: SizedBox(
+                                  width: _barWidth,
+                                  child: _ImageProgressBar(
+                                    count: entries.length,
+                                    index: _indexNotifier,
+                                    onIndexChanged: _goTo,
+                                    axis: Axis.vertical,
+                                  ),
                                 ),
                               ),
                             ),
@@ -1365,16 +1380,21 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
                             onPointerDown: (_) => _onImmersiveProgressTouch(),
                             onPointerUp: (_) => _onImmersiveProgressRelease(),
                             onPointerCancel: (_) => _onImmersiveProgressRelease(),
-                            child: AnimatedOpacity(
-                              opacity: _immersive ? (_showProgressBarInImmersive ? 1.0 : 0.0) : 1.0,
-                              duration: const Duration(milliseconds: 200),
-                              child: SizedBox(
-                                width: _barWidth,
-                                child: _ImageProgressBar(
-                                  count: entries.length,
-                                  index: _indexNotifier,
-                                  onIndexChanged: _goTo,
-                                  axis: Axis.vertical,
+                            child: IgnorePointer(
+                              // a bar faded out in immersive mode must not
+                              // catch taps meant for the picture
+                              ignoring: _immersive && !_showProgressBarInImmersive,
+                              child: AnimatedOpacity(
+                                opacity: _immersive ? (_showProgressBarInImmersive ? 1.0 : 0.0) : 1.0,
+                                duration: const Duration(milliseconds: 200),
+                                child: SizedBox(
+                                  width: _barWidth,
+                                  child: _ImageProgressBar(
+                                    count: entries.length,
+                                    index: _indexNotifier,
+                                    onIndexChanged: _goTo,
+                                    axis: Axis.vertical,
+                                  ),
                                 ),
                               ),
                             ),
@@ -1400,14 +1420,17 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
                             onPointerDown: (_) => _onImmersiveProgressTouch(),
                             onPointerUp: (_) => _onImmersiveProgressRelease(),
                             onPointerCancel: (_) => _onImmersiveProgressRelease(),
-                            child: AnimatedOpacity(
-                              opacity: _immersive ? (_showProgressBarInImmersive ? 1.0 : 0.0) : 1.0,
-                              duration: const Duration(milliseconds: 200),
-                              child: _ImageProgressBar(
-                                count: entries.length,
-                                index: _indexNotifier,
-                                onIndexChanged: _goTo,
-                                axis: Axis.horizontal,
+                            child: IgnorePointer(
+                              ignoring: _immersive && !_showProgressBarInImmersive,
+                              child: AnimatedOpacity(
+                                opacity: _immersive ? (_showProgressBarInImmersive ? 1.0 : 0.0) : 1.0,
+                                duration: const Duration(milliseconds: 200),
+                                child: _ImageProgressBar(
+                                  count: entries.length,
+                                  index: _indexNotifier,
+                                  onIndexChanged: _goTo,
+                                  axis: Axis.horizontal,
+                                ),
                               ),
                             ),
                           ),
@@ -2185,6 +2208,7 @@ class _RemoteImagePage extends StatefulWidget {
   final VoidCallback? onUserInteractionEnd;
 
   const new({
+    super.key,
     required this.entry,
     required this.onBlockPaging,
     this.onTap,

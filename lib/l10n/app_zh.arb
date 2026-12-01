@@ -501,5 +501,8 @@
     }
   },
   "cloudTrafficUnknownSize": "大小未知",
-  "cloudTrafficWaiting": "大小未知，可能正在等待服务器响应"
+  "cloudTrafficWaiting": "大小未知，可能正在等待服务器响应",
+  "cloudServerAddressInvalid": "请输入以 http:// 或 https:// 开头的完整地址",
+  "cloudShowPassword": "显示密码",
+  "cloudHidePassword": "隐藏密码"
 }

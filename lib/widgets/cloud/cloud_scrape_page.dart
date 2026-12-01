@@ -56,7 +56,7 @@ class _CloudScrapePageState extends State<CloudScrapePage> {
           final showEmpty = items.isEmpty && progress.items.isNotEmpty;
           final headerCount = 2 + (showEmpty ? 1 : 0);
           return ListView.builder(
-            padding: const EdgeInsets.only(bottom: 24),
+            padding: EdgeInsets.only(bottom: 24 + MediaQuery.paddingOf(context).bottom),
             itemCount: headerCount + items.length,
             itemBuilder: (context, index) {
               if (index == 0) return _buildStatusCard(context, progress);
