@@ -1330,12 +1330,15 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     await service.animateSpriteThumbnailsForFolder(folderUrl, uris);
   }
 
-  // drops the cached thumbnails of the entries of the current folder (the
-  // persisted payloads and the in-memory image keys), so they are fetched again
-  Future<void> _rebuildThumbnails() async {
-    final entries = _media.value;
-    if (entries.isEmpty || !mounted) return;
-    final progress = ValueNotifier<(int, int)>((0, entries.length));
+  // Runs a batch action behind a cancellable progress dialog. The dialog's
+  // notifiers are disposed when the action ends: a session of several batches
+  // used to leave one pair of ValueNotifiers behind per run.
+  Future<({T result, int done, bool cancelled})> _runTaskDialog<T>({
+    required String title,
+    required int total,
+    required Future<T> Function(ValueNotifier<(int, int)> progress, ValueNotifier<bool> cancelled) task,
+  }) async {
+    final progress = ValueNotifier<(int, int)>((0, total));
     final cancelled = ValueNotifier(false);
     BuildContext? dialogContext;
     unawaited(
@@ -1344,29 +1347,49 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
         barrierDismissible: false,
         builder: (context) {
           dialogContext = context;
-          return _TaskProgressDialog(
-            title: context.l10n.cloudRebuildThumbnails,
-            progress: progress,
-            cancelled: cancelled,
-          );
+          return _TaskProgressDialog(title: title, progress: progress, cancelled: cancelled);
         },
       ),
     );
     // let the dialog build before the task runs: a very fast task could
     // otherwise finish before its context is set and leave the dialog open
     await WidgetsBinding.instance.endOfFrame;
-    var done = 0;
-    for (final entry in entries) {
-      if (cancelled.value) break;
-      await evictCloudThumbnailLocal(entry);
-      done++;
-      progress.value = (done, entries.length);
+    try {
+      final result = await task(progress, cancelled);
+      return (result: result, done: progress.value.$1, cancelled: cancelled.value);
+    } finally {
+      // pop first, then drop the notifiers: no listener is left to notify
+      final ctx = dialogContext;
+      if (ctx != null && ctx.mounted) Navigator.of(ctx).pop();
+      progress.dispose();
+      cancelled.dispose();
     }
-    final wasCancelled = cancelled.value;
-    // one listing per folder instead of one per video
-    if (!wasCancelled) await evictCloudThumbnailsShared(entries);
-    final ctx = dialogContext;
-    if (ctx != null && ctx.mounted) Navigator.of(ctx).pop();
+  }
+
+  // drops the cached thumbnails of the entries of the current folder (the
+  // persisted payloads and the in-memory image keys), so they are fetched again
+  Future<void> _rebuildThumbnails() async {
+    final entries = _media.value;
+    if (entries.isEmpty || !mounted) return;
+    final outcome = await _runTaskDialog<int>(
+      title: context.l10n.cloudRebuildThumbnails,
+      total: entries.length,
+      task: (progress, cancelled) async {
+        var done = 0;
+        for (final entry in entries) {
+          if (cancelled.value) break;
+          await evictCloudThumbnailLocal(entry);
+          done++;
+          progress.value = (done, entries.length);
+        }
+        // one listing per folder instead of one per video; it stays inside the
+        // dialog because it can outlast the loop
+        if (!cancelled.value) await evictCloudThumbnailsShared(entries);
+        return done;
+      },
+    );
+    final wasCancelled = outcome.cancelled;
+    final done = outcome.result;
     if (!mounted) return;
     // aspect ratios were derived from the discarded images, and the tiles must
     // be recreated to resolve their providers again
@@ -1491,44 +1514,28 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
 
     final entriesToDelete = List.of(_selectedEntries);
     final total = entriesToDelete.length;
-    final progress = ValueNotifier<(int, int)>((0, total));
-    final cancelled = ValueNotifier(false);
-    BuildContext? dialogContext;
-    unawaited(
-      showDialog<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (context) {
-          dialogContext = context;
-          return _TaskProgressDialog(
-            title: context.l10n.entryActionDelete,
-            progress: progress,
-            cancelled: cancelled,
-          );
-        },
-      ),
+    final outcome = await _runTaskDialog<(List<PurerEntry>, int)>(
+      title: context.l10n.entryActionDelete,
+      total: total,
+      task: (progress, cancelled) async {
+        final deleted = <PurerEntry>[];
+        var failed = 0;
+        for (final entry in entriesToDelete) {
+          if (cancelled.value) break;
+          try {
+            await client.delete(entry.uri);
+            deleted.add(entry);
+          } catch (error) {
+            failed++;
+            purerLog.warn(PurerLogCategory.network, '删除失败 ${PurerLog.redactUrl(entry.uri)} error=$error');
+          }
+          progress.value = (progress.value.$1 + 1, total);
+        }
+        return (deleted, failed);
+      },
     );
-    // let the dialog build before the task runs: a very fast task could
-    // otherwise finish before its context is set and leave the dialog open
-    await WidgetsBinding.instance.endOfFrame;
-
-    final deleted = <PurerEntry>[];
-    var failed = 0;
-    for (final entry in entriesToDelete) {
-      if (cancelled.value) break;
-      try {
-        await client.delete(entry.uri);
-        deleted.add(entry);
-      } catch (error) {
-        failed++;
-        purerLog.warn(PurerLogCategory.network, '删除失败 ${PurerLog.redactUrl(entry.uri)} error=$error');
-      }
-      progress.value = (progress.value.$1 + 1, total);
-    }
-    final wasCancelled = cancelled.value;
-
-    final ctx = dialogContext;
-    if (ctx != null && ctx.mounted) Navigator.of(ctx).pop();
+    final (deleted, failed) = outcome.result;
+    final wasCancelled = outcome.cancelled;
     if (!mounted) return;
     _exitSelectionMode();
     if (deleted.isNotEmpty) {
@@ -1548,7 +1555,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
           });
     }
     _showMessage(
-      wasCancelled ? context.l10n.cloudTaskCancelled(progress.value.$1, total) : context.l10n.cloudDeleteDone(deleted.length, failed),
+      wasCancelled ? context.l10n.cloudTaskCancelled(outcome.done, total) : context.l10n.cloudDeleteDone(deleted.length, failed),
     );
   }
 
@@ -1734,49 +1741,35 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     if (client == null) return;
 
     final total = moves.length;
-    final progress = ValueNotifier<(int, int)>((0, total));
-    final cancelled = ValueNotifier(false);
-    BuildContext? dialogContext;
-    unawaited(
-      showDialog<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (context) {
-          dialogContext = context;
-          return _TaskProgressDialog(
-            title: context.l10n.entryActionMove,
-            progress: progress,
-            cancelled: cancelled,
-          );
-        },
-      ),
+    final outcome = await _runTaskDialog<(Map<String, String>, int)>(
+      title: context.l10n.entryActionMove,
+      total: total,
+      task: (progress, cancelled) async {
+        final moved = <String, String>{};
+        var failed = 0;
+        for (final item in moves.entries) {
+          if (cancelled.value) break;
+          try {
+            await client.move(item.key, item.value);
+            moved[item.key] = item.value;
+          } catch (error) {
+            failed++;
+            purerLog.warn(PurerLogCategory.network, '移动失败 ${PurerLog.redactUrl(item.key)} error=$error');
+          }
+          progress.value = (progress.value.$1 + 1, total);
+        }
+        return (moved, failed);
+      },
     );
-    await WidgetsBinding.instance.endOfFrame;
-
-    final moved = <String, String>{};
-    var failed = 0;
-    for (final item in moves.entries) {
-      if (cancelled.value) break;
-      try {
-        await client.move(item.key, item.value);
-        moved[item.key] = item.value;
-      } catch (error) {
-        failed++;
-        purerLog.warn(PurerLogCategory.network, '移动失败 ${PurerLog.redactUrl(item.key)} error=$error');
-      }
-      progress.value = (progress.value.$1 + 1, total);
-    }
-    final wasCancelled = cancelled.value;
-
-    final ctx = dialogContext;
-    if (ctx != null && ctx.mounted) Navigator.of(ctx).pop();
+    final (moved, failed) = outcome.result;
+    final wasCancelled = outcome.cancelled;
     if (!mounted) return;
     _exitSelectionMode();
     if (moved.isNotEmpty) await _syncMovedEntries(moved, entriesByOldUri);
     await _refreshAfterMutation([_currentUrl, targetFolder]);
     if (!mounted) return;
     _showMessage(
-      wasCancelled ? context.l10n.cloudTaskCancelled(progress.value.$1, total) : context.l10n.cloudMoveDone(moved.length, failed),
+      wasCancelled ? context.l10n.cloudTaskCancelled(outcome.done, total) : context.l10n.cloudMoveDone(moved.length, failed),
     );
   }
 
@@ -1926,53 +1919,37 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     if (service is! CloudAwareMediaFetchService) return;
 
     final total = entries.length;
-    final progress = ValueNotifier<(int, int)>((0, total));
-    final cancelled = ValueNotifier(false);
-    BuildContext? dialogContext;
-    unawaited(
-      showDialog<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (context) {
-          dialogContext = context;
-          return _TaskProgressDialog(
-            title: context.l10n.cloudBatchRegenerate,
-            progress: progress,
-            cancelled: cancelled,
-          );
-        },
-      ),
+    final outcome = await _runTaskDialog<(int, int)>(
+      title: context.l10n.cloudBatchRegenerate,
+      total: total,
+      task: (progress, cancelled) async {
+        // drop the cached frames up front: local keys per entry, then one
+        // mirror listing per folder for the shared copies (a per-video
+        // removal cost a PROPFIND each)
+        for (final entry in entries) {
+          await evictCloudThumbnailLocal(entry);
+        }
+        await evictCloudThumbnailsShared(entries);
+
+        var success = 0, failed = 0;
+        for (final entry in entries) {
+          if (cancelled.value) break;
+          final result = await service.regenerateVideoThumbnail(entry.uri, mimeType: entry.mimeType);
+          if (result.ok) {
+            success++;
+          } else {
+            failed++;
+          }
+          final current = progress.value.$1 + 1;
+          progress.value = (current, total);
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        return (success, failed);
+      },
     );
-    // let the dialog build before the task runs: a very fast task could
-    // otherwise finish before its context is set and leave the dialog open
-    await WidgetsBinding.instance.endOfFrame;
-
-    // drop the cached frames up front: local keys per entry, then one mirror
-    // listing per folder for the shared copies (a per-video removal cost a
-    // PROPFIND each)
-    for (final entry in entries) {
-      await evictCloudThumbnailLocal(entry);
-    }
-    await evictCloudThumbnailsShared(entries);
-
-    var success = 0, failed = 0;
-    for (final entry in entries) {
-      if (cancelled.value) break;
-      final result = await service.regenerateVideoThumbnail(entry.uri, mimeType: entry.mimeType);
-      if (result.ok) {
-        success++;
-      } else {
-        failed++;
-      }
-      final current = progress.value.$1 + 1;
-      progress.value = (current, total);
-      await Future<void>.delayed(const Duration(milliseconds: 100));
-    }
-    final wasCancelled = cancelled.value;
-    purerLog.info(PurerLogCategory.thumbnail, '批量重新生成缩略图 success=$success failed=$failed cancelled=${cancelled.value}');
-
-    final context2 = dialogContext;
-    if (context2 != null && context2.mounted) Navigator.of(context2).pop();
+    final (success, failed) = outcome.result;
+    final wasCancelled = outcome.cancelled;
+    purerLog.info(PurerLogCategory.thumbnail, '批量重新生成缩略图 success=$success failed=$failed cancelled=$wasCancelled');
 
     if (!mounted) return;
     // the discarded aspect ratios came from the old frames, and the tiles must
@@ -1983,7 +1960,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     _exitSelectionMode();
     setState(() {});
     _showMessage(
-      wasCancelled ? context.l10n.cloudTaskCancelled(progress.value.$1, total) : context.l10n.cloudRegenerateDone(success, failed),
+      wasCancelled ? context.l10n.cloudTaskCancelled(outcome.done, total) : context.l10n.cloudRegenerateDone(success, failed),
     );
   }
 
@@ -1998,39 +1975,22 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       _showMessage(context.l10n.cloudSpriteNone, type: FeedbackType.warn);
       return;
     }
-    final progress = ValueNotifier<(int, int)>((0, videos.length));
-    final cancelled = ValueNotifier(false);
-    BuildContext? dialogContext;
-    unawaited(
-      showDialog<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (context) {
-          dialogContext = context;
-          return _TaskProgressDialog(
-            title: context.l10n.cloudSpriteLoadNow,
-            progress: progress,
-            cancelled: cancelled,
-          );
-        },
+    final outcome = await _runTaskDialog(
+      title: context.l10n.cloudSpriteLoadNow,
+      total: videos.length,
+      task: (progress, cancelled) => service.animateSpriteThumbnailsForFolder(
+        _currentUrl,
+        videos.map((e) => e.uri).toList(),
+        onProgress: (done, total) => progress.value = (done, total),
+        isCancelled: () => cancelled.value,
       ),
     );
-    // let the dialog build before the task runs: a very fast task could
-    // otherwise finish before its context is set and leave the dialog open
-    await WidgetsBinding.instance.endOfFrame;
-    final summary = await service.animateSpriteThumbnailsForFolder(
-      _currentUrl,
-      videos.map((e) => e.uri).toList(),
-      onProgress: (done, total) => progress.value = (done, total),
-      isCancelled: () => cancelled.value,
-    );
-    final wasCancelled = cancelled.value;
-    final ctx = dialogContext;
-    if (ctx != null && ctx.mounted) Navigator.of(ctx).pop();
+    final summary = outcome.result;
+    final wasCancelled = outcome.cancelled;
     purerLog.info(PurerLogCategory.thumbnail, '雪碧图加载 generated=${summary.generated} skipped=${summary.skipped} failed=${summary.failed}');
     if (!mounted) return;
     _showMessage(
-      wasCancelled ? context.l10n.cloudTaskCancelled(progress.value.$1, videos.length) : (summary.generated == 0 ? context.l10n.cloudSpriteNotFound : context.l10n.cloudSpriteDone(summary.generated, summary.skipped, summary.failed)),
+      wasCancelled ? context.l10n.cloudTaskCancelled(outcome.done, videos.length) : (summary.generated == 0 ? context.l10n.cloudSpriteNotFound : context.l10n.cloudSpriteDone(summary.generated, summary.skipped, summary.failed)),
     );
   }
 

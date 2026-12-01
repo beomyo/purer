@@ -27,7 +27,10 @@ class MpvVideoController(
   late Player _mkPlayer;
   late PlaybackStatus _status;
   bool _firstFrameRendered = false, _abRepeatSeeking = false;
-  bool _disposed = false;
+  // not the base class' private `_disposed`: this flag also covers the mpv
+  // objects, which are released only after the base class has saved the
+  // playback position
+  bool _released = false;
   final ValueNotifier<VideoController?> _mkControllerNotifier = ValueNotifier(null);
   final List<StreamSubscription> _subscriptions = [];
   final StreamController<PlaybackStatus> _statusStreamController = StreamController.broadcast();
@@ -91,16 +94,20 @@ class MpvVideoController(
 
   @override
   Future<void> dispose() async {
-    _disposed = true;
+    // the base class saves the resume position in `dispose`: that reads the
+    // player, so it must happen before the player is torn down
+    await super.dispose();
+    _released = true;
     _stopListening();
     _stopTrackFetchTimer();
     await _statusStreamController.close();
+    await _eventStreamController.close();
     await _timedTextStreamController.close();
-    await _mkPlayer.dispose();
 
-    final _mkController = _mkControllerNotifier.value;
+    final controller = _mkControllerNotifier.value;
     _mkControllerNotifier.dispose();
-    _mkController?.dispose();
+    controller?.dispose();
+    await _mkPlayer.dispose();
 
     _completedNotifier.dispose();
     canCaptureFrameNotifier.dispose();
@@ -108,8 +115,6 @@ class MpvVideoController(
     canSetSpeedNotifier.dispose();
     canSelectTrackNotifier.dispose();
     sarNotifier.dispose();
-
-    await super.dispose();
   }
 
   void _startListening() {
@@ -203,29 +208,29 @@ class MpvVideoController(
   }
 
   Future<void> _updateSlowMotionFactor() async {
-    if (_disposed) return;
+    if (_released) return;
     final playbackFps = _videoTracks.firstOrNull?.fps;
     try {
       final factor = await MpvVideoMetadataFetcher.computeSlowMotionFactor(_mkPlayer, playbackFps);
-      if (_disposed) return;
+      if (_released) return;
       slowMotionFactor = factor;
       canSetSpeedNotifier.value = !isSlowMotion;
     } catch (error) {
       // the page can be closed while the metadata is being read
-      if (!_disposed) debugPrint('mpv metadata failed: $error');
+      if (!_released) debugPrint('mpv metadata failed: $error');
     }
   }
 
   Future<void> _applyLoop() => enableLoop(settings.videoLoopMode.shouldLoop(entry));
 
   Future<void> _init({int? resumeMillis}) async {
-    if (_disposed) return;
+    if (_released) return;
     try {
       await _open(resumeMillis: resumeMillis);
     } catch (error) {
       // the page can be closed while the stream is still opening: libmpv then
       // rejects the pending calls and there is nothing left to set up
-      if (!_disposed) {
+      if (!_released) {
         debugPrint('mpv open failed: $error');
         _emitEvent(PlaybackErrorEvent('open: $error', fatal: true));
       }
@@ -297,7 +302,7 @@ class MpvVideoController(
     }
 
     await Future.wait(setup);
-    if (_disposed) return;
+    if (_released) return;
 
     // seek while loading (mpv's `start` option) instead of after the first
     // frame: a post-ready seek on a network stream is slow (mpv must know the
@@ -311,16 +316,16 @@ class MpvVideoController(
       ),
       play: playing,
     );
-    if (_disposed) return;
+    if (_released) return;
     await _mkPlayer.setSubtitleTrack(SubtitleTrack.no());
-    if (_disposed) return;
+    if (_released) return;
 
     _fetchTracks();
     if (!_statusStreamController.isClosed) _statusStreamController.add(_mkPlayer.state.playing ? .playing : .paused);
   }
 
   void _initController() {
-    if (_disposed) return;
+    if (_released) return;
     _firstFrameRendered = false;
 
     final oldController = _mkControllerNotifier.value;
@@ -331,7 +336,7 @@ class MpvVideoController(
           )
           ..waitUntilFirstFrameRendered.then(
             (v) {
-              if (_disposed) return;
+              if (_released) return;
               unawaited(_updateSlowMotionFactor());
               _firstFrameRendered = true;
               if (!_statusStreamController.isClosed) _statusStreamController.add(_status);
@@ -340,7 +345,7 @@ class MpvVideoController(
               // the video output could not be created (SurfaceProducer or
               // decoder failure): report it instead of waiting for a frame that
               // can never arrive
-              if (_disposed) return;
+              if (_released) return;
               debugPrint('mpv video output failed: $error');
               _emitEvent(PlaybackErrorEvent('video-output: $error', fatal: true));
             },
@@ -398,7 +403,7 @@ class MpvVideoController(
   }
 
   void _emitEvent(VideoEvent event) {
-    if (_disposed || _eventStreamController.isClosed) return;
+    if (_released || _eventStreamController.isClosed) return;
     _eventStreamController.add(event);
   }
 
@@ -407,7 +412,7 @@ class MpvVideoController(
   @override
   Future<String?> describePlaybackState() async {
     final platform = _mkPlayer.platform;
-    if (platform is! NativePlayer || _disposed) return null;
+    if (platform is! NativePlayer || _released) return null;
     const keys = [
       'hwdec-current',
       'video-params',
@@ -553,10 +558,11 @@ class MpvVideoController(
         // `entry.displayAspectRatio` falls back to 1 when the entry size is
         // unknown (e.g. remote entries), which would force a square viewport.
         // In that case let the player derive the aspect ratio from the video.
+        // Containers without a pixel aspect ratio (some AVI/WMV) report no
+        // `sar`: treat it as 1 instead of drawing nothing forever.
         final displaySize = entry.displaySize;
         final hasKnownSize = displaySize.width > 0 && displaySize.height > 0;
-        if (hasKnownSize && sar == null) return const SizedBox();
-        final aspectRatio = hasKnownSize ? entry.displayAspectRatio * sar! : null;
+        final aspectRatio = hasKnownSize ? entry.displayAspectRatio * (sar ?? 1.0) : null;
 
         return ValueListenableBuilder<VideoController?>(
           valueListenable: _mkControllerNotifier,
@@ -662,16 +668,21 @@ class MpvVideoController(
     if (selected != null) {
       final newIndex = selected.index;
       if (newIndex != null) {
-        // select track
+        // select track. The list can shrink between the menu being built and
+        // the selection arriving (a live stream, a track switch), so an index
+        // that no longer exists is ignored instead of thrown.
         switch (type) {
           case .video:
-            await _mkPlayer.setVideoTrack(_videoTracks[selected.index ?? 0]);
+            if (newIndex < 0 || newIndex >= _videoTracks.length) return;
+            await _mkPlayer.setVideoTrack(_videoTracks[newIndex]);
             break;
           case .audio:
-            await _mkPlayer.setAudioTrack(_audioTracks[selected.index ?? 0]);
+            if (newIndex < 0 || newIndex >= _audioTracks.length) return;
+            await _mkPlayer.setAudioTrack(_audioTracks[newIndex]);
             break;
           case .text:
-            await _mkPlayer.setSubtitleTrack(_subtitleTracks[selected.index ?? 0]);
+            if (newIndex < 0 || newIndex >= _subtitleTracks.length) return;
+            await _mkPlayer.setSubtitleTrack(_subtitleTracks[newIndex]);
             break;
         }
       }

@@ -75,8 +75,12 @@ class MpvVideoMetadataFetcher extends PurerVideoMetadataFetcher {
   }
 
   @override
-  Future<Map<String, Object?>> getMetadata({required String uri, required String mimeType}) async {
-    final player = await _openBackgroundPlayer(uri: uri, mimeType: mimeType);
+  Future<Map<String, Object?>> getMetadata({
+    required String uri,
+    required String mimeType,
+    Map<String, String>? httpHeaders,
+  }) async {
+    final player = await _openBackgroundPlayer(uri: uri, mimeType: mimeType, httpHeaders: httpHeaders);
     if (player == null) return {};
 
     final fields = await _describeAllMetadataFields(player);
@@ -429,9 +433,7 @@ class MpvVideoMetadataFetcher extends PurerVideoMetadataFetcher {
           if (learned.inMilliseconds > 0) onDuration?.call(learned.inMilliseconds);
         }
         if (capture == null) continue;
-        final descriptor = capture.encoded
-            ? await _descriptorFromEncoded(capture.bytes, targetExtentDip)
-            : await _descriptorFromBgra(capture.bytes, player.state.videoParams, targetExtentDip);
+        final descriptor = capture.encoded ? await _descriptorFromEncoded(capture.bytes, targetExtentDip) : await _descriptorFromBgra(capture.bytes, player.state.videoParams, targetExtentDip);
         if (descriptor != null) return descriptor;
       }
       onFailure?.call('视频已打开，但 image 输出没有写出画面');
@@ -774,7 +776,6 @@ class MpvVideoMetadataFetcher extends PurerVideoMetadataFetcher {
       descriptor.dispose();
     }
   }
-
 }
 
 @immutable

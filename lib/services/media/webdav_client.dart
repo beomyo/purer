@@ -103,9 +103,7 @@ class WebDavClient implements CloudClient {
       // minutes would be worse than surfacing the failure), otherwise pause
       // briefly so the server/connection can stabilize
       final retryAfter = error.retryAfter;
-      final delay = retryAfter == null
-          ? const Duration(milliseconds: 500)
-          : (retryAfter > const Duration(seconds: 10) ? const Duration(seconds: 10) : retryAfter);
+      final delay = retryAfter == null ? const Duration(milliseconds: 500) : (retryAfter > const Duration(seconds: 10) ? const Duration(seconds: 10) : retryAfter);
       await Future<void>.delayed(delay);
       try {
         return await action();
@@ -120,6 +118,70 @@ class WebDavClient implements CloudClient {
       }
     }
   }
+
+  // Sends one request. The send itself is inside the timeout: waiting only on
+  // the response body left a half open connection able to hold the request
+  // open for as long as the socket stayed silent.
+  Future<http.StreamedResponse> _sendStreamed(http.Request request, Duration timeout) async {
+    try {
+      return await _client.send(request).timeout(timeout);
+    } on SocketException catch (e) {
+      throw _TransportError(e);
+    } on HandshakeException catch (e) {
+      throw _TransportError(e);
+    } on HttpException catch (e) {
+      throw _TransportError(e);
+    } on http.ClientException catch (e) {
+      throw _TransportError(e);
+    } on TimeoutException catch (e) {
+      // a half open connection never answers: a fresh attempt usually does
+      throw _TransportError(e, statusCode: 408);
+    }
+  }
+
+  // Reads a response body. Leaving the loop on timeout cancels the
+  // subscription, which closes the underlying connection instead of leaving
+  // it half open until the server times out too.
+  Future<Uint8List> _drainStream(http.StreamedResponse response, Duration timeout) async {
+    final builder = BytesBuilder(copy: false);
+    try {
+      await for (final chunk in response.stream.timeout(timeout)) {
+        builder.add(chunk);
+      }
+    } on TimeoutException catch (e) {
+      throw _TransportError(e, statusCode: 408);
+    } on SocketException catch (e) {
+      throw _TransportError(e);
+    } on HandshakeException catch (e) {
+      throw _TransportError(e);
+    } on HttpException catch (e) {
+      throw _TransportError(e);
+    } on http.ClientException catch (e) {
+      throw _TransportError(e);
+    }
+    return builder.takeBytes();
+  }
+
+  // A transient server answer (rate limit or a gateway failure) is what the
+  // retry wrapper exists for; `Retry-After` is carried along when present.
+  static void _throwIfRetryable(int status, Uri uri, http.BaseResponse response) {
+    if (status == 429 || (status >= 500 && status <= 504)) {
+      throw _TransportError(
+        HttpException('server error $status', uri: uri),
+        statusCode: status,
+        retryAfter: _retryAfterOf(response),
+      );
+    }
+  }
+
+  // Releases a response body that will not be read (a failed status): the
+  // subscription is cancelled so the connection is not kept for the body.
+  static void _discard(http.StreamedResponse response) {
+    final subscription = response.stream.listen(null, onError: (Object _) {});
+    unawaited(subscription.cancel().catchError((Object _) {}));
+  }
+
+  static const _redirectStatuses = {301, 302, 303, 307, 308};
 
   // `Retry-After` is either a number of seconds or an HTTP date
   static Duration? _retryAfterOf(http.BaseResponse response) {
@@ -182,9 +244,7 @@ class WebDavClient implements CloudClient {
       final body = await _send(build, op: 'PROPFIND', url: requestUrl.toString(), timeout: _listTimeout);
       // a folder with thousands of entries produces a multi-megabyte XML
       // document; parsing large ones off the UI isolate keeps the grid smooth.
-      final resources = body.length > 128 * 1024
-          ? await _parseOffThread(body, requestUrl.path, baseUri)
-          : _parseMultiStatus(body, requestUrl.path, baseUri);
+      final resources = body.length > 128 * 1024 ? await _parseOffThread(body, requestUrl.path, baseUri) : _parseMultiStatus(body, requestUrl.path, baseUri);
       _log('PROPFIND', requestUrl.toString(), status: 207, count: resources.length, elapsed: DateTime.now().difference(started));
       return resources;
     } catch (error) {
@@ -247,13 +307,11 @@ class WebDavClient implements CloudClient {
       throw _TransportError(e, statusCode: 408);
     }
     if (response.statusCode >= 400) {
-      if (response.statusCode == 429 || (response.statusCode >= 500 && response.statusCode <= 504)) {
-        throw _TransportError(
-          HttpException('server error ${response.statusCode}', uri: requestUrl),
-          statusCode: response.statusCode,
-          retryAfter: _retryAfterOf(response),
-        );
-      }
+      // the body of a failed download is not read: cancel it so the
+      // connection is released now instead of waiting for the server to
+      // finish sending an error page nobody wants
+      _discard(response);
+      _throwIfRetryable(response.statusCode, requestUrl, response);
       throw CloudException('下载失败', statusCode: response.statusCode);
     }
 
@@ -293,27 +351,23 @@ class WebDavClient implements CloudClient {
     final started = DateTime.now();
     final transfer = cloudTraffic.begin('DELETE', requestUrl.toString());
     return _withRetry(() async {
-      http.Response response;
-      try {
-        response = await _client.delete(requestUrl, headers: requestHeaders).timeout(_deleteTimeout);
-      } on SocketException catch (e) {
-        throw _TransportError(e);
-      } on HandshakeException catch (e) {
-        throw _TransportError(e);
-      } on HttpException catch (e) {
-        throw _TransportError(e);
-      } on http.ClientException catch (e) {
-        throw _TransportError(e);
-      }
-      // a missing resource is already in the desired state
-      _log('DELETE', requestUrl.toString(), status: response.statusCode, elapsed: DateTime.now().difference(started));
-      if (response.statusCode >= 400 && response.statusCode != 404) {
-        throw CloudException('删除失败', statusCode: response.statusCode);
-      }
-    }).catchError((Object error) {
-      _log('DELETE', requestUrl.toString(), elapsed: DateTime.now().difference(started), error: error);
-      throw error;
-    }).whenComplete(() => cloudTraffic.finish(transfer));
+          final request = http.Request('DELETE', requestUrl)..headers.addAll(requestHeaders);
+          // the same send/body timeout as every other call: `http.delete` applies
+          // neither to the socket, and a timeout here used to skip the retry
+          final response = await _sendStreamed(request, _deleteTimeout);
+          await _drainStream(response, _deleteTimeout);
+          // a missing resource is already in the desired state
+          _log('DELETE', requestUrl.toString(), status: response.statusCode, elapsed: DateTime.now().difference(started));
+          _throwIfRetryable(response.statusCode, requestUrl, response);
+          if (response.statusCode >= 400 && response.statusCode != 404) {
+            throw CloudException('删除失败', statusCode: response.statusCode);
+          }
+        })
+        .catchError((Object error) {
+          _log('DELETE', requestUrl.toString(), elapsed: DateTime.now().difference(started), error: error);
+          throw error;
+        })
+        .whenComplete(() => cloudTraffic.finish(transfer));
   }
 
   // Moves (or renames) a file or a whole collection. WebDAV performs the move
@@ -326,49 +380,38 @@ class WebDavClient implements CloudClient {
     final started = DateTime.now();
     final transfer = cloudTraffic.begin('MOVE', sourceUrl.toString());
     return _withRetry(() async {
-      final request = http.Request('MOVE', sourceUrl)
-        ..headers.addAll({
-          ...requestHeaders,
-          'Destination': destinationUrl.toString(),
-          'Overwrite': overwrite ? 'T' : 'F',
-        });
-      http.StreamedResponse response;
-      try {
-        response = await _client.send(request).timeout(_deleteTimeout);
-        await response.stream.drain<void>();
-      } on SocketException catch (e) {
-        throw _TransportError(e);
-      } on HandshakeException catch (e) {
-        throw _TransportError(e);
-      } on HttpException catch (e) {
-        throw _TransportError(e);
-      } on http.ClientException catch (e) {
-        throw _TransportError(e);
-      } on TimeoutException catch (e) {
-        throw _TransportError(e, statusCode: 408);
-      }
-      final status = response.statusCode;
-      _log('MOVE', sourceUrl.toString(), status: status, elapsed: DateTime.now().difference(started));
-      if (status >= 200 && status < 300) return;
-      if (status == 404) {
-        throw const CloudException('要移动的文件不存在', statusCode: 404);
-      }
-      if (status == 412) {
-        throw const CloudException('目标位置已存在同名文件', statusCode: 412);
-      }
-      // a transient server failure is worth the retry the wrapper provides
-      if (status == 429 || (status >= 500 && status <= 504)) {
-        throw _TransportError(
-          HttpException('server error $status', uri: sourceUrl),
-          statusCode: status,
-          retryAfter: _retryAfterOf(response),
-        );
-      }
-      throw CloudException('移动失败', statusCode: status);
-    }).catchError((Object error) {
-      _log('MOVE', sourceUrl.toString(), elapsed: DateTime.now().difference(started), error: error);
-      throw error;
-    }).whenComplete(() => cloudTraffic.finish(transfer));
+          final request = http.Request('MOVE', sourceUrl)
+            ..headers.addAll({
+              ...requestHeaders,
+              'Destination': destinationUrl.toString(),
+              'Overwrite': overwrite ? 'T' : 'F',
+            });
+          final response = await _sendStreamed(request, _deleteTimeout);
+          await _drainStream(response, _deleteTimeout);
+          final status = response.statusCode;
+          _log('MOVE', sourceUrl.toString(), status: status, elapsed: DateTime.now().difference(started));
+          if (status >= 200 && status < 300) return;
+          if (status == 404) {
+            throw const CloudException('要移动的文件不存在', statusCode: 404);
+          }
+          if (status == 412) {
+            throw const CloudException('目标位置已存在同名文件', statusCode: 412);
+          }
+          // a transient server failure is worth the retry the wrapper provides
+          if (status == 429 || (status >= 500 && status <= 504)) {
+            throw _TransportError(
+              HttpException('server error $status', uri: sourceUrl),
+              statusCode: status,
+              retryAfter: _retryAfterOf(response),
+            );
+          }
+          throw CloudException('移动失败', statusCode: status);
+        })
+        .catchError((Object error) {
+          _log('MOVE', sourceUrl.toString(), elapsed: DateTime.now().difference(started), error: error);
+          throw error;
+        })
+        .whenComplete(() => cloudTraffic.finish(transfer));
   }
 
   // uploads a whole file, used by the shared video thumbnail cache. A missing
@@ -379,46 +422,35 @@ class WebDavClient implements CloudClient {
     final started = DateTime.now();
     final transfer = cloudTraffic.begin('PUT', requestUrl.toString());
     return _withRetry(() async {
-      final request = http.Request('PUT', requestUrl)
-        ..headers.addAll({
-          ...requestHeaders,
-          'Content-Type': contentType,
+          final request = http.Request('PUT', requestUrl)
+            ..headers.addAll({
+              ...requestHeaders,
+              'Content-Type': contentType,
+            })
+            ..bodyBytes = bytes;
+          final response = await _sendStreamed(request, _getTimeout);
+          await _drainStream(response, _getTimeout);
+          final status = response.statusCode;
+          if (status >= 200 && status < 300) {
+            cloudTraffic.addBytes(transfer, bytes.length);
+            _log('PUT', requestUrl.toString(), status: status, bytes: bytes.length, elapsed: DateTime.now().difference(started));
+            return;
+          }
+          // a transient server failure is worth the retry the wrapper provides
+          if (status == 429 || (status >= 500 && status <= 504)) {
+            throw _TransportError(
+              HttpException('server error $status', uri: requestUrl),
+              statusCode: status,
+              retryAfter: _retryAfterOf(response),
+            );
+          }
+          throw CloudException('上传失败', statusCode: status);
         })
-        ..bodyBytes = bytes;
-      http.StreamedResponse response;
-      try {
-        response = await _client.send(request).timeout(_getTimeout);
-        await response.stream.drain<void>();
-      } on SocketException catch (e) {
-        throw _TransportError(e);
-      } on HandshakeException catch (e) {
-        throw _TransportError(e);
-      } on HttpException catch (e) {
-        throw _TransportError(e);
-      } on http.ClientException catch (e) {
-        throw _TransportError(e);
-      } on TimeoutException catch (e) {
-        throw _TransportError(e, statusCode: 408);
-      }
-      final status = response.statusCode;
-      if (status >= 200 && status < 300) {
-        cloudTraffic.addBytes(transfer, bytes.length);
-        _log('PUT', requestUrl.toString(), status: status, bytes: bytes.length, elapsed: DateTime.now().difference(started));
-        return;
-      }
-      // a transient server failure is worth the retry the wrapper provides
-      if (status == 429 || (status >= 500 && status <= 504)) {
-        throw _TransportError(
-          HttpException('server error $status', uri: requestUrl),
-          statusCode: status,
-          retryAfter: _retryAfterOf(response),
-        );
-      }
-      throw CloudException('上传失败', statusCode: status);
-    }).catchError((Object error) {
-      _log('PUT', requestUrl.toString(), bytes: bytes.length, elapsed: DateTime.now().difference(started), error: error);
-      throw error;
-    }).whenComplete(() => cloudTraffic.finish(transfer));
+        .catchError((Object error) {
+          _log('PUT', requestUrl.toString(), bytes: bytes.length, elapsed: DateTime.now().difference(started), error: error);
+          throw error;
+        })
+        .whenComplete(() => cloudTraffic.finish(transfer));
   }
 
   // creates a collection. WebDAV answers 405 when it already exists on many
@@ -428,21 +460,8 @@ class WebDavClient implements CloudClient {
     final transfer = cloudTraffic.begin('MKCOL', requestUrl.toString());
     return _withRetry(() async {
       final request = http.Request('MKCOL', requestUrl)..headers.addAll(requestHeaders);
-      http.StreamedResponse response;
-      try {
-        response = await _client.send(request).timeout(_listTimeout);
-        await response.stream.drain<void>();
-      } on SocketException catch (e) {
-        throw _TransportError(e);
-      } on HandshakeException catch (e) {
-        throw _TransportError(e);
-      } on HttpException catch (e) {
-        throw _TransportError(e);
-      } on http.ClientException catch (e) {
-        throw _TransportError(e);
-      } on TimeoutException catch (e) {
-        throw _TransportError(e, statusCode: 408);
-      }
+      final response = await _sendStreamed(request, _listTimeout);
+      await _drainStream(response, _listTimeout);
       final status = response.statusCode;
       if ((status >= 200 && status < 300) || status == 405) {
         purerLog.debug(PurerLogCategory.network, 'MKCOL ${PurerLog.redactUrl(requestUrl.toString())} status=$status');
@@ -474,39 +493,38 @@ class WebDavClient implements CloudClient {
     });
   }
 
-  // sends one request (following a single redirect) and maps transport errors
+  // sends one request (following redirects) and maps transport errors
   Future<http.Response> _exchange(http.Request Function() build, {required Duration timeout}) async {
-    final request = build();
-    http.Response response;
-    try {
-      response = await http.Response.fromStream(await _client.send(request)).timeout(timeout);
-    } on SocketException catch (e) {
-      throw _TransportError(e);
-    } on HandshakeException catch (e) {
-      throw _TransportError(e);
-    } on HttpException catch (e) {
-      throw _TransportError(e);
-    } on http.ClientException catch (e) {
-      throw _TransportError(e);
-    } on TimeoutException catch (e) {
-      // a half open connection never answers: a fresh attempt usually does
-      throw _TransportError(e, statusCode: 408);
-    }
-
-    // follow a single redirect if the server moved the collection
-    if (const [301, 302, 303, 307, 308].contains(response.statusCode)) {
+    var request = build();
+    // a WebDAV collection is often reached through a redirect (a trailing
+    // slash, a load balancer); follow a few hops per attempt
+    for (var hop = 0; ; hop++) {
+      final streamed = await _sendStreamed(request, timeout);
+      final body = await _drainStream(streamed, timeout);
+      final response = http.Response.bytes(body, streamed.statusCode, request: request, headers: streamed.headers);
       final location = response.headers['location'];
-      if (location != null) {
-        final redirectRequest = http.Request(request.method, resolve(location))
-          ..headers.addAll(request.headers)
-          ..bodyBytes = request.bodyBytes;
-        response = await http.Response.fromStream(await _client.send(redirectRequest)).timeout(timeout);
+      if (hop >= 5 || !_redirectStatuses.contains(response.statusCode) || location == null || location.isEmpty) {
+        return response;
       }
+      // a relative `Location` is relative to the request, not to the service
+      // root (`resolve(location)` used the root and broke nested collections)
+      final target = request.url.resolve(location);
+      final sameOrigin = target.scheme == request.url.scheme && target.host == request.url.host && target.port == request.url.port;
+      final headers = {...request.headers};
+      if (!sameOrigin) {
+        // never forward Basic auth to another host
+        headers.removeWhere((key, _) => key.toLowerCase() == 'authorization');
+      }
+      request = http.Request(request.method, target)
+        ..headers.addAll(headers)
+        ..bodyBytes = request.bodyBytes;
     }
-    return response;
   }
 
   static String _decodeStatus(http.Response response) {
+    // 429/5xx are worth the retry the wrapper provides instead of surfacing
+    // as an unexpected response
+    _throwIfRetryable(response.statusCode, response.request?.url ?? Uri(), response);
     switch (response.statusCode) {
       case 200:
       case 207:

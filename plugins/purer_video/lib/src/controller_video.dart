@@ -101,13 +101,32 @@ abstract class PurerVideoController(
 
   Future<void> get untilReady {
     if (isReady) return Future.value();
+    // a player that failed before its first frame will never become ready:
+    // report readiness instead of leaving every caller waiting forever (the
+    // page's own watchdog/error handling decides what to show)
+    if (status == .error) return Future.value();
 
-    final completer = Completer();
+    final completer = Completer<void>();
     late StreamSubscription<PlaybackStatus> sub;
-    sub = statusStream.where((_) => isReady).listen((_) {
-      sub.cancel();
-      completer.complete();
-    });
+    void finish([Object? error, StackTrace? stack]) {
+      if (completer.isCompleted) return;
+      unawaited(sub.cancel());
+      if (error != null) {
+        completer.completeError(error, stack);
+      } else {
+        completer.complete();
+      }
+    }
+
+    sub = statusStream.listen(
+      (_) {
+        if (isReady || status == .error) finish();
+      },
+      onError: finish,
+      // the stream closing (the controller was disposed) must not hang the
+      // caller either
+      onDone: finish,
+    );
     return completer.future;
   }
 

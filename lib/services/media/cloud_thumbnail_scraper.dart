@@ -436,6 +436,11 @@ class CloudThumbnailScraper {
       await cloudMediaCache.clearFailure(item.url);
       await cloudService.waitForFrameUploads(item.folderUrl);
       final listing = await cloudMediaCache.listing(item.folderUrl, refresh: true);
+      if (listing.unavailable) {
+        // same as a failed listing: do not read the video again because an
+        // unlisted mirror looked empty
+        throw StateError('缩略图缓存目录暂不可用，请稍后重试');
+      }
       final known = listing.frames[item.name];
       if (known != null) {
         updated = _settledItem(
@@ -695,6 +700,16 @@ class CloudThumbnailScraper {
       // have a frame (and their duration), and which ones failed in a way that
       // is recorded there, so neither is read or requested again
       final listing = await cloudMediaCache.listing(folder, refresh: true);
+      if (listing.unavailable) {
+        // the mirror could not be listed: an empty answer would make every
+        // video of this folder look unscraped and read it again (and the
+        // frames could not be uploaded anyway). Leave the folder to a later
+        // run instead of guessing.
+        purerLog.warn(PurerLogCategory.scrape, '缩略图缓存暂不可用，跳过本次扫描 ${PurerLog.redactUrl(folder)}');
+        counters.foldersFailed++;
+        _publish(run, phase: CloudScrapePhase.scanning, currentFolder: folder);
+        continue;
+      }
       final startIndex = items.length;
       for (final video in videos) {
         counters.discovered++;

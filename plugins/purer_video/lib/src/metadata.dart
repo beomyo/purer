@@ -7,7 +7,13 @@ import 'package:purer_model/purer_model.dart';
 abstract class PurerVideoMetadataFetcher {
   void init();
 
-  Future<Map<String, Object?>> getMetadata({required String uri, required String mimeType});
+  Future<Map<String, Object?>> getMetadata({
+    required String uri,
+    required String mimeType,
+    // HTTP headers the backend needs to read a remote resource (e.g. WebDAV
+    // Basic auth); without them a protected stream answers 401
+    Map<String, String>? httpHeaders,
+  });
 
   Future<(int, int?)> computeSlowMotionFactorAndDuration({required String uri, required String mimeType});
 

@@ -52,7 +52,16 @@ class CloudImageLoader {
   // one per download in progress, so a folder that was left stops pulling
   // bytes instead of keeping the connection and the bandwidth for minutes
   final Map<String, CloudAbort> _aborts = {};
-  Future<Uint8List> bytesFor(String url) {
+  // URLs some caller (the full-screen viewer) must not lose: leaving a folder
+  // aborts the thumbnail requests it started, but the viewer's download of the
+  // same URL is shared, and aborting it would fail the picture it is opening
+  final Set<String> _protected = {};
+
+  // `cancelable: false` marks a download another caller cannot lose (the
+  // viewer); `abandon` then leaves it running even if the thumbnail side does
+  // not need it any more
+  Future<Uint8List> bytesFor(String url, {bool cancelable = true}) {
+    if (!cancelable) _protected.add(url);
     final pending = _inflight[url];
     if (pending != null) return pending;
     final abort = CloudAbort();
@@ -63,15 +72,20 @@ class CloudImageLoader {
       // only clear our own entries: an aborted transfer completes after a new
       // request for the same URL may already have replaced them
       if (identical(_inflight[url], future)) _inflight.remove(url);
-      if (identical(_aborts[url], abort)) _aborts.remove(url);
+      if (identical(_aborts[url], abort)) {
+        _aborts.remove(url);
+        _protected.remove(url);
+      }
     });
   }
 
   // drops the downloads belonging to entries the user left. The transfer is
   // aborted at the socket level so the next folder's listing does not queue
-  // behind it. A later request for the same URL starts over.
+  // behind it. A later request for the same URL starts over. A download the
+  // viewer is waiting on is left alone.
   void abandon(Iterable<String> urls) {
     for (final url in urls) {
+      if (_protected.contains(url)) continue;
       final abort = _aborts.remove(url);
       if (abort == null) continue;
       _inflight.remove(url);
@@ -204,7 +218,7 @@ class CloudImageLoader {
     };
     return servicePolicy.call(
       () async {
-        final bytes = await bytesFor(request.uri);
+        final bytes = await bytesFor(request.uri, cancelable: false);
         try {
           return await decodeBounded(bytes, decode, maxDim);
         } catch (_) {
@@ -480,7 +494,11 @@ const int _maxDecodedSpriteSheets = 8;
 // the number of sheets
 const int _maxDecodedSpriteBytes = 64 << 20;
 final Map<String, _DecodedSpriteSheet> _decodedSpriteSheets = {};
-final Map<String, Future<CloudSpriteSheetHandle?>> _spriteSheetLoads = {};
+// the load in progress, shared so a second tile does not decode the same sheet
+// again. It resolves to the cached entry, not to a handle: every caller owns
+// its own reference (and its own handle), otherwise releasing one caller's
+// handle could dispose an image another tile is still drawing.
+final Map<String, Future<_DecodedSpriteSheet?>> _spriteSheetLoads = {};
 
 // Decodes (or reuses) the sheet of a video for a cell of about `cellDim` pixels.
 // The returned handle must be released once its tile no longer draws it.
@@ -498,24 +516,50 @@ Future<CloudSpriteSheetHandle?> acquireCloudSpriteSheet(String uri, {required in
     return _spriteSheetHandle(existing);
   }
   final pending = _spriteSheetLoads[key];
-  if (pending != null) return pending;
+  if (pending != null) {
+    // share the decode, not the reference: each caller gets a handle of its
+    // own, so the last one to release (not the first) owns the disposal
+    final entry = await pending;
+    if (entry == null) return null;
+    if (entry.disposed) {
+      // the sheet was dropped (its video changed or the cache was reset)
+      // while it loaded: load the current one instead of handing out a
+      // disposed image
+      return acquireCloudSpriteSheet(uri, cellDim: cellDim);
+    }
+    entry.refs++;
+    return _spriteSheetHandle(entry);
+  }
   final future = _loadDecodedSpriteSheet(key, uri, bucket);
   _spriteSheetLoads[key] = future;
   try {
-    return await future;
+    final entry = await future;
+    if (entry == null) return null;
+    // this caller created the entry with one reference (see _DecodedSpriteSheet)
+    return _spriteSheetHandle(entry);
   } finally {
-    _spriteSheetLoads.remove(key)?.ignore();
+    // the map stores the Future itself, so the removed value is ignored: every
+    // caller already awaits it
+    if (identical(_spriteSheetLoads[key], future)) _spriteSheetLoads.remove(key)?.ignore();
   }
 }
 
-Future<CloudSpriteSheetHandle?> _loadDecodedSpriteSheet(String key, String uri, int cellDim) async {
+Future<_DecodedSpriteSheet?> _loadDecodedSpriteSheet(String key, String uri, int cellDim) async {
   final loaded = await loadCloudSpriteSheet(uri, cellDim: cellDim);
   if (loaded == null) return null;
   final (image, cols, rows) = loaded;
+  // a sheet that was already decoded for this key while this load ran (or a
+  // reset in between) wins: drop the duplicate image instead of leaking it
+  final raced = _decodedSpriteSheets[key];
+  if (raced != null) {
+    image.dispose();
+    raced.refs++;
+    return raced;
+  }
   final entry = _DecodedSpriteSheet(key: key, image: image, cols: cols, rows: rows);
   _decodedSpriteSheets[key] = entry;
   _trimDecodedSpriteSheets();
-  return _spriteSheetHandle(entry);
+  return entry;
 }
 
 CloudSpriteSheetHandle _spriteSheetHandle(_DecodedSpriteSheet entry) {
@@ -763,10 +807,11 @@ Future<(ui.Image, int, int)?> loadCloudSpriteSheet(String uri, {required int cel
   if (layout == null) return null;
   final (cols, rows) = layout;
   if (cols <= 0 || rows <= 0) return null;
+  ui.ImmutableBuffer? buffer;
   ui.ImageDescriptor? descriptor;
   ui.Codec? codec;
   try {
-    final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+    buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
     descriptor = await ui.ImageDescriptor.encoded(buffer);
     final longest = math.max(descriptor.width, descriptor.height);
     // a cell must have enough pixels for the tile, so the sheet needs
@@ -786,6 +831,7 @@ Future<(ui.Image, int, int)?> loadCloudSpriteSheet(String uri, {required int cel
   } finally {
     codec?.dispose();
     descriptor?.dispose();
+    buffer?.dispose();
   }
 }
 
@@ -1020,7 +1066,7 @@ class CloudAwareMediaFetchService implements MediaFetchService {
 
   @override
   Future<Uint8List> getOriginalBytes(PurerEntry entry) {
-    if (isCloudUri(entry.uri)) return cloudImageLoader.bytesFor(entry.uri);
+    if (isCloudUri(entry.uri)) return cloudImageLoader.bytesFor(entry.uri, cancelable: false);
     return _delegate.getOriginalBytes(entry);
   }
 
@@ -1708,6 +1754,10 @@ class CloudAwareMediaFetchService implements MediaFetchService {
     if (!_durationProbed.add(probeKey)) return null;
     try {
       final source = await cloudRegistry.playbackSource(uri);
+      // the native lookup only reads a duration the platform already probed;
+      // the libmpv fallback opens the stream itself, so it needs the service's
+      // Authorization header (a protected WebDAV stream answers 401 without it)
+      final headers = source.headers.isEmpty ? null : source.headers;
       final fromPlatform = await _delegate.getVideoDuration(source.url);
       if (fromPlatform != null && fromPlatform > 0) {
         purerLog.debug(PurerLogCategory.video, '读取时长 ${PurerLog.redactUrl(uri)} ${fromPlatform}ms');
@@ -1715,7 +1765,7 @@ class CloudAwareMediaFetchService implements MediaFetchService {
       }
       if (!allowMpv) return null;
       videoMetadataFetcher.init();
-      final metadata = await videoMetadataFetcher.getMetadata(uri: source.url, mimeType: mimeType).timeout(_durationProbeTimeout);
+      final metadata = await videoMetadataFetcher.getMetadata(uri: source.url, mimeType: mimeType, httpHeaders: headers).timeout(_durationProbeTimeout);
       final seconds = metadata[Keys.duration];
       if (seconds is num && seconds > 0) {
         final millis = (seconds * 1000).round();

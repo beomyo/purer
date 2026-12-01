@@ -364,8 +364,11 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     _resumePending = false;
     _progressTimer?.cancel();
     _hideTimer?.cancel();
+    _loadWatchdog?.cancel();
+    _loadWatchdog = null;
     unawaited(_statusSub?.cancel());
     unawaited(_positionSub?.cancel());
+    unawaited(_eventSub?.cancel());
     if (old != null) {
       unawaited(_captureExitThumbnail(old, oldUri));
     }

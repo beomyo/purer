@@ -83,21 +83,27 @@ class CloudFolderListing {
   final Map<String, CloudCachedFrame> frames;
   final Map<String, CloudFailedVideo> failures;
   final Map<String, CloudSprite> sprites;
+  // true when the mirror could not be listed (the cache server is backing
+  // off): the empty maps then mean 'unknown', not 'the folder holds nothing'.
+  // Delete/move cleanup and the scrape skip logic must not read it as empty.
+  final bool unavailable;
 
   const new({
     this.frames = const {},
     this.failures = const {},
     this.sprites = const {},
+    this.unavailable = false,
   });
 
   // a listing whose maps are updated in place as frames and markers are
   // written; the const defaults above cannot be mutated
-  new mutable()
-      : frames = <String, CloudCachedFrame>{},
-        failures = <String, CloudFailedVideo>{},
-        sprites = <String, CloudSprite>{};
+  new mutable() : frames = <String, CloudCachedFrame>{}, failures = <String, CloudFailedVideo>{}, sprites = <String, CloudSprite>{}, unavailable = false;
 
   static const empty = CloudFolderListing();
+
+  // what `listing` answers while the server is backing off and nothing was
+  // listed before: callers must treat the maps as unknown
+  static const unknown = CloudFolderListing(unavailable: true);
 }
 
 // Optional shared cache, stored in a folder of one of the configured WebDAV
@@ -255,7 +261,10 @@ class CloudMediaCache {
     }
     final unavailableUntil = _unavailableUntil;
     if (unavailableUntil != null && DateTime.now().isBefore(unavailableUntil)) {
-      return Future.value(cached ?? CloudFolderListing.empty);
+      // a previous listing (even a stale one) is far more useful than
+      // claiming the folder is empty, and an empty answer would make delete
+      // and move cleanup silently skip the mirror
+      return Future.value(cached ?? CloudFolderListing.unknown);
     }
     if (!refresh) {
       final pending = _pending[key];
@@ -307,7 +316,9 @@ class CloudMediaCache {
         return empty;
       }
       purerLog.warn(PurerLogCategory.cache, '读取缩略图缓存目录失败 ${PurerLog.redactUrl(folderUrl)} error=$error');
-      return _listings[key] ?? CloudFolderListing.empty;
+      // same as the back-off answer: the caller must not act as if the mirror
+      // had been listed and was empty
+      return _listings[key] ?? CloudFolderListing.unknown;
     }
   }
 
@@ -547,6 +558,7 @@ class CloudMediaCache {
     final sourceFolder = CloudSettings.cloudParentUrl(uri);
     final videoName = nameFor(uri);
     final listing = await this.listing(sourceFolder, refresh: true);
+    if (listing.unavailable) return;
     final frame = listing.frames[videoName];
     if (frame != null) {
       try {
@@ -589,6 +601,7 @@ class CloudMediaCache {
     final client = _client();
     if (client == null) return;
     final listing = await this.listing(folderUrl, refresh: true);
+    if (listing.unavailable) return;
     var removed = 0;
     for (final name in names) {
       final frame = listing.frames[name];
@@ -648,6 +661,7 @@ class CloudMediaCache {
     for (final item in byFolder.entries) {
       final sourceFolder = item.key;
       final listing = await this.listing(sourceFolder, refresh: true);
+      if (listing.unavailable) continue;
       for (final move in item.value.entries) {
         final oldName = nameFor(move.key);
         final newName = nameFor(move.value);
@@ -776,11 +790,10 @@ class CloudMediaCache {
     if (client == null || dir == null) return;
     try {
       await client.delete(dir).timeout(_deleteTimeout);
-      // forget every memoized listing and folder of that subtree
-      final key = CloudSettings.cloudFolderKey(dir);
-      _listings.removeWhere((k, _) => k.startsWith(key));
-      _pending.removeWhere((k, _) => k.startsWith(key));
-      _missingMirrors.removeWhere((k, _) => k.startsWith(key));
+      // the memoized listings are keyed by the *source* folder URL, not by the
+      // mirror directory (`dir` carries the cache root in its path), so the
+      // subtree is dropped through the source key
+      _invalidateSubtree(folderUrl);
       _ensured.removeWhere((url) => url.startsWith(dir));
       purerLog.info(PurerLogCategory.cache, '已删除共用缩略图文件夹 ${PurerLog.redactUrl(dir)}');
     } catch (error) {

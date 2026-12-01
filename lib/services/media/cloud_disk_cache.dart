@@ -25,10 +25,28 @@ class CloudDiskCache {
 
   Directory? _dir;
   // rough total of the cached files, so a write does not have to list and stat
-  // the whole directory (which used to happen once per downloaded image)
+  // the whole directory (which used to happen once per downloaded image).
+  // Null while the initial scan is still running; writes made during the scan
+  // are summed in `_pendingBytes` and merged into its result.
   int? _totalBytes;
+  int _pendingBytes = 0;
   // the scan in progress, shared by every caller that needs the total
   Future<void>? _scanFuture;
+  // bumped by `clear`: a scan that finishes afterwards must not resurrect a
+  // total for a directory that no longer exists
+  int _generation = 0;
+  // writes, removals, evictions and clears are serialized: they all read and
+  // rewrite `_totalBytes` and the directory, and running several at once used
+  // to corrupt the accounting (or race an eviction with a fresh write)
+  Future<void> _ioQueue = Future.value();
+
+  Future<T> _serialized<T>(Future<T> Function() action) {
+    final result = _ioQueue.then((_) => action());
+    // keep the chain alive when an action throws: its own caller still gets
+    // the error, but the next queued action must run
+    _ioQueue = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
 
   Future<Directory> _cacheDir() async {
     final existing = _dir;
@@ -73,20 +91,29 @@ class CloudDiskCache {
     if (_totalBytes != null) return Future.value();
     final pending = _scanFuture;
     if (pending != null) return pending;
-    final future = _refreshTotal();
+    final generation = _generation;
+    late final Future<void> future;
+    future = _refreshTotal(generation).whenComplete(() {
+      if (identical(_scanFuture, future)) _scanFuture = null;
+    });
     _scanFuture = future;
     return future;
   }
 
-  Future<void> _refreshTotal() async {
+  Future<void> _refreshTotal(int generation) async {
     try {
       final total = await _scanTotal(await _cacheDir());
-      _totalBytes = total;
-      if (_overBudget) await _evict();
+      // the cache was cleared while the scan ran: its result is stale
+      if (generation != _generation) return;
+      // writes made while scanning were already applied to their files, so the
+      // scanned total does not include them: merge their delta. (A file the
+      // scan happened to catch after it was written may be counted twice,
+      // which a rough cache total tolerates.)
+      _totalBytes = total + _pendingBytes;
+      _pendingBytes = 0;
+      if (_overBudget) unawaited(_serialized(_evict));
     } catch (error) {
       debugPrint('cloud cache scan failed error=$error');
-    } finally {
-      _scanFuture = null;
     }
   }
 
@@ -137,43 +164,57 @@ class CloudDiskCache {
     }
   }
 
-  Future<void> put(String url, Uint8List bytes) async {
-    try {
-      final file = await _fileFor(url);
-      final needsScan = _totalBytes == null;
-      final stat = await file.stat();
-      final previous = stat.type == FileSystemEntityType.notFound ? 0 : stat.size;
-      // this is a cache: losing the last writes on a crash only costs a
-      // re-download, while flushing would force an fsync for every tile
-      await file.writeAsBytes(bytes, flush: false);
-      // account incrementally first, then correct the total in the background
-      // if the real size of the directory is still unknown
-      _totalBytes = (_totalBytes ?? 0) - previous + bytes.length;
-      if (_overBudget) {
-        await _evict();
-      } else if (needsScan) {
-        unawaited(_ensureTotal());
+  Future<void> put(String url, Uint8List bytes) {
+    return _serialized(() async {
+      try {
+        final file = await _fileFor(url);
+        final stat = await file.stat();
+        final previous = stat.type == FileSystemEntityType.notFound ? 0 : stat.size;
+        // write to a sibling file and rename it over the target, so a reader
+        // (or a crash) never observes a half written payload
+        final temp = File('${file.path}.tmp');
+        // this is a cache: losing the last writes on a crash only costs a
+        // re-download, while flushing would force an fsync for every tile
+        await temp.writeAsBytes(bytes, flush: false);
+        await temp.rename(file.path);
+        final delta = bytes.length - previous;
+        final total = _totalBytes;
+        if (total == null) {
+          // the directory total is still unknown: keep the delta aside and let
+          // the scan in progress add it, instead of marking the total known
+          // (which used to cancel the scan and lose every earlier file)
+          _pendingBytes += delta;
+          unawaited(_ensureTotal());
+        } else {
+          _totalBytes = math.max(0, total + delta);
+          if (_overBudget) await _evict();
+        }
+      } catch (error) {
+        debugPrint('cloud cache write failed for $url error=$error');
       }
-    } catch (error) {
-      debugPrint('cloud cache write failed for $url error=$error');
-    }
+    });
   }
 
-  Future<void> remove(String url) async {
-    try {
-      final file = await _fileFor(url);
-      final stat = await file.stat();
-      if (stat.type == FileSystemEntityType.notFound) return;
-      await file.delete();
-      final total = _totalBytes;
-      if (total != null) {
-        _totalBytes = math.max(0, total - stat.size);
+  Future<void> remove(String url) {
+    return _serialized(() async {
+      try {
+        final file = await _fileFor(url);
+        final stat = await file.stat();
+        if (stat.type == FileSystemEntityType.notFound) return;
+        await file.delete();
+        final total = _totalBytes;
+        if (total == null) {
+          _pendingBytes -= stat.size;
+        } else {
+          _totalBytes = math.max(0, total - stat.size);
+        }
+      } catch (error) {
+        debugPrint('cloud cache remove failed for $url error=$error');
       }
-    } catch (error) {
-      debugPrint('cloud cache remove failed for $url error=$error');
-    }
+    });
   }
 
+  // must only be called from inside a serialized action: it rewrites the total
   Future<void> _evict() async {
     // no budget: the scan is still useful for `usageBytes`, but nothing is
     // removed
@@ -211,23 +252,32 @@ class CloudDiskCache {
   }
 
   // applies a lowered budget right away (from the settings page)
-  Future<void> trim() async {
-    if (_unlimited) return;
-    await _ensureTotal();
-    if (_overBudget) await _evict();
+  Future<void> trim() {
+    if (_unlimited) return Future.value();
+    return _serialized(() async {
+      if (_unlimited) return;
+      await _ensureTotal();
+      if (_overBudget) await _evict();
+    });
   }
 
-  Future<void> clear() async {
-    try {
-      final dir = await _cacheDir();
-      if (await dir.exists()) {
-        await dir.delete(recursive: true);
+  Future<void> clear() {
+    return _serialized(() async {
+      try {
+        final dir = await _cacheDir();
+        if (await dir.exists()) {
+          await dir.delete(recursive: true);
+        }
+        _dir = null;
+        // a scan started before this point must not restore the old total
+        _generation++;
+        _scanFuture = null;
+        _pendingBytes = 0;
+        _totalBytes = 0;
+      } catch (error) {
+        debugPrint('cloud cache clear failed error=$error');
       }
-      _dir = null;
-      _totalBytes = 0;
-    } catch (error) {
-      debugPrint('cloud cache clear failed error=$error');
-    }
+    });
   }
 }
 

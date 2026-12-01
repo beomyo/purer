@@ -810,21 +810,20 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
             required double step,
             required ValueChanged<double> onChanged,
             required VoidCallback onTapValue,
-          }) =>
-              CloudNumberStepper(
-                label: label,
-                valueLabel: valueLabel,
-                value: value,
-                min: min,
-                max: max,
-                step: step,
-                onChanged: (v) {
-                  onChanged(v);
-                  setSheetState(() {});
-                  setState(() {});
-                },
-                onTapValue: onTapValue,
-              );
+          }) => CloudNumberStepper(
+            label: label,
+            valueLabel: valueLabel,
+            value: value,
+            min: min,
+            max: max,
+            step: step,
+            onChanged: (v) {
+              onChanged(v);
+              setSheetState(() {});
+              setState(() {});
+            },
+            onTapValue: onTapValue,
+          );
 
           Widget positionRow({required String label, required String current, required ValueChanged<String> onSelected}) => fieldRow(
             label: label,
@@ -1395,8 +1394,16 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
                     ),
                   ),
                 ),
-              // Next album overscroll hint
-              _NextAlbumHint(folder: _nextFolder, progress: _nextFolderProgress),
+              // Next album overscroll hint. Positioned must stay a direct
+              // child of the Stack; nesting it inside the hint's own build
+              // (under ValueListenableBuilder) is not allowed.
+              Positioned(
+                right: 16,
+                bottom: 96,
+                child: SafeArea(
+                  child: _NextAlbumHint(folder: _nextFolder, progress: _nextFolderProgress),
+                ),
+              ),
               // Loading spinner when switching albums (hidden while the seamless
               // switch is waiting for a prefetched album)
               if (_showNextAlbumLoading)
@@ -1674,11 +1681,7 @@ class _ContinuousStripViewState extends State<_ContinuousStripView> with TickerP
 
   List<double> _prefixSumsFor(double crossDim) {
     final cached = _prefixSums;
-    if (cached != null &&
-        identical(_prefixEntries, widget.entries) &&
-        _prefixAxis == widget.direction &&
-        _prefixCross == crossDim &&
-        _prefixVersion == _aspectsVersion) {
+    if (cached != null && identical(_prefixEntries, widget.entries) && _prefixAxis == widget.direction && _prefixCross == crossDim && _prefixVersion == _aspectsVersion) {
       return cached;
     }
     final isVertical = widget.direction == Axis.vertical;
@@ -2543,52 +2546,46 @@ class _NextAlbumHint extends StatelessWidget {
           valueListenable: progress,
           builder: (context, value, child) {
             if (value <= 0) return const SizedBox.shrink();
-            return Positioned(
-              right: 16,
-              bottom: 96,
-              child: SafeArea(
-                child: Material(
-                  color: Colors.transparent,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                    decoration: BoxDecoration(
-                      color: const Color(0xE6101010),
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(color: Colors.white24),
-                      boxShadow: const [
-                        BoxShadow(color: Colors.black54, blurRadius: 10, offset: Offset(0, 2)),
-                      ],
+            return Material(
+              color: Colors.transparent,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                decoration: BoxDecoration(
+                  color: const Color(0xE6101010),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: Colors.white24),
+                  boxShadow: const [
+                    BoxShadow(color: Colors.black54, blurRadius: 10, offset: Offset(0, 2)),
+                  ],
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.arrow_forward, color: Colors.white, size: 18),
+                    const SizedBox(width: 8),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 160),
+                      child: Text(
+                        context.l10n.cloudViewerNextAlbum(next.name),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Colors.white, fontSize: 13),
+                      ),
                     ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(Icons.arrow_forward, color: Colors.white, size: 18),
-                        const SizedBox(width: 8),
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 160),
-                          child: Text(
-                            context.l10n.cloudViewerNextAlbum(next.name),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(color: Colors.white, fontSize: 13),
-                          ),
+                    const SizedBox(width: 10),
+                    SizedBox(
+                      width: 56,
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(2),
+                        child: LinearProgressIndicator(
+                          value: value.clamp(0.0, 1.0),
+                          minHeight: 4,
+                          backgroundColor: Colors.white24,
+                          valueColor: const AlwaysStoppedAnimation(Colors.white),
                         ),
-                        const SizedBox(width: 10),
-                        SizedBox(
-                          width: 56,
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(2),
-                            child: LinearProgressIndicator(
-                              value: value.clamp(0.0, 1.0),
-                              minHeight: 4,
-                              backgroundColor: Colors.white24,
-                              valueColor: const AlwaysStoppedAnimation(Colors.white),
-                            ),
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
-                  ),
+                  ],
                 ),
               ),
             );

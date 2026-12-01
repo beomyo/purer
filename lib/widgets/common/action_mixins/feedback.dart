@@ -56,10 +56,14 @@ mixin FeedbackMixin {
   void showFeedbackWithMessenger(BuildContext context, ScaffoldMessengerState messenger, FeedbackType type, String message, [SnackBarAction? action]) {
     settings.timeToTakeAction.getSnackBarDuration(action != null).then((duration) {
       // the duration may come from a platform channel (the accessibility
-      // timing): the page can be gone by the time it answers
-      if (!context.mounted) return;
+      // timing): the page can be gone by the time it answers. The messenger is
+      // what matters here (this variant exists for exactly that case), but a
+      // theme lookup still needs a live element, so fall back to the
+      // messenger's own context.
+      if (!messenger.mounted) return;
+      final feedbackContext = context.mounted ? context : messenger.context;
       final start = DateTime.now();
-      final theme = Theme.of(context);
+      final theme = Theme.of(feedbackContext);
       final snackBarTheme = theme.snackBarTheme;
 
       final snackBarContent = _FeedbackMessage(
@@ -96,7 +100,7 @@ mixin FeedbackMixin {
                           foregroundColor: WidgetStateProperty.all(snackBarTheme.actionTextColor),
                         ),
                         onPressed: () {
-                          dismissFeedback(context);
+                          dismissFeedback(feedbackContext);
                           action.onPressed();
                         },
                         child: Text(action.label),
@@ -105,7 +109,7 @@ mixin FeedbackMixin {
                 animation: kAlwaysCompleteAnimation,
                 persist: false,
                 dismissDirection: DismissDirection.horizontal,
-                onDismiss: () => dismissFeedback(context),
+                onDismiss: () => dismissFeedback(feedbackContext),
               ),
             ),
           ),
@@ -113,7 +117,7 @@ mixin FeedbackMixin {
           // reuse the same key to dismiss previous snack bar when a new one is shown
           key: const Key('snack'),
           position: NotificationPosition.bottom,
-          context: context,
+          context: feedbackContext,
         );
       } else {
         messenger.showSnackBar(
@@ -188,6 +192,8 @@ class _ReportOverlayState<T> extends State<ReportOverlay<T>> with SingleTickerPr
 
   Stream<T> get opStream => widget.opStream;
 
+  StreamSubscription<T>? _opSubscription;
+
   static const double fontSize = 18.0;
 
   @override
@@ -207,7 +213,7 @@ class _ReportOverlayState<T> extends State<ReportOverlay<T>> with SingleTickerPr
     // do not handle completion inside `StreamBuilder`
     // as it could be called multiple times
     Future<void> onComplete() => _animationController.reverse().then((_) => widget.onDone(processed));
-    opStream.listen(
+    _opSubscription = opStream.listen(
       processed.add,
       onError: (error) => debugPrint('_showOpReport error=$error'),
       onDone: onComplete,
@@ -216,6 +222,11 @@ class _ReportOverlayState<T> extends State<ReportOverlay<T>> with SingleTickerPr
 
   @override
   void dispose() {
+    // the overlay can be dismissed before the batch stream ends (the page was
+    // left, or the operation was cancelled): keep listening would leak the
+    // subscription and touch a disposed state
+    unawaited(_opSubscription?.cancel());
+    _opSubscription = null;
     _animation.dispose();
     _animationController.dispose();
     super.dispose();
