@@ -241,10 +241,21 @@ def cleanup_stale_sprites(
     return removed
 
 
-def cache_listing_with_retry(client: WebDav, mirror_url: str, attempts: int = 2) -> CacheListing:
-    """读取缓存目录；临时错误重试一次，认证错误不重试。"""
+def cache_listing_with_retry(
+    client: WebDav,
+    mirror_url: str,
+    attempts: int = 2,
+    pacer=None,
+) -> CacheListing:
+    """读取缓存目录；临时错误重试一次，认证错误不重试。
+
+    ``pacer`` 是目录扫描限速器（第一次尝试由调用方先等过）；重试前再等一次，
+    避免请求失败后立刻重发又撞上同一个节奏。
+    """
     last_error: WebDavError | None = None
     for attempt in range(max(1, attempts)):
+        if attempt and pacer is not None and not pacer.wait():
+            break
         try:
             return cache_listing(client, mirror_url)
         except WebDavError as exc:

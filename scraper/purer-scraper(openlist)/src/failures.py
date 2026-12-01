@@ -183,8 +183,13 @@ def collect_failed_markers(
     cache_root: str,
     source_base: str,
     workers: int = 4,
+    pacer=None,
 ) -> list[FailedMarker]:
-    """并发遍历缓存根目录，收集所有 `<视频名>.failed-<原因>` 标记。"""
+    """并发遍历缓存根目录，收集所有 `<视频名>.failed-<原因>` 标记。
+
+    ``pacer`` 是目录扫描限速器：这里同样是逐目录列请求，缓存库很大时也要跟着
+    扫描节奏走，避免 --retry-failed 一开始就把请求打满。
+    """
     root = normalize_folder(cache_root)
     found: list[FailedMarker] = []
     visited: set[tuple[str, str, str]] = {_url_key(root)}
@@ -192,6 +197,8 @@ def collect_failed_markers(
     def scan_folder(folder: str) -> tuple[list[str], list[FailedMarker]]:
         children: list[str] = []
         local: list[FailedMarker] = []
+        if pacer is not None and not pacer.wait():
+            return children, local
         try:
             entries = cache_client.list(folder)
         except WebDavError as exc:
@@ -266,9 +273,10 @@ def collect_all_failures(
     cache_client: WebDav,
     cache_root: str,
     source_base: str,
+    pacer=None,
 ) -> list[FailedMarker]:
     """合并缓存里的 App 失败标记与本地 failed_videos.json 记录。"""
-    markers = collect_failed_markers(cache_client, cache_root, source_base)
+    markers = collect_failed_markers(cache_client, cache_root, source_base, pacer=pacer)
     store = runtime.failure_store
     if store is not None:
         known = {_url_key(marker.video_url) for marker in markers}

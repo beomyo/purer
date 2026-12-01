@@ -69,6 +69,7 @@ from .constants import (
     SPRITE_QUALITIES,
     SPRITE_START,
     STALL_TIMEOUT,
+    DEFAULT_SCAN_RATE,
     WINDOW_BYTES,
 )
 from .errors import (
@@ -88,8 +89,9 @@ from .pauses import RestScheduler
 from .tswindow import TsWindowUnavailable, extract_ts_frames, prepare_ts_window
 from .paths import DEFAULT_FAILED
 from .progress import TaskProgress, TaskTracker
-from .rate import RateLimiter
+from .rate import RateLimiter, ScanPacer
 from .retry import retry
+from .scancache import ScanCache
 from .urls import (
     _url_key,
     cache_base_name,
@@ -1324,6 +1326,9 @@ def scrape(
     sprite_index: bool = True,
     sprite_window: bool = True,
     unsupported_codecs: frozenset[str] | None = None,
+    scan_rate: float = DEFAULT_SCAN_RATE,
+    scan_cache: ScanCache | None = None,
+    scan_ignore_cache: bool = False,
 ) -> Stats:
     runtime.cancel_event.clear()
     runtime.clear_pause()
@@ -1332,6 +1337,7 @@ def scrape(
         (item.upper() for item in (unsupported_codecs or DEFAULT_UNSUPPORTED_CODECS))
     )
     limiter = RateLimiter(rate)
+    scan_pacer = ScanPacer(scan_rate)
     source_folder = normalize_folder(source_folder)
     cache_root = normalize_folder(cache_root)
 
@@ -1378,12 +1384,20 @@ def scrape(
         tracker.refresh(heartbeat=False)
 
     cache_is_server_root = same_location(cache_root, source_base)
+    use_scan_cache = scan_cache is not None and not scan_ignore_cache
+
+    def remember_folder(folder_url: str, done: bool, dirs: list[str]) -> None:
+        """把本轮检查结果写入目录缓存；dry-run 只读不写。"""
+        if scan_cache is None or dry_run:
+            return
+        scan_cache.mark(folder_url, done, dirs)
 
     def scan() -> Stats:
         store = runtime.failure_store
         stack = [source_folder]
         visited: set[tuple[str, str, str]] = set()
         submitted = 0
+        cached_folders = 0
         # 连续服务器 5xx 保护：115 WAF/OpenList 故障时不要把所有视频都打一遍
         server_streak = 0
         server_streak_limit = 5
@@ -1394,6 +1408,13 @@ def scrape(
 
         log(f"开始刮削：{display_url(source_folder)}")
         log(f"缓存根目录：{display_url(cache_root)}")
+        if scan_pacer.enabled:
+            log(
+                f"目录扫描限速：{scan_rate:g} 次/秒"
+                f"（源目录与缓存目录共用，两次列目录至少相隔 {scan_pacer.interval:.1f}s）"
+            )
+        else:
+            log("目录扫描限速已关闭：列目录请求会连续发出。")
         if mode == "sprite":
             cols, rows = sprite_grid
             log(
@@ -1464,6 +1485,18 @@ def scrape(
             if is_under(folder, cache_root) and not cache_is_server_root:
                 continue
 
+            # 上次已经检查完、没有待处理视频且还在有效期内的文件夹：直接沿缓存的
+            # 子目录继续往下走，不发任何列目录请求。
+            if use_scan_cache:
+                record = scan_cache.skip(folder)
+                if record is not None:
+                    cached_folders += 1
+                    for child in record.dirs:
+                        stack.append(normalize_folder(child))
+                    continue
+
+            if not scan_pacer.wait():
+                break
             try:
                 entries = source_client.list(folder)
             except WebDavError as exc:
@@ -1474,12 +1507,17 @@ def scrape(
             stats.bump(folders=1)
             dirs = [entry for entry in entries if entry.is_dir]
             videos = [entry for entry in entries if not entry.is_dir and video_mime(entry.name, entry.mime)]
-            for directory in dirs:
-                stack.append(normalize_folder(directory.url))
+            dir_urls = [normalize_folder(directory.url) for directory in dirs]
+            for directory_url in dir_urls:
+                stack.append(directory_url)
+            # 本文件夹在扫描阶段排队的补图数量（待处理完再补，不能算作「已完成」）
+            backfills_before = len(backfills)
 
             mirror_dir = normalize_folder(mirror_folder(cache_root, folder, source_base))
+            if not scan_pacer.wait():
+                break
             try:
-                listing = cache_listing_with_retry(cache_client, mirror_dir)
+                listing = cache_listing_with_retry(cache_client, mirror_dir, pacer=scan_pacer)
             except WebDavError as exc:
                 # 不能把「读取失败」当成「没有缓存」，否则会把整个目录重新抽帧上传
                 stats.add_failure(folder, f"读取缓存目录失败：{exc}", count=max(1, len(videos)))
@@ -1527,6 +1565,7 @@ def scrape(
                         log(f"  已删除 {removed_dirs} 个无效缓存目录（源文件夹已删除）")
 
             if not videos:
+                remember_folder(folder, True, dir_urls)
                 continue
 
             todo: list[Resource] = []
@@ -1625,14 +1664,18 @@ def scrape(
                 skipped_failed=failed_here,
                 skipped_short=skipped_short_scan,
             )
+            queued_backfills = len(backfills) - backfills_before
+            todo_truncated = False
             if limit is not None:
                 remaining = max(0, limit - submitted)
+                todo_truncated = len(todo) > remaining
                 todo = todo[:remaining]
             if not todo:
                 log(
                     f"[第 {stats.folders} 个文件夹] {display_url(folder)} · "
                     f"{len(videos)} 个视频均已有{existing_label}、已记录短片或失败记录"
                 )
+                remember_folder(folder, queued_backfills == 0, dir_urls)
                 continue
 
             log(
@@ -1728,6 +1771,7 @@ def scrape(
                 )
 
             done_count = 0
+            folder_failed = False
             executor = ThreadPoolExecutor(max_workers=max(1, jobs))
             futures: dict = {}
             completed = False
@@ -1831,6 +1875,7 @@ def scrape(
                             f" · 用时 {elapsed:.1f}s"
                         )
                     except VideoError as exc:
+                        folder_failed = True
                         stats.add_elapsed(elapsed)
                         stats.add_failure(video.url, str(exc))
                         reason = exc.reason
@@ -1915,6 +1960,7 @@ def scrape(
                         else:
                             server_streak = 0
                     except Exception as exc:  # noqa: BLE001
+                        folder_failed = True
                         stats.add_elapsed(elapsed)
                         stats.add_failure(video.url, str(exc))
                         details = collect_failure_details(
@@ -1972,6 +2018,22 @@ def scrape(
                     for future in futures:
                         future.cancel()
                     executor.shutdown(wait=False)
+
+            # 只有整夹都检查/处理完、没有失败、没有被 --limit 截断、没有待补缩略图，
+            # 才记成「已完成」；否则下次运行要重新检查（雪碧图失败下次会重试）。
+            folder_done = (
+                done_count >= len(todo)
+                and not folder_failed
+                and not todo_truncated
+                and queued_backfills == 0
+                and not runtime.cancel_event.is_set()
+            )
+            remember_folder(folder, folder_done, dir_urls)
+
+        if cached_folders:
+            log(f"目录缓存：跳过 {cached_folders} 个已完成文件夹（未发列目录请求）。")
+        if scan_cache is not None:
+            scan_cache.flush()
 
         # 所有文件夹都扫完、视频也都处理完之后，再补「有雪碧图、没普通缩略图」的
         # 旧缓存：下载雪碧图（≤1MB，走限速）裁右下角一格上传，不重新读视频。

@@ -9,6 +9,8 @@ from .console import bold, cyan, dim, hr
 from .constants import (
     DEFAULT_COMPRESS_QUALITY,
     DEFAULT_MIN_VIDEO_SECONDS,
+    DEFAULT_SCAN_CACHE_HOURS,
+    DEFAULT_SCAN_RATE,
     DEFAULT_SPRITE_WIDTH,
 )
 from .urls import display_url, is_under, same_location
@@ -128,6 +130,8 @@ def print_run_summary(
     min_video_seconds: float = DEFAULT_MIN_VIDEO_SECONDS,
     compress_quality: int = DEFAULT_COMPRESS_QUALITY,
     compress_enabled: bool = False,
+    scan_rate: float = DEFAULT_SCAN_RATE,
+    scan_cache_hours: float = DEFAULT_SCAN_CACHE_HOURS,
 ) -> None:
     print()
     hr("═")
@@ -160,6 +164,12 @@ def print_run_summary(
             f"{pace_note}"
         )
     print(f"  {dim('参数')}      {params}")
+    cache_note = (
+        f"目录缓存 {scan_cache_hours:g} 小时"
+        if scan_cache_hours > 0
+        else "目录缓存关闭"
+    )
+    print(f"  {dim('扫描')}      限速 {scan_rate:g} 次/秒 · {cache_note}")
     compress_note = (
         f"caesiumclt q{compress_quality}（上传前再压一次）"
         if compress_enabled

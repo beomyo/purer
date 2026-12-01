@@ -35,6 +35,8 @@ from .constants import (
     DEFAULT_REST_MINUTES,
     DEFAULT_RETRIES,
     DEFAULT_RUN_MINUTES,
+    DEFAULT_SCAN_CACHE_HOURS,
+    DEFAULT_SCAN_RATE,
     DEFAULT_SERVER_PAUSE_FACTOR,
     DEFAULT_SERVER_PAUSE_MINUTES,
     DEFAULT_SPRITE_GRID,
@@ -45,6 +47,7 @@ from .constants import (
     EXTRACT_TIMEOUT,
     MAX_JOBS,
     MAX_RATE,
+    MAX_SCAN_RATE,
     MAX_SPRITE_CELL,
     MIN_RATE,
     MIN_SPRITE_CELL,
@@ -62,8 +65,9 @@ from .failures import (
     interactive_retry,
 )
 from .ffmpeg import find_tool
-from .paths import DEFAULT_CONFIG, DEFAULT_FAILED, DEFAULT_LOG
-from .rate import RateLimiter
+from .paths import DEFAULT_CONFIG, DEFAULT_FAILED, DEFAULT_LOG, DEFAULT_SCAN_CACHE
+from .rate import RateLimiter, ScanPacer
+from .scancache import ScanCache, scan_signature
 from .scrape import scrape
 from .settings import (
     config_number,
@@ -198,6 +202,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--limit", type=int, default=None, help="本次最多处理多少个视频（重试模式下限制重试数；用于试跑）")
+    parser.add_argument(
+        "--scan-rate", type=float, default=None,
+        help=(
+            "扫描目录时每秒最多列目录请求数，默认 "
+            f"{DEFAULT_SCAN_RATE:g}（源目录和缓存镜像目录共用；0 表示不限速）"
+        ),
+    )
+    parser.add_argument(
+        "--scan-cache-hours", type=float, default=None,
+        help=(
+            "目录缓存有效期（小时），默认 "
+            f"{DEFAULT_SCAN_CACHE_HOURS:g}：这段时间内已检查完、没有待处理视频的文件夹"
+            "不再重复列目录；0 表示关闭目录缓存"
+        ),
+    )
+    parser.add_argument(
+        "--rescan", action="store_true",
+        help="忽略目录缓存，本次从头重新检查所有目录（不会重新生成已有缩略图）",
+    )
     parser.add_argument("--insecure", action="store_true", help="忽略 HTTPS 证书错误（自签名证书时使用）")
     parser.add_argument("--proxy", help="WebDAV 与 ffmpeg 使用的代理地址，如 http://127.0.0.1:7890；默认不使用系统代理")
     parser.add_argument("--dry-run", action="store_true", help="只列出待处理视频、待删除的无效缩略图或失败标记，不抽帧、不上传、不删除")
@@ -322,6 +345,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.stall_timeout is not None
         else config_number(config, "stall_timeout", float(STALL_TIMEOUT), float)
     )
+    scan_rate = (
+        args.scan_rate
+        if args.scan_rate is not None
+        else config_number(config, "scan_rate", DEFAULT_SCAN_RATE, float)
+    )
+    scan_cache_hours = (
+        args.scan_cache_hours
+        if args.scan_cache_hours is not None
+        else config_number(config, "scan_cache_hours", DEFAULT_SCAN_CACHE_HOURS, float)
+    )
     # 旧配置没有 config_version 时使用当前默认并发（2）；
     # 用户显式设置的 --jobs 会写入新配置并沿用。
     config_is_current = config.get("config_version") == CONFIG_VERSION
@@ -396,6 +429,18 @@ def main(argv: list[str] | None = None) -> int:
     if rate < MIN_RATE or rate > MAX_RATE:
         print(f"限速按 App 的范围限制为 {MIN_RATE:g}–{MAX_RATE:g} 次/秒。")
     rate = min(MAX_RATE, max(MIN_RATE, rate))
+    if scan_rate < 0:
+        print("--scan-rate 不能为负数（0 表示不限速）。")
+        runtime.run_summary = "参数无效：scan-rate"
+        return 2
+    if scan_rate > MAX_SCAN_RATE:
+        print(f"扫描限速按上限限制为 {MAX_SCAN_RATE:g} 次/秒。")
+    scan_rate = min(MAX_SCAN_RATE, scan_rate)
+    if scan_cache_hours < 0:
+        print("目录缓存有效期不能为负数（0 表示关闭目录缓存）。")
+        runtime.run_summary = "参数无效：scan-cache-hours"
+        return 2
+    scan_pacer = ScanPacer(scan_rate)
     if jobs > MAX_JOBS:
         print(f"并发按 App 的上限限制为 {MAX_JOBS}。")
     jobs = min(MAX_JOBS, max(1, jobs))
@@ -523,7 +568,7 @@ def main(argv: list[str] | None = None) -> int:
         config["sprite_window"] = sprite_window
         config["unsupported_codecs"] = sorted(unsupported_codecs)
         save_config(config_path, config)
-        markers = collect_all_failures(cache_client, cache_folder, source_base)
+        markers = collect_all_failures(cache_client, cache_folder, source_base, pacer=scan_pacer)
         if not markers:
             print("没有失败记录。")
             runtime.run_summary = "没有失败记录"
@@ -600,20 +645,68 @@ def main(argv: list[str] | None = None) -> int:
                 f"  {dim('雪碧图')} {sprite_grid[0]}x{sprite_grid[1]}"
                 f"（{sprite_grid[0] * sprite_grid[1]} 帧）· 单格上限 {sprite_width}px"
             )
+
+    def build_scan_cache() -> ScanCache:
+        """按当前源根/缓存根/模式生成目录缓存；设置变了旧记录会自动作废。"""
+        return ScanCache(
+            DEFAULT_SCAN_CACHE,
+            scan_signature(
+                source_folder,
+                cache_folder,
+                mode,
+                sprite_grid,
+                sprite_min_duration if mode == "sprite" else 0.0,
+            ),
+            scan_cache_hours * 3600,
+        )
+
+    def log_scan_cache(cache: ScanCache, rescan: bool) -> None:
+        if not cache.enabled:
+            log("目录缓存已关闭（scan_cache_hours = 0），本次会检查所有文件夹。")
+            return
+        if not cache.has_records():
+            log("目录缓存：首次运行，本次会检查所有文件夹并记录结果。")
+            return
+        total, done, last_checked = cache.stats()
+        stamp = (
+            time.strftime("%m-%d %H:%M", time.localtime(last_checked))
+            if last_checked
+            else "未知"
+        )
+        log(
+            f"目录缓存：上次检查于 {stamp}，记录 {total} 个文件夹（{done} 个已完成，"
+            f"{scan_cache_hours:g} 小时内不再重复列目录）。"
+        )
+        if rescan:
+            log("  本次从头扫描：忽略缓存，重新检查所有目录（不会重新生成已有缩略图）。")
+        else:
+            hint = "按 r 或加 --rescan" if interactive else "加 --rescan"
+            log(f"  继续扫描：跳过已完成的文件夹；{hint}可从头重新检查所有目录。")
+
+    scan_cache = build_scan_cache()
+    scan_rescan = bool(args.rescan)
+    log_scan_cache(scan_cache, scan_rescan)
+
     if interactive:
         print_run_summary(
             server, cache_server, cache_folder, source_folder,
             percent, rate, width, jobs, mode, sprite_grid, sprite_width,
             sprite_min_duration, sprite_min_seconds, min_video_seconds,
             compress_quality=compress_quality, compress_enabled=bool(caesium_tool),
+            scan_rate=scan_rate, scan_cache_hours=scan_cache_hours,
         )
         try:
-            choice = input("按 Enter 开始刮削，输入 m 重新选择文件夹：").strip().lower()
+            choice = input(
+                "按 Enter 开始刮削（继续扫描），输入 r 从头扫描，输入 m 重新选择文件夹："
+            ).strip().lower()
         except (EOFError, KeyboardInterrupt):
             print()
             runtime.run_summary = "已中止"
             return 130
-        if choice == "m":
+        if choice.startswith("r"):
+            scan_rescan = True
+            log("本次从头扫描：忽略目录缓存，重新检查所有目录（不会重新生成已有缩略图）。")
+        elif choice == "m":
             cache_folder = normalize_folder(
                 browse_folder(cache_client, "选择缓存根文件夹", cache_folder, cache_base)
             )
@@ -625,11 +718,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(error_message)
                 runtime.run_summary = "文件夹选择无效"
                 return 2
+            scan_cache = build_scan_cache()
+            scan_rescan = bool(args.rescan)
+            log_scan_cache(scan_cache, scan_rescan)
             print_run_summary(
                 server, cache_server, cache_folder, source_folder,
                 percent, rate, width, jobs, mode, sprite_grid, sprite_width,
                 sprite_min_duration, sprite_min_seconds, min_video_seconds,
                 compress_quality=compress_quality, compress_enabled=bool(caesium_tool),
+                scan_rate=scan_rate, scan_cache_hours=scan_cache_hours,
             )
     else:
         print_run_summary(
@@ -637,6 +734,7 @@ def main(argv: list[str] | None = None) -> int:
             percent, rate, width, jobs, mode, sprite_grid, sprite_width,
             sprite_min_duration, sprite_min_seconds, min_video_seconds,
             compress_quality=compress_quality, compress_enabled=bool(caesium_tool),
+            scan_rate=scan_rate, scan_cache_hours=scan_cache_hours,
         )
 
     # 缓存根目录可能还没创建：逐级建好（WebDAV 的 MKCOL 不会自动建父目录）
@@ -676,6 +774,8 @@ def main(argv: list[str] | None = None) -> int:
         "probe_timeout": probe_timeout,
         "extract_timeout": extract_timeout,
         "stall_timeout": stall_timeout,
+        "scan_rate": scan_rate,
+        "scan_cache_hours": scan_cache_hours,
         "password": password,
         "cache_password": cache_password,
         "compress_quality": compress_quality,
@@ -721,6 +821,9 @@ def main(argv: list[str] | None = None) -> int:
             sprite_index=sprite_index,
             sprite_window=sprite_window,
             unsupported_codecs=unsupported_codecs,
+            scan_rate=scan_rate,
+            scan_cache=scan_cache,
+            scan_ignore_cache=scan_rescan,
         )
     except KeyboardInterrupt:
         runtime.cancel_running()
@@ -827,7 +930,7 @@ def main(argv: list[str] | None = None) -> int:
                     sprite_window=sprite_window,
                     unsupported_codecs=unsupported_codecs,
                 )
-                interactive_retry(ctx, collect_all_failures(cache_client, cache_folder, source_base))
+                interactive_retry(ctx, collect_all_failures(cache_client, cache_folder, source_base, pacer=scan_pacer))
     if runtime.log_path:
         print(f"日志：{runtime.log_path}")
         print(f"      成功：{runtime.success_log_path}")

@@ -77,3 +77,4 @@ app.*.map.json
 
 # scraper runtime cache
 scraper/*/duration_cache.json
+scraper/*/scan_cache.json
