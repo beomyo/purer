@@ -274,9 +274,7 @@ Future<double?> showCloudNumberDialog(
   bool decimal = true,
   bool minExclusive = false,
 }) async {
-  final initialText = decimal
-      ? ((initial - initial.round()).abs() < 0.01 ? initial.toInt().toString() : initial.toStringAsFixed(1))
-      : initial.round().toString();
+  final initialText = decimal ? ((initial - initial.round()).abs() < 0.01 ? initial.toInt().toString() : initial.toStringAsFixed(1)) : initial.round().toString();
   final l10n = context.l10n;
   // a local field rather than a controller: a controller would have to outlive
   // the dialog's closing animation to be disposed safely

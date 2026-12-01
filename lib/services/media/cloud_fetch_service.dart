@@ -283,31 +283,67 @@ class _ThumbCopyJob {
 }
 
 String _thumbCopyDataKey(String uri) => '$_thumbCopyDataPrefix$uri';
+// legacy metadata file: the size used to be stored next to the payload, which
+// could disagree with it after a failed or interrupted write. The size now
+// lives in a 4 byte header of the payload itself; this key is only removed.
 String _thumbCopyMetaKey(String uri) => '$_thumbCopyMetaPrefix$uri';
+
+const int _thumbCopyHeaderBytes = 4;
+
+// the size stored in a payload's header, or 0 when the payload is missing or
+// predates the header (a JPEG/PNG starts with bytes that decode to an absurd
+// dimension, which is rejected here)
+int _thumbCopyDimOf(Uint8List? data) {
+  if (data == null || data.length < _thumbCopyHeaderBytes + 2) return 0;
+  final dim = ByteData.sublistView(data).getUint32(0);
+  return (dim > 0 && dim <= _thumbCopyMaxDim * 2) ? dim : 0;
+}
+
+void _rememberThumbCopyDim(String uri, int dim) {
+  if (!_thumbCopyDims.containsKey(uri) && _thumbCopyDims.length >= 4000) {
+    // insertion order is the access order here: drop the oldest size instead
+    // of forgetting every size at once (which made each tile re-read the file)
+    _thumbCopyDims.remove(_thumbCopyDims.keys.first);
+  }
+  _thumbCopyDims[uri] = dim;
+}
 
 Future<int> _thumbCopyDim(String uri) async {
   final cached = _thumbCopyDims[uri];
   if (cached != null) return cached;
-  final bytes = await cloudDiskCache.get(_thumbCopyMetaKey(uri));
-  final dim = (bytes != null && bytes.length >= 4) ? ByteData.sublistView(bytes).getUint32(0) : 0;
-  if (_thumbCopyDims.length > 4000) _thumbCopyDims.clear();
-  _thumbCopyDims[uri] = dim;
+  final data = await cloudDiskCache.get(_thumbCopyDataKey(uri));
+  final dim = _thumbCopyDimOf(data);
+  if (data != null && dim == 0) {
+    // a payload without the header (written by an older version): drop it so
+    // the next displayed copy replaces it
+    await evictCloudThumbnailCopy(uri);
+  }
+  _rememberThumbCopyDim(uri, dim);
   return dim;
 }
 
 Future<Uint8List?> _smallThumbnailOf(String uri, int maxDim) async {
   if (!settings.cloudThumbnailDiskCacheEnabled) return null;
-  // a much smaller copy would look soft: keep the original instead
-  final dim = await _thumbCopyDim(uri);
-  if (dim <= 0 || dim < maxDim * 0.7) return null;
-  final bytes = await cloudDiskCache.get(_thumbCopyDataKey(uri));
-  if (bytes == null) {
-    // the data file was evicted while its metadata stayed: drop both, otherwise
-    // `cacheCloudThumbnailCopy` reads the stale size back from the metadata and
-    // decides the copy is still there, so it is never written again
-    await evictCloudThumbnailCopy(uri);
+  final known = _thumbCopyDims[uri];
+  // the memoized size is only a hint (and saves the file read when the copy is
+  // known to be too small); the payload itself decides
+  if (known != null && (known <= 0 || known < maxDim * 0.7)) return null;
+  final data = await cloudDiskCache.get(_thumbCopyDataKey(uri));
+  if (data == null) {
+    // the payload was evicted while the in-memory size stayed: forget it,
+    // otherwise the copy is never written again
+    _thumbCopyDims.remove(uri);
+    return null;
   }
-  return bytes;
+  final stored = _thumbCopyDimOf(data);
+  if (stored <= 0) {
+    await evictCloudThumbnailCopy(uri);
+    return null;
+  }
+  if (stored != known) _rememberThumbCopyDim(uri, stored);
+  // a much smaller copy would look soft: keep the original instead
+  if (stored < maxDim * 0.7) return null;
+  return Uint8List.sublistView(data, _thumbCopyHeaderBytes);
 }
 
 // Queues a JPEG copy of a cloud image that was just displayed. The copy is
@@ -386,11 +422,16 @@ Future<void> _encodeThumbCopy(_ThumbCopyJob job) async {
     if (jpeg == null || jpeg.isEmpty) return;
     final encodedDim = (longest * scale).round();
     if ((_thumbCopyDims[job.uri] ?? 0) >= encodedDim) return;
-    await cloudDiskCache.put(_thumbCopyDataKey(job.uri), jpeg);
-    final meta = ByteData(4)..setUint32(0, encodedDim);
-    await cloudDiskCache.put(_thumbCopyMetaKey(job.uri), meta.buffer.asUint8List());
-    if (_thumbCopyDims.length > 4000) _thumbCopyDims.clear();
-    _thumbCopyDims[job.uri] = encodedDim;
+    // the user can turn the disk cache off (or clear it) while the isolate
+    // encodes: writing the copy back then would resurrect what was dropped
+    if (!settings.cloudThumbnailDiskCacheEnabled) return;
+    // size header + JPEG in one payload, so the size can never disagree with
+    // the bytes it describes
+    final payload = Uint8List(jpeg.length + _thumbCopyHeaderBytes);
+    ByteData.sublistView(payload).setUint32(0, encodedDim);
+    payload.setRange(_thumbCopyHeaderBytes, payload.length, jpeg);
+    await cloudDiskCache.put(_thumbCopyDataKey(job.uri), payload);
+    _rememberThumbCopyDim(job.uri, encodedDim);
   } catch (error) {
     purerLog.debug(PurerLogCategory.thumbnail, '缓存缩略图副本失败 ${PurerLog.redactUrl(job.uri)} error=$error');
   } finally {
@@ -1461,19 +1502,27 @@ class CloudAwareMediaFetchService implements MediaFetchService {
     // the few tasks whose transfer the app cannot measure, and leaving it out
     // made unexplained network activity look like a leak
     final transfer = cloudTraffic.begin('抽帧', uri);
-    await _acquireVideoExtractionSlot();
     try {
-      return await _extractVideoFrameUnbounded(
-        uri: uri,
-        mimeType: mimeType,
-        extentDip: extentDip,
-        basePercent: basePercent,
-        generation: generation,
-        taskKey: taskKey,
-        priority: priority,
-      );
+      // wait for the folder's rate limit *before* taking a global slot: a
+      // folder that has to wait its turn used to hold a slot while doing
+      // nothing, starving the other folders
+      await _acquireVideoThumbnailRate(uri);
+      _throwIfAbandoned(generation, uri);
+      await _acquireVideoExtractionSlot();
+      try {
+        return await _extractVideoFrameUnbounded(
+          uri: uri,
+          mimeType: mimeType,
+          extentDip: extentDip,
+          basePercent: basePercent,
+          generation: generation,
+          taskKey: taskKey,
+          priority: priority,
+        );
+      } finally {
+        _releaseVideoExtractionSlot();
+      }
     } finally {
-      _releaseVideoExtractionSlot();
       cloudTraffic.finish(transfer);
     }
   }
@@ -1531,8 +1580,6 @@ class CloudAwareMediaFetchService implements MediaFetchService {
     final percent = basePercent.clamp(1.0, 99.0);
     final fraction = percent / 100;
     attempts++;
-    _throwIfAbandoned(generation, uri);
-    await _acquireVideoThumbnailRate(uri);
     _throwIfAbandoned(generation, uri);
 
     Uint8List? bytes;
@@ -1675,14 +1722,14 @@ class CloudAwareMediaFetchService implements MediaFetchService {
     void Function(int durationMillis)? onDuration,
     void Function(String reason)? onFailure,
   }) async {
-    ui.ImageDescriptor? descriptor;
-    ui.Codec? codec;
-    ui.Image? image;
     // libmpv is initialized on first use rather than during app startup
     videoMetadataFetcher.init();
     try {
-      descriptor = await videoMetadataFetcher
-          .getThumbnailDescriptor(
+      // the backend returns the frame already PNG encoded at the tile's size:
+      // decoding and re-encoding it here used to repeat the PNG round trip on
+      // the UI isolate for every extracted frame
+      final bytes = await videoMetadataFetcher
+          .getThumbnailBytes(
             uri: uri,
             mimeType: mimeType,
             targetExtentDip: extentDip,
@@ -1701,23 +1748,14 @@ class CloudAwareMediaFetchService implements MediaFetchService {
             },
           )
           .timeout(_videoThumbnailTimeout);
-      if (descriptor == null) {
+      if (bytes == null) {
         purerLog.warn(PurerLogCategory.thumbnail, 'libmpv 未返回画面 ${PurerLog.redactUrl(uri)} percent=${(fraction * 100).toStringAsFixed(0)}');
         return null;
       }
-      codec = await descriptor.instantiateCodec(targetWidth: descriptor.width, targetHeight: descriptor.height);
-      final frame = await codec.getNextFrame();
-      image = frame.image;
-      final data = await image.toByteData(format: ui.ImageByteFormat.png);
-      if (data == null) return null;
-      return data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+      return bytes;
     } catch (error) {
       purerLog.warn(PurerLogCategory.thumbnail, 'libmpv 抽帧失败 ${PurerLog.redactUrl(uri)} error=$error');
       return null;
-    } finally {
-      image?.dispose();
-      codec?.dispose();
-      descriptor?.dispose();
     }
   }
 

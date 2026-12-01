@@ -76,12 +76,7 @@ class _CloudScrapePageState extends State<CloudScrapePage> {
   }
 
   List<CloudScrapeItem> _filteredItems(CloudScrapeProgress progress) {
-    final signature = progress.processed * 1000003 +
-        progress.generated * 10007 +
-        progress.cached * 1009 +
-        progress.failed * 101 +
-        progress.skipped * 17 +
-        progress.items.length;
+    final signature = progress.processed * 1000003 + progress.generated * 10007 + progress.cached * 1009 + progress.failed * 101 + progress.skipped * 17 + progress.items.length;
     final cached = _filteredCache;
     if (cached != null && identical(_filteredSource, progress.items) && _filteredFilter == _filter && _filteredSignature == signature) {
       return cached;

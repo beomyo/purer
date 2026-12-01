@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:purer/model/entry/entry.dart';
 import 'package:purer/model/entry/extensions/images.dart';
+import 'package:purer/image_providers/full_image_provider.dart';
 import 'package:purer/model/entry/extensions/props.dart';
 import 'package:purer/model/settings/modules/cloud.dart';
 import 'package:purer/model/settings/settings.dart';
@@ -135,6 +136,12 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
     }
   }
 
+  // full images this page decoded ahead. A long album used to keep every
+  // visited full image alive until the global bitmap budget evicted one, so
+  // the far ones are dropped as the user moves.
+  final Map<String, FullImage> _prefetchedFullImages = {};
+  static const int _fullImageKeepRadius = 2;
+
   // Prefetch the neighbouring pictures of the paged viewer: without it a swipe
   // only starts downloading when the page becomes visible.
   void _prefetchNeighbors(int index) {
@@ -142,8 +149,27 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
       if (i < 0 || i >= _entries.length) continue;
       final entry = _entries[i];
       if (!entry.isDecodingSupported) continue;
-      unawaited(precacheImage(entry.getFullImage(), context).catchError((Object _) {}));
+      final image = entry.getFullImage();
+      _prefetchedFullImages[entry.uri] = image;
+      unawaited(precacheImage(image, context).catchError((Object _) {}));
     }
+    _trimDistantFullImages(index);
+  }
+
+  // Evicts the decoded pages outside the keep radius. `includeLive: false`
+  // leaves an image alone while a page still draws it, so this only drops
+  // pages the user has actually left.
+  void _trimDistantFullImages(int index) {
+    if (_prefetchedFullImages.isEmpty) return;
+    final keep = <String>{};
+    for (var i = index - _fullImageKeepRadius; i <= index + _fullImageKeepRadius; i++) {
+      if (i >= 0 && i < _entries.length) keep.add(_entries[i].uri);
+    }
+    _prefetchedFullImages.removeWhere((uri, image) {
+      if (keep.contains(uri)) return false;
+      imageCache.evict(image, includeLive: false);
+      return true;
+    });
   }
 
   // The auto motion is about to reach the end of the album: list the next one
@@ -189,6 +215,12 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
 
   @override
   void dispose() {
+    // leaving the viewer must not keep this album's full images decoded for
+    // the next one (the pages themselves are gone, so nothing is live)
+    for (final image in _prefetchedFullImages.values) {
+      imageCache.evict(image, includeLive: false);
+    }
+    _prefetchedFullImages.clear();
     _indexNotifier.removeListener(_onIndexChangedForPrefetch);
     _nextAlbumSpinnerTimer?.cancel();
     _blockPaging.removeListener(_onBlockPagingChanged);
@@ -1674,7 +1706,16 @@ class _ContinuousStripViewState extends State<_ContinuousStripView> with TickerP
       if (_aspects[entry.uri] != aspect) {
         _aspects[entry.uri] = aspect;
         _aspectsVersion++;
-        if (mounted) setState(() {});
+        if (!mounted) return;
+        // the image stream can answer synchronously while a page builds, so
+        // rebuilding here would be a setState during build
+        if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) setState(() {});
+          });
+        } else {
+          setState(() {});
+        }
       }
     }
   }
@@ -2394,20 +2435,28 @@ class _ThumbnailStripState extends State<_ThumbnailStrip> {
         horizontal: isVertical ? 4 : 8,
         vertical: isVertical ? 8 : 4,
       ),
+      // every item is the thumbnail plus its margins: a fixed extent lets the
+      // strip skip measuring each tile while it scrolls
+      itemExtent: _itemExtent,
       itemCount: widget.entries.length,
-      itemBuilder: (context, index) => ValueListenableBuilder<int>(
-        valueListenable: widget.index,
-        builder: (context, current, child) => GestureDetector(
-          onTap: () => widget.onTap(index),
-          child: Container(
-            width: _thumbSize,
-            height: _thumbSize,
-            margin: EdgeInsets.symmetric(
-              horizontal: isVertical ? 4 : 2,
-              vertical: isVertical ? 2 : 10,
-            ),
-            decoration: BoxDecoration(
-              border: Border.all(color: index == current ? Colors.white : Colors.white24, width: index == current ? 2 : 1),
+      itemBuilder: (context, index) => GestureDetector(
+        onTap: () => widget.onTap(index),
+        child: Container(
+          width: _thumbSize,
+          height: _thumbSize,
+          margin: EdgeInsets.symmetric(
+            horizontal: isVertical ? 4 : 2,
+            vertical: isVertical ? 2 : 10,
+          ),
+          // only the highlight layer follows the index: the thumbnail (and its
+          // image stream) is not rebuilt on every page change
+          child: ValueListenableBuilder<int>(
+            valueListenable: widget.index,
+            builder: (context, current, child) => Container(
+              decoration: BoxDecoration(
+                border: Border.all(color: index == current ? Colors.white : Colors.white24, width: index == current ? 2 : 1),
+              ),
+              child: child,
             ),
             child: ThumbnailImage(
               entry: widget.entries[index],

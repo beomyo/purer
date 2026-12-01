@@ -16,6 +16,7 @@ import 'package:purer/widgets/common/fx/transition_image.dart';
 import 'package:purer/widgets/common/providers/media_query_data_provider.dart';
 import 'package:purer/widgets/common/thumbnail/error.dart';
 import 'package:purer_model/purer_model.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
@@ -230,9 +231,18 @@ class _ThumbnailImageState extends State<ThumbnailImage> {
   void _replaceImage(ImageInfo? imageInfo) {
     _lastImageInfo?.dispose();
     _lastImageInfo = imageInfo;
-    if (imageInfo != null) {
-      setState(() {});
+    if (imageInfo == null) return;
+    // A stream that resolves synchronously (a cache hit while the widget is
+    // being built) calls this from initState/didUpdateWidget: the build in
+    // progress is about to read `_lastImageInfo` anyway, so mark the next
+    // frame instead of calling setState during build.
+    if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() {});
+      });
+      return;
     }
+    setState(() {});
   }
 
   void _onError(Object exception, StackTrace? stackTrace) {

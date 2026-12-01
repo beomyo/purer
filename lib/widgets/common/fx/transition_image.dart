@@ -112,11 +112,23 @@ class _TransitionImageState extends State<TransitionImage> with WidgetsBindingOb
   }
 
   void _handleImageFrame(ImageInfo imageInfo, bool synchronousCall) {
-    setState(() {
+    void apply() {
       _replaceImage(info: imageInfo);
       _lastException = null;
       _wasSynchronouslyLoaded = _wasSynchronouslyLoaded | synchronousCall;
-    });
+    }
+
+    // a synchronous answer while the widget resolves its provider (initState,
+    // didChangeDependencies, didUpdateWidget) lands in the middle of a build:
+    // apply it and let the next frame paint it instead of calling setState
+    if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+      apply();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() {});
+      });
+    } else {
+      setState(apply);
+    }
     if (_isPaused) {
       _stopListeningToStream(keepStreamAlive: true);
     }
@@ -145,10 +157,22 @@ class _TransitionImageState extends State<TransitionImage> with WidgetsBindingOb
       _imageStream!.removeListener(_getListener());
     }
 
-    setState(() {
+    void reset() {
       _replaceImage(info: null);
       _wasSynchronouslyLoaded = false;
-    });
+    }
+
+    // usually called from didChangeDependencies/didUpdateWidget, inside a
+    // build: the build that follows sees the fresh state, so only mark the
+    // next frame when a build is in progress
+    if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+      reset();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() {});
+      });
+    } else {
+      setState(reset);
+    }
 
     _imageStream = newStream;
     if (_isListeningToStream) {

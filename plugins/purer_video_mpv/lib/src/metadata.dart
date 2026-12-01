@@ -400,6 +400,52 @@ class MpvVideoMetadataFetcher extends PurerVideoMetadataFetcher {
     return fallback;
   }
 
+  @override
+  Future<Uint8List?> getThumbnailBytes({
+    required String uri,
+    required String mimeType,
+    required double targetExtentDip,
+    required List<VideoThumbnailMethod> methods,
+    Map<String, String>? httpHeaders,
+    double? previewFraction,
+    String? tempDirectory,
+    void Function(int durationMillis)? onDuration,
+    void Function(String reason)? onFailure,
+  }) async {
+    final descriptor = await getThumbnailDescriptor(
+      uri: uri,
+      mimeType: mimeType,
+      targetExtentDip: targetExtentDip,
+      methods: methods,
+      httpHeaders: httpHeaders,
+      previewFraction: previewFraction,
+      tempDirectory: tempDirectory,
+      onDuration: onDuration,
+      onFailure: onFailure,
+    );
+    if (descriptor == null) return null;
+    ui.Codec? codec;
+    ui.Image? image;
+    try {
+      // one decode at the tile's size, then one PNG encode: the bytes are
+      // what the shared cache stores and every tile decodes again
+      final (width, height) = PurerVideoMetadataFetcher.thumbnailTargetSize(descriptor, targetExtentDip);
+      codec = await descriptor.instantiateCodec(targetWidth: width, targetHeight: height);
+      final frame = await codec.getNextFrame();
+      image = frame.image;
+      final data = await image.toByteData(format: ui.ImageByteFormat.png);
+      if (data == null) return null;
+      return data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+    } catch (error) {
+      debugPrint('failed to encode libmpv frame error=$error');
+      return null;
+    } finally {
+      image?.dispose();
+      codec?.dispose();
+      descriptor.dispose();
+    }
+  }
+
   Future<ui.ImageDescriptor?> _extractWithImageVo({
     required String uri,
     required String mimeType,
@@ -433,7 +479,7 @@ class MpvVideoMetadataFetcher extends PurerVideoMetadataFetcher {
           if (learned.inMilliseconds > 0) onDuration?.call(learned.inMilliseconds);
         }
         if (capture == null) continue;
-        final descriptor = capture.encoded ? await _descriptorFromEncoded(capture.bytes, targetExtentDip) : await _descriptorFromBgra(capture.bytes, player.state.videoParams, targetExtentDip);
+        final descriptor = capture.encoded ? await _descriptorFromEncoded(capture.bytes) : await _descriptorFromBgra(capture.bytes, player.state.videoParams, targetExtentDip);
         if (descriptor != null) return descriptor;
       }
       onFailure?.call('视频已打开，但 image 输出没有写出画面');
@@ -743,37 +789,17 @@ class MpvVideoMetadataFetcher extends PurerVideoMetadataFetcher {
     );
   }
 
-  // the image VO writes encoded frames: bound their size before handing the
-  // descriptor to the caller, which decodes it at its full dimensions
-  Future<ui.ImageDescriptor?> _descriptorFromEncoded(Uint8List bytes, double targetExtentDip) async {
-    final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
-    final descriptor = await ui.ImageDescriptor.encoded(buffer);
-    final devicePixelRatio = PlatformDispatcher.instance.implicitView?.devicePixelRatio ?? 1;
-    final target = (targetExtentDip * devicePixelRatio).round();
-    final longest = max(descriptor.width, descriptor.height);
-    if (target <= 0 || longest <= target) return descriptor;
-
-    ui.Codec? codec;
-    ui.Image? image;
+  // The image VO writes encoded frames. The bytes are handed to the caller as
+  // they are: the consumer instantiates its codec at the size it needs
+  // (`thumbnailTargetSize`), so the frame is decoded and scaled only once.
+  // Re-encoding it here used to add a PNG decode/encode pair for every frame.
+  Future<ui.ImageDescriptor?> _descriptorFromEncoded(Uint8List bytes) async {
     try {
-      final scale = target / longest;
-      final width = max(1, (descriptor.width * scale).round());
-      final height = max(1, (descriptor.height * scale).round());
-      codec = await descriptor.instantiateCodec(targetWidth: width, targetHeight: height);
-      final frame = await codec.getNextFrame();
-      image = frame.image;
-      final data = await image.toByteData(format: ui.ImageByteFormat.png);
-      if (data == null) return null;
-      final png = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
-      final pngBuffer = await ui.ImmutableBuffer.fromUint8List(png);
-      return await ui.ImageDescriptor.encoded(pngBuffer);
+      final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      return await ui.ImageDescriptor.encoded(buffer);
     } catch (error) {
-      debugPrint('failed to scale libmpv frame error=$error');
+      debugPrint('failed to read libmpv frame error=$error');
       return null;
-    } finally {
-      image?.dispose();
-      codec?.dispose();
-      descriptor.dispose();
     }
   }
 }

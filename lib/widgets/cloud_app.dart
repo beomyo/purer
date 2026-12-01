@@ -148,15 +148,15 @@ class _CloudAppState extends State<CloudApp> with WidgetsBindingObserver {
           final home = initialized
               ? const CloudServerListPage(key: ValueKey('home'))
               : snapshot.hasError
-                  ? Scaffold(
-                      body: Center(
-                        child: Padding(
-                          padding: const EdgeInsets.all(16),
-                          child: Text(snapshot.error.toString()),
-                        ),
-                      ),
-                    )
-                  : const _LaunchBackground(key: ValueKey('launch'));
+              ? Scaffold(
+                  body: Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Text(snapshot.error.toString()),
+                    ),
+                  ),
+                )
+              : const _LaunchBackground(key: ValueKey('launch'));
           return Selector<Settings, (PurerThemeBrightness, bool)>(
             selector: (context, s) => (s.themeBrightness, s.enableDynamicColor),
             builder: (context, s, child) {

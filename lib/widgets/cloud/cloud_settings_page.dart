@@ -150,9 +150,7 @@ class CloudSettingsPage extends StatelessWidget {
                   final running = progress.running;
                   final secondaryStyle = Theme.of(context).textTheme.bodySmall?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant);
                   return ListTile(
-                    leading: running
-                        ? const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2))
-                        : Icon(progress.failed > 0 ? Icons.warning_amber : Icons.auto_awesome_motion_outlined),
+                    leading: running ? const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2)) : Icon(progress.failed > 0 ? Icons.warning_amber : Icons.auto_awesome_motion_outlined),
                     title: Text(l10n.cloudScrapeTitle),
                     subtitle: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,

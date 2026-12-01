@@ -142,6 +142,9 @@ class CloudMediaCache {
   final Map<String, CloudFolderListing> _listings = {};
   final Map<String, Future<CloudFolderListing>> _pending = {};
   final Set<String> _ensured = {};
+  // folder creations in progress, shared so concurrent uploads do not each
+  // send the same MKCOL for the same (missing) parents
+  final Map<String, Future<void>> _ensuring = {};
   final Map<String, DateTime> _missingMirrors = {};
   DateTime? _unavailableUntil;
 
@@ -795,6 +798,7 @@ class CloudMediaCache {
       // subtree is dropped through the source key
       _invalidateSubtree(folderUrl);
       _ensured.removeWhere((url) => url.startsWith(dir));
+      _ensuring.removeWhere((url, _) => url.startsWith(dir));
       purerLog.info(PurerLogCategory.cache, '已删除共用缩略图文件夹 ${PurerLog.redactUrl(dir)}');
     } catch (error) {
       purerLog.warn(PurerLogCategory.cache, '删除共用缩略图文件夹失败 ${PurerLog.redactUrl(dir)} error=$error');
@@ -891,9 +895,21 @@ class CloudMediaCache {
 
   // creates a folder and its parents, one level at a time: WebDAV answers 409
   // when the parent of a MKCOL target does not exist (MKCOL does not create
-  // intermediate collections)
-  Future<void> _ensureDirectory(WebDavClient client, String folder) async {
-    if (_ensured.contains(folder)) return;
+  // intermediate collections). Concurrent uploads into the same folder share
+  // one creation instead of racing the same MKCOLs.
+  Future<void> _ensureDirectory(WebDavClient client, String folder) {
+    if (_ensured.contains(folder)) return Future.value();
+    final pending = _ensuring[folder];
+    if (pending != null) return pending;
+    late final Future<void> future;
+    future = _createDirectories(client, folder).whenComplete(() {
+      if (identical(_ensuring[folder], future)) _ensuring.remove(folder);
+    });
+    _ensuring[folder] = future;
+    return future;
+  }
+
+  Future<void> _createDirectories(WebDavClient client, String folder) async {
     final root = _rootUrl();
     if (root == null) return;
     // recreate the chosen cache folder if it was removed on the server, but
@@ -932,6 +948,7 @@ class CloudMediaCache {
     _listings.clear();
     _pending.clear();
     _ensured.clear();
+    _ensuring.clear();
     _missingMirrors.clear();
     _unavailableUntil = null;
   }

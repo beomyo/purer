@@ -12,6 +12,7 @@ import 'package:purer/services/common/output_buffer.dart';
 import 'package:purer/services/common/service_policy.dart';
 import 'package:purer/services/common/services.dart';
 import 'package:purer_report/purer_report.dart';
+import 'package:purer_video/purer_video.dart';
 import 'package:equatable/equatable.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
@@ -323,14 +324,14 @@ class PlatformMediaFetchService implements MediaFetchService {
             methods: request.videoThumbnailMethods ?? [],
             tempDirectory: await mpvTempDirectory(),
           );
-          final codec = await descriptor?.instantiateCodec(
-            targetWidth: descriptor.width,
-            targetHeight: descriptor.height,
-          );
-          if (codec == null) {
+          if (descriptor == null) {
             throw UnreportedStateError('failed to get codec from video screenshot bytes for args=$args');
           }
-          return codec;
+          // decode straight to the tile's size: the encoded frame is kept at
+          // its native size, so instantiating at that size would allocate a
+          // full resolution bitmap for a small tile
+          final (width, height) = PurerVideoMetadataFetcher.thumbnailTargetSize(descriptor, extentDip);
+          return descriptor.instantiateCodec(targetWidth: width, targetHeight: height);
         } else {
           return await _bytesToCodec(args, bytes, decode);
         }

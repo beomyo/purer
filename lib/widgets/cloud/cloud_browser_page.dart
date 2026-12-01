@@ -603,6 +603,8 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   // at the start/end of the list it stretches to the list edge (up to the
   // centre), because the first/last rows can never move near the centre.
   // `null` means no restriction (100%).
+  int? _spriteBandSignature;
+
   void _updateSpritePlaybackBand() {
     if (!mounted) return;
     final zone = settings.cloudSpritePlaybackZone;
@@ -2263,7 +2265,6 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   }
 
   Widget _buildScrollView(BuildContext context, {required _LoadState state, required List<CloudResource> folders, required List<PurerEntry> media}) {
-    WidgetsBinding.instance.addPostFrameCallback((_) => _updateSpritePlaybackBand());
     final committedColumns = context.select<Settings, double>((s) => s.cloudColumns);
     final columns = _liveColumns ?? committedColumns;
     final mediaFilter = context.select<Settings, String>((s) => s.cloudMediaFilter);
@@ -2277,6 +2278,15 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     final layout = context.select<Settings, String>((s) => s.cloudLayoutFor(_currentUrl, video: videoMode));
     final topInset = MediaQuery.paddingOf(context).top;
     final headerHeight = topInset + kToolbarHeight + CloudBrowserPage.addressBarHeight;
+    // the playback band only depends on the list and the viewport: publishing
+    // it from an unconditional post-frame callback on every build was pure
+    // overhead. Scrolling updates it directly; here it only has to follow a
+    // change of the list, the layout or the viewport size.
+    final bandSignature = Object.hash(media.length, layout, settings.cloudMosaicScrollDirection, settings.cloudSpritePlaybackZone, MediaQuery.sizeOf(context), topInset);
+    if (bandSignature != _spriteBandSignature) {
+      _spriteBandSignature = bandSignature;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _updateSpritePlaybackBand());
+    }
 
     final sort = context.select<Settings, String>((s) => s.cloudSort);
     // folders only have a name: keep them name-sorted whatever the media sort
