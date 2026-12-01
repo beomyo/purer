@@ -490,5 +490,7 @@
   "cloudTrafficUnknownSize": "大小未知",
   "cloudServerAddressInvalid": "请输入以 http:// 或 https:// 开头的完整地址",
   "cloudShowPassword": "显示密码",
-  "cloudHidePassword": "隐藏密码"
+  "cloudHidePassword": "隐藏密码",
+  "cloudFramesPerSecond": "帧/秒",
+  "cloudServiceNotFound": "找不到该服务"
 }

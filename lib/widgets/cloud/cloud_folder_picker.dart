@@ -80,7 +80,7 @@ class _CloudFolderPickerPageState extends State<CloudFolderPickerPage> {
     });
     try {
       final client = cloudRegistry.clientForServer(server);
-      if (client == null) throw StateError('找不到该服务');
+      if (client == null) throw StateError(context.l10n.cloudServiceNotFound);
       final resources = await client.list(_folder);
       if (!mounted || requestId != _requestId) return;
       setState(() {

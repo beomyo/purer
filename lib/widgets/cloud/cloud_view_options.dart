@@ -192,7 +192,7 @@ class CloudViewOptionsSheet extends StatelessWidget {
             icon: Icons.gif_box_outlined,
             title: l10n.cloudSpriteSettingsTitle,
             summary: settings.cloudSpriteAnimationEnabled
-                ? '${cloudFormatNumber(settings.cloudSpriteAnimationSpeed)} 帧/秒 · ${settings.cloudSpriteAnimationOrder == 'columnMajor' ? l10n.cloudSpriteOrderColumnMajor : l10n.cloudSpriteOrderRowMajor}'
+                ? '${cloudFormatNumber(settings.cloudSpriteAnimationSpeed)} ${l10n.cloudFramesPerSecond} · ${settings.cloudSpriteAnimationOrder == 'columnMajor' ? l10n.cloudSpriteOrderColumnMajor : l10n.cloudSpriteOrderRowMajor}'
                 : null,
             children: _spriteSection(context),
           ),
@@ -633,7 +633,7 @@ class CloudViewOptionsSheet extends StatelessWidget {
       if (enabled) ...[
         CloudNumberStepper(
           label: l10n.cloudSpriteAnimationSpeed,
-          valueLabel: '${cloudFormatNumber(speed)} 帧/秒',
+          valueLabel: '${cloudFormatNumber(speed)} ${context.l10n.cloudFramesPerSecond}',
           value: speed,
           min: CloudSettings.spriteAnimationSpeedMin,
           max: CloudSettings.spriteAnimationSpeedMax,
@@ -825,7 +825,7 @@ class CloudViewOptionsSheet extends StatelessWidget {
     final result = await showCloudNumberDialog(
       context,
       title: context.l10n.cloudSpriteAnimationSpeed,
-      suffix: ' 帧/秒',
+      suffix: ' ${context.l10n.cloudFramesPerSecond}',
       initial: settings.cloudSpriteAnimationSpeed,
       min: CloudSettings.spriteAnimationSpeedMin,
       max: CloudSettings.spriteAnimationSpeedMax,
