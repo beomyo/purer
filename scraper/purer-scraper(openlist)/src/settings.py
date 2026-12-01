@@ -9,7 +9,7 @@ from .console import bold, cyan, dim, hr
 from .constants import (
     DEFAULT_COMPRESS_QUALITY,
     DEFAULT_MIN_VIDEO_SECONDS,
-    DEFAULT_SCAN_CACHE_HOURS,
+    DEFAULT_SCAN_CACHE_ENABLED,
     DEFAULT_SCAN_RATE,
     DEFAULT_SPRITE_WIDTH,
 )
@@ -131,7 +131,7 @@ def print_run_summary(
     compress_quality: int = DEFAULT_COMPRESS_QUALITY,
     compress_enabled: bool = False,
     scan_rate: float = DEFAULT_SCAN_RATE,
-    scan_cache_hours: float = DEFAULT_SCAN_CACHE_HOURS,
+    scan_cache_enabled: bool = DEFAULT_SCAN_CACHE_ENABLED,
 ) -> None:
     print()
     hr("═")
@@ -165,8 +165,8 @@ def print_run_summary(
         )
     print(f"  {dim('参数')}      {params}")
     cache_note = (
-        f"目录缓存 {scan_cache_hours:g} 小时"
-        if scan_cache_hours > 0
+        "目录缓存开启（记录不过期）"
+        if scan_cache_enabled
         else "目录缓存关闭"
     )
     print(f"  {dim('扫描')}      限速 {scan_rate:g} 次/秒 · {cache_note}")

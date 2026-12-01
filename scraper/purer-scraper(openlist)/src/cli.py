@@ -35,7 +35,7 @@ from .constants import (
     DEFAULT_REST_MINUTES,
     DEFAULT_RETRIES,
     DEFAULT_RUN_MINUTES,
-    DEFAULT_SCAN_CACHE_HOURS,
+    DEFAULT_SCAN_CACHE_ENABLED,
     DEFAULT_SCAN_RATE,
     DEFAULT_SERVER_PAUSE_FACTOR,
     DEFAULT_SERVER_PAUSE_MINUTES,
@@ -210,12 +210,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--no-scan-cache", action="store_true",
+        help="关闭目录缓存：每次启动都重新列一遍所有目录（默认开启，记录不会过期）",
+    )
+    parser.add_argument(
         "--scan-cache-hours", type=float, default=None,
-        help=(
-            "目录缓存有效期（小时），默认 "
-            f"{DEFAULT_SCAN_CACHE_HOURS:g}：这段时间内已检查完、没有待处理视频的文件夹"
-            "不再重复列目录；0 表示关闭目录缓存"
-        ),
+        help="已弃用：目录缓存不再设置有效期（0 仍可用于关闭缓存）；重新检查请用 --rescan",
     )
     parser.add_argument(
         "--rescan", action="store_true",
@@ -350,11 +350,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.scan_rate is not None
         else config_number(config, "scan_rate", DEFAULT_SCAN_RATE, float)
     )
-    scan_cache_hours = (
-        args.scan_cache_hours
-        if args.scan_cache_hours is not None
-        else config_number(config, "scan_cache_hours", DEFAULT_SCAN_CACHE_HOURS, float)
-    )
+    if isinstance(config.get("scan_cache"), bool):
+        scan_cache_enabled = config["scan_cache"]
+    elif "scan_cache_hours" in config:
+        # 旧配置：0 表示关闭目录缓存，其它值表示开启（有效期不再生效）
+        try:
+            scan_cache_enabled = float(config["scan_cache_hours"]) > 0
+        except (TypeError, ValueError):
+            scan_cache_enabled = DEFAULT_SCAN_CACHE_ENABLED
+    else:
+        scan_cache_enabled = DEFAULT_SCAN_CACHE_ENABLED
+    if args.scan_cache_hours is not None:
+        scan_cache_enabled = args.scan_cache_hours > 0
+    if args.no_scan_cache:
+        scan_cache_enabled = False
     # 旧配置没有 config_version 时使用当前默认并发（2）；
     # 用户显式设置的 --jobs 会写入新配置并沿用。
     config_is_current = config.get("config_version") == CONFIG_VERSION
@@ -423,7 +432,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print()
     print(f"  {bold(cyan('Purer 桌面端缩略图刮削器'))}  {dim('v' + VERSION)}")
-    print(dim("  缩略图写入与手机端相同的共用缓存目录；失败项记录到 failed_videos.json，永久性失败再写 <视频名>.failed-<原因> 标记。"))
+    print(dim("  缩略图写入与手机端相同的共用缓存目录；失败项记录到 failed_videos.json（删除该文件可重试），缩略图模式的永久性失败再写 <视频名>.failed-<原因> 标记。"))
     print()
 
     if rate < MIN_RATE or rate > MAX_RATE:
@@ -436,10 +445,8 @@ def main(argv: list[str] | None = None) -> int:
     if scan_rate > MAX_SCAN_RATE:
         print(f"扫描限速按上限限制为 {MAX_SCAN_RATE:g} 次/秒。")
     scan_rate = min(MAX_SCAN_RATE, scan_rate)
-    if scan_cache_hours < 0:
-        print("目录缓存有效期不能为负数（0 表示关闭目录缓存）。")
-        runtime.run_summary = "参数无效：scan-cache-hours"
-        return 2
+    if args.scan_cache_hours is not None:
+        print("提示：目录缓存不再有有效期；--scan-cache-hours 只用来决定是否开启缓存，重新检查请用 --rescan。")
     scan_pacer = ScanPacer(scan_rate)
     if jobs > MAX_JOBS:
         print(f"并发按 App 的上限限制为 {MAX_JOBS}。")
@@ -578,7 +585,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         print(f"发现 {bold(str(len(markers)))} 个失败记录。")
         if mode == "sprite" or args.sprite:
-            print("提示：失败标记只由缩略图模式写入；--retry-failed 将按缩略图重试。雪碧图请直接再运行一次雪碧图模式。")
+            print("提示：失败记录按写入时的模式重试（缩略图或雪碧图各自处理）。")
         ctx = RetryContext(
             cache_client=cache_client,
             cache_root=cache_folder,
@@ -597,7 +604,7 @@ def main(argv: list[str] | None = None) -> int:
             source_client=source_client,
             stall_timeout=stall_timeout,
             window_fallback=window_fallback,
-            mode="thumb",
+            mode=mode,
             sprite_grid=sprite_grid,
             sprite_width=sprite_width,
             sprite_min_duration=sprite_min_duration,
@@ -660,12 +667,12 @@ def main(argv: list[str] | None = None) -> int:
                 sprite_grid,
                 sprite_min_duration if mode == "sprite" else 0.0,
             ),
-            scan_cache_hours * 3600,
+            scan_cache_enabled,
         )
 
     def log_scan_cache(cache: ScanCache, rescan: bool) -> None:
         if not cache.enabled:
-            log("目录缓存已关闭（scan_cache_hours = 0），本次会检查所有文件夹。")
+            log("目录缓存已关闭，本次会检查所有文件夹。")
             return
         if not cache.has_records():
             log("目录缓存：首次运行，本次会检查所有文件夹并记录结果。")
@@ -678,7 +685,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         log(
             f"目录缓存：上次检查于 {stamp}，记录 {total} 个文件夹（{done} 个已完成，"
-            f"{scan_cache_hours:g} 小时内不再重复列目录）。"
+            "记录不会过期）。"
         )
         if rescan:
             log("  本次从头扫描：忽略缓存，重新检查所有目录（不会重新生成已有缩略图）。")
@@ -696,7 +703,7 @@ def main(argv: list[str] | None = None) -> int:
             percent, rate, width, jobs, mode, sprite_grid, sprite_width,
             sprite_min_duration, sprite_min_seconds, min_video_seconds,
             compress_quality=compress_quality, compress_enabled=bool(caesium_tool),
-            scan_rate=scan_rate, scan_cache_hours=scan_cache_hours,
+            scan_rate=scan_rate, scan_cache_enabled=scan_cache_enabled,
         )
         try:
             choice = input(
@@ -729,7 +736,7 @@ def main(argv: list[str] | None = None) -> int:
                 percent, rate, width, jobs, mode, sprite_grid, sprite_width,
                 sprite_min_duration, sprite_min_seconds, min_video_seconds,
                 compress_quality=compress_quality, compress_enabled=bool(caesium_tool),
-                scan_rate=scan_rate, scan_cache_hours=scan_cache_hours,
+                scan_rate=scan_rate, scan_cache_enabled=scan_cache_enabled,
             )
     else:
         print_run_summary(
@@ -737,7 +744,7 @@ def main(argv: list[str] | None = None) -> int:
             percent, rate, width, jobs, mode, sprite_grid, sprite_width,
             sprite_min_duration, sprite_min_seconds, min_video_seconds,
             compress_quality=compress_quality, compress_enabled=bool(caesium_tool),
-            scan_rate=scan_rate, scan_cache_hours=scan_cache_hours,
+            scan_rate=scan_rate, scan_cache_enabled=scan_cache_enabled,
         )
 
     # 缓存根目录可能还没创建：逐级建好（WebDAV 的 MKCOL 不会自动建父目录）
@@ -778,7 +785,7 @@ def main(argv: list[str] | None = None) -> int:
         "extract_timeout": extract_timeout,
         "stall_timeout": stall_timeout,
         "scan_rate": scan_rate,
-        "scan_cache_hours": scan_cache_hours,
+        "scan_cache": scan_cache_enabled,
         "password": password,
         "cache_password": cache_password,
         "compress_quality": compress_quality,
@@ -898,7 +905,7 @@ def main(argv: list[str] | None = None) -> int:
     if stats.recorded_local:
         print()
         print(f"失败记录已写入 {yellow(str(DEFAULT_FAILED))}，后续运行会自动跳过。")
-        print("单独重试：运行 python purer_scraper.py --retry-failed")
+        print("重试：删除 failed_videos.json 后重跑，或运行 python purer_scraper.py --retry-failed")
     if stats.recorded or stats.recorded_local:
         if not args.dry_run and sys.stdin.isatty():
             try:

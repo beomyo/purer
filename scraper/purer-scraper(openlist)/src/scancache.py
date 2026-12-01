@@ -7,13 +7,14 @@
 这里把「这个文件夹已经检查过、里面没有待处理视频」记到 ``scan_cache.json``：
 
 - 记录按 源根 + 缓存根 + 模式/格子/时长下限 区分（``signature``），设置变了自动作废；
-- 已完成的文件夹在有效期（默认 12 小时）内直接跳过，只沿记录的子目录继续往下走，
-  一个列目录请求都不发；列目录失败、有视频失败或本次还有待处理视频的文件夹
-  不记录完成，下次运行会重新检查；
-- 启动时可以在「继续扫描」和「从头扫描」之间选择，``--rescan`` 强制从头；
-  「从头扫描」只重新检查目录，不会重新生成已有的缩略图。
+- 已完成的文件夹直接跳过，只沿记录的子目录继续往下走，一个列目录请求都不发；
+  记录**不会过期**，需要重新检查时用 ``--rescan``（或启动时输入 r）；
+- 列目录失败、有视频失败、还有待处理视频，或文件夹里仍有失败清单里的视频时，
+  不记录完成，下次运行会重新检查。这样删掉 failed_videos.json 后重跑就能重试；
+- 启动时可以在「继续扫描」和「从头扫描」之间选择；「从头扫描」只重新检查目录，
+  不会重新生成已有的缩略图。
 
-代价：有效期内在源目录新增或删除的视频，要等缓存过期（或 ``--rescan``）才会被发现。
+代价：源目录新增或删除的视频要等下一次 ``--rescan`` 才会被发现。
 """
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ from pathlib import Path
 from .console import log
 from .urls import _url_key, normalize_folder
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2      # 旧记录（有有效期、失败目录可能被误记为已完成）一次性作废
 SAVE_EVERY = 10          # 每记录这么多个文件夹落盘一次，Ctrl+C/崩溃时最多丢这些
 MAX_ENTRIES = 100000     # 记录上限，避免长期运行把文件撑得太大
 
@@ -69,10 +70,10 @@ def scan_signature(
 class ScanCache:
     """``scan_cache.json`` 的读写；线程安全，退出时自动落盘。"""
 
-    def __init__(self, path: Path, signature: str, ttl_seconds: float) -> None:
+    def __init__(self, path: Path, signature: str, enabled: bool = True) -> None:
         self.path = path
         self.signature = signature
-        self.ttl = max(0.0, float(ttl_seconds))
+        self._enabled = bool(enabled)
         self._lock = threading.Lock()
         self._folders: dict[str, dict] = {}
         self._dirty = 0
@@ -81,11 +82,7 @@ class ScanCache:
 
     @property
     def enabled(self) -> bool:
-        return self.ttl > 0
-
-    @property
-    def ttl_hours(self) -> float:
-        return self.ttl / 3600.0
+        return self._enabled
 
     def _load(self) -> None:
         if not self.enabled:
@@ -133,7 +130,8 @@ class ScanCache:
     def skip(self, folder_url: str) -> FolderRecord | None:
         """本轮可以直接跳过时返回记录（带子目录），否则返回 None。
 
-        只有「上次检查完时没有待处理视频」且还在有效期内的文件夹才会被跳过。
+        只有「上次检查完时没有待处理视频、也没有失败记录」的文件夹才会被跳过；
+        记录不设有效期，要重新检查请用 --rescan。
         """
         if not self.enabled:
             return None
@@ -144,12 +142,12 @@ class ScanCache:
                 return None
             item = dict(item)
         checked = float(item.get("checked") or 0)
-        if checked <= 0 or time.time() - checked > self.ttl:
+        if checked <= 0:
             return None
         return FolderRecord(checked=checked, dirs=tuple(item.get("dirs") or ()))
 
     def mark(self, folder_url: str, done: bool, dirs: tuple[str, ...] | list[str] = ()) -> None:
-        """记录一个文件夹本轮的检查结果；目录缓存关闭（ttl = 0）时不写入。"""
+        """记录一个文件夹本轮的检查结果；目录缓存关闭时不写入。"""
         if not self.enabled:
             return
         record = {

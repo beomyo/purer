@@ -611,11 +611,17 @@ def _extract_frame_once(
         if not exc.phase or exc.phase == exc.reason:
             exc.phase = "抽帧"
         raise
-    text, detail = _stderr_detail(stderr, f"exit {returncode}")
+    if returncode == 0 and not stdout:
+        # ffmpeg 定位点超出视频末尾时仍然返回 0，但一个画面都不输出。
+        # 明确归类为 noframe：调用方据此改取更早的位置，而不是当成未知错误。
+        raise VideoError(
+            "noframe",
+            "ffmpeg 抽帧失败：没有输出任何画面（定位点超出视频末尾，或该时间点没有视频帧）",
+            phase="抽帧",
+            context=info,
+        )
     if returncode != 0 or not stdout:
-        if returncode == 0 and not stdout:
-            # ffmpeg 定位点超出视频末尾时仍然返回 0，但一个画面都不输出
-            detail = "没有输出任何画面（定位点超出视频末尾，或该时间点没有视频帧）"
+        text, detail = _stderr_detail(stderr, f"exit {returncode}")
         raise VideoError(
             classify_ffmpeg_failure(text),
             "ffmpeg 抽帧失败：" + detail,

@@ -62,6 +62,7 @@ class FailedMarker:
     reason: str
     timestamp: str = ""
     detail: str = ""
+    mode: str = "thumb"
 
 
 def _store_key(url: str) -> str:
@@ -187,6 +188,7 @@ class FailureStore:
                     reason=str(item.get("reason") or "unknown").lower(),
                     timestamp=str(item.get("time") or ""),
                     detail=str(item.get("detail") or ""),
+                    mode=str(item.get("mode") or "thumb"),
                 )
             )
         return markers
@@ -405,10 +407,13 @@ def _retry_one(ctx: RetryContext, marker: FailedMarker) -> bool:
     old_reason = marker.reason
     old_timestamp = marker.timestamp
     old_detail = marker.detail
+    # 失败清单里的记录可能是缩略图，也可能是雪碧图；按记录时的模式重试，
+    # 不要用当前命令行模式覆盖。
+    mode = marker.mode if marker.mode in ("thumb", "sprite") else ctx.mode
     started = time.monotonic()
     try:
         video = Resource(url=marker.video_url, name=marker.name, is_dir=False)
-        if ctx.mode == "sprite":
+        if mode == "sprite":
             filename, duration = scrape_one_sprite(
                 video,
                 marker.folder,
@@ -459,12 +464,16 @@ def _retry_one(ctx: RetryContext, marker: FailedMarker) -> bool:
                 window_fallback=ctx.window_fallback,
             )
     except VideoSkipped as exc:
-        # 时长不足被跳过：不是失败，保持原状态即可（雪碧图模式下本来也不写标记）。
+        # 时长不足被跳过：不是失败，失败清单里的记录作废。
         log(f"  {dim('已跳过')} {marker.name}：{exc}")
+        if runtime.failure_store is not None:
+            runtime.failure_store.remove(marker.video_url)
         return False
     except VideoUnsupported as exc:
         # 编码不在支持列表：主动跳过，不是失败
         log(f"  {dim('已跳过')} {marker.name}：{exc}")
+        if runtime.failure_store is not None:
+            runtime.failure_store.remove(marker.video_url)
         return False
     except Exception as exc:  # noqa: BLE001
         reason = exc.reason if isinstance(exc, VideoError) else "unknown"
@@ -475,15 +484,27 @@ def _retry_one(ctx: RetryContext, marker: FailedMarker) -> bool:
             video,
             marker.folder,
             marker.mirror_dir,
-            ctx.mode,
+            mode,
             elapsed,
             extra={"time": utc_stamp()},
         )
-        if ctx.mode == "sprite":
-            # 雪碧图模式不写失败标记/本地记录，下次直接重试
+        if mode == "sprite":
+            # 雪碧图只写本地失败清单，不写 App 的缩略图失败标记
+            if runtime.failure_store is not None:
+                runtime.failure_store.record(
+                    marker.video_url,
+                    marker.name,
+                    marker.folder,
+                    marker.mirror_dir,
+                    reason,
+                    str(exc),
+                    reason in RECORDED_FAILURES,
+                    mode="sprite",
+                    details=details,
+                )
             log(
                 f"  {red('✗')} {marker.name}：{failure_label(reason)}（{exc}）"
-                f" · 未写失败标记 · 用时 {elapsed:.1f}s"
+                f" · 已写入失败清单，下次运行跳过 · 用时 {elapsed:.1f}s"
             )
             log_failure_details(details)
             return False
@@ -496,7 +517,7 @@ def _retry_one(ctx: RetryContext, marker: FailedMarker) -> bool:
                 reason,
                 str(exc),
                 reason in RECORDED_FAILURES,
-                mode=ctx.mode,
+                mode=mode,
                 details=details,
             )
         if reason in RECORDED_FAILURES:
@@ -540,16 +561,15 @@ def _retry_one(ctx: RetryContext, marker: FailedMarker) -> bool:
         log_failure_details(details)
         return False
 
-    # 成功后才删除旧标记和本地失败记录；雪碧图模式不动缩略图的失败状态
-    if ctx.mode != "sprite":
-        if runtime.failure_store is not None:
-            runtime.failure_store.remove(marker.video_url)
-        if old_url:
-            try:
-                ctx.cache_client.delete(old_url)
-            except WebDavError as exc:
-                if exc.status != 404:
-                    log(f"  删除失败标记失败 {old_name}：{exc}")
+    # 成功后才删除旧标记和本地失败记录；雪碧图不动缩略图的 App 失败标记
+    if runtime.failure_store is not None:
+        runtime.failure_store.remove(marker.video_url)
+    if mode != "sprite" and old_url:
+        try:
+            ctx.cache_client.delete(old_url)
+        except WebDavError as exc:
+            if exc.status != 404:
+                log(f"  删除失败标记失败 {old_name}：{exc}")
     suffix = "" if duration is None else f" · {duration:.0f}s"
     elapsed = time.monotonic() - started
     log(f"  {green('✓')} {filename}{suffix} · 用时 {elapsed:.1f}s")
@@ -584,7 +604,10 @@ def interactive_retry(
         for index, marker in enumerate(items, 1):
             print(f"  {yellow(f'[{index}]')} {bold(marker.name)}")
             print(f"      {dim('文件夹')}  {display_url(marker.folder)}")
-            print(f"      {dim('原因')}    {yellow(failure_label(marker.reason))}")
+            print(
+                f"      {dim('原因')}    {yellow(failure_label(marker.reason))}"
+                f" · {dim('雪碧图' if marker.mode == 'sprite' else '缩略图')}"
+            )
             if marker.timestamp:
                 print(f"      {dim('上次')}    {format_stamp(marker.timestamp)}")
             if marker.detail:

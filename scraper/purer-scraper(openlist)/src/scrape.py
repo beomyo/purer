@@ -484,7 +484,7 @@ def scrape_one(
             can_retry_near_start = (
                 fallback_retry
                 and timestamp > fallback_seconds + 0.01
-                and exc.reason in ("timeout", "server", "ratelimited", "unknown")
+                and exc.reason in ("timeout", "server", "ratelimited", "unknown", "noframe")
             )
             if can_retry_near_start:
                 try:
@@ -1191,6 +1191,41 @@ def scrape_one_sprite(
                     exc.context.setdefault("frame_index", index)
                     exc.context.setdefault("frame_count", count)
                     exc.context.setdefault("frame_position", round(position, 3))
+                    replaced = None
+                    if exc.reason == "noframe":
+                        # 95% 的位置可能已经越过视频轨的最后一帧（容器/文件名时长
+                        # 往往比视频轨长，片尾可能只有音频）。依次往前退一/两/三帧
+                        # 重取；还不行就复用上一帧，不让一格没画面作废整个雪碧图。
+                        for step in (1, 2, 3):
+                            fallback = position - interval * step
+                            if fallback < positions[0] - 0.01:
+                                break
+                            pacer.wait()
+                            try:
+                                replaced = retry(
+                                    f"雪碧图 {video.name} 第 {index}/{count} 帧"
+                                    f"（回退 {fallback:.1f}s）",
+                                    retries,
+                                    lambda pos=fallback: grab(pos, index),
+                                )
+                            except VideoError as fallback_error:
+                                if runtime.cancel_event.is_set() or is_upstream_block(fallback_error):
+                                    raise
+                                continue
+                            log(
+                                f"  {video.name}：第 {index}/{count} 帧在 {position:.1f}s "
+                                f"没有画面，改用 {fallback:.1f}s"
+                            )
+                            break
+                        if replaced is None and frames:
+                            replaced = frames[-1]
+                            log(
+                                f"  {video.name}：第 {index}/{count} 帧在 {position:.1f}s "
+                                "及其前方都没有画面，用上一帧代替"
+                            )
+                    if replaced is not None:
+                        frames.append(replaced)
+                        continue
                     # 卡死（不可重试）立即放弃整个雪碧图，不再为后面每一帧重复等超时
                     if exc.reason in ("notfound", "auth", "noframe") or not exc.retryable:
                         raise
@@ -1649,7 +1684,21 @@ def scrape(
                                 if removed_here:
                                     stats.bump(removed=removed_here)
                                     log(f"  已清理旧格子雪碧图 {removed_here} 个：{video.name}")
+                        if store is not None and not dry_run:
+                            item = store.get(video.url)
+                            if item is not None and str(item.get("mode") or "thumb") == "sprite":
+                                # 雪碧图已经存在（可能由其他设备生成）：失败清单里的记录作废
+                                store.remove(video.url)
                     else:
+                        stored = False
+                        if store is not None:
+                            item = store.get(video.url)
+                            stored = item is not None and str(item.get("mode") or "thumb") == "sprite"
+                        if stored:
+                            # 上次失败过：先跳过，去重读一遍时长不值得。删除
+                            # failed_videos.json 后这里就查不到记录，会重新尝试。
+                            failed_here += 1
+                            continue
                         name_duration = duration_from_name(video.name)
                         known_duration = (
                             name_duration
@@ -1674,7 +1723,10 @@ def scrape(
                             todo.append(video)
                     continue
                 stale = listing.failures.get(video.name)
-                stored = store.has(video.url) if store is not None else False
+                stored = False
+                if store is not None:
+                    item = store.get(video.url)
+                    stored = item is not None and str(item.get("mode") or "thumb") == "thumb"
                 if video.name in listing.frames:
                     # 已有缩略图：顺带清掉可能残留的失败标记和本地失败记录
                     if stale is not None:
@@ -1704,7 +1756,11 @@ def scrape(
                     f"[第 {stats.folders} 个文件夹] {display_url(folder)} · "
                     f"{len(videos)} 个视频均已有{existing_label}、已记录短片或失败记录"
                 )
-                remember_folder(folder, queued_backfills == 0, dir_urls)
+                remember_folder(
+                    folder,
+                    queued_backfills == 0 and failed_here == 0,
+                    dir_urls,
+                )
                 continue
 
             log(
@@ -1923,12 +1979,25 @@ def scrape(
                             extra={"time": utc_stamp()},
                         )
                         if mode == "sprite":
-                            # 雪碧图不写失败标记/本地记录：下次运行只要还没有雪碧图就会重试，
-                            # 也不会污染缩略图模式的失败状态。详细日志仍然会完整记录。
+                            # 雪碧图只写本地失败清单，不写 App 的 <视频名>.failed 标记：
+                            # 后者属于缩略图模式，写了会污染另一边的状态。
+                            if store is not None:
+                                store.record(
+                                    video.url,
+                                    video.name,
+                                    folder,
+                                    mirror_dir,
+                                    reason,
+                                    str(exc),
+                                    reason in RECORDED_FAILURES,
+                                    mode="sprite",
+                                    details=details,
+                                )
+                                stats.bump(recorded_local=1)
                             log(
                                 f"  {red('✗')} [{done_count}/{len(todo)}] {video.name}："
-                                f"{failure_label(reason)}（{exc}）· 未写失败标记，下次会重新尝试"
-                                f" · 用时 {elapsed:.1f}s"
+                                f"{failure_label(reason)}（{exc}）· 已写入失败清单，下次运行跳过"
+                                f"（删除 {DEFAULT_FAILED.name} 可重试） · 用时 {elapsed:.1f}s"
                             )
                             log_failure(
                                 f"[{done_count}/{len(todo)}] {video.name} · "
@@ -2007,9 +2076,23 @@ def scrape(
                             extra={"time": utc_stamp()},
                         )
                         if mode == "sprite":
+                            if store is not None:
+                                store.record(
+                                    video.url,
+                                    video.name,
+                                    folder,
+                                    mirror_dir,
+                                    "unknown",
+                                    str(exc),
+                                    False,
+                                    mode="sprite",
+                                    details=details,
+                                )
+                                stats.bump(recorded_local=1)
                             log(
                                 f"  {red('✗')} [{done_count}/{len(todo)}] {video.name}：{exc}"
-                                f" · 未写失败标记，下次会重新尝试 · 用时 {elapsed:.1f}s"
+                                f" · 已写入失败清单，下次运行跳过"
+                                f"（删除 {DEFAULT_FAILED.name} 可重试） · 用时 {elapsed:.1f}s"
                             )
                             log_failure(
                                 f"[{done_count}/{len(todo)}] {video.name} · 未知错误"
@@ -2058,6 +2141,7 @@ def scrape(
             folder_done = (
                 done_count >= len(todo)
                 and not folder_failed
+                and failed_here == 0
                 and not todo_truncated
                 and queued_backfills == 0
                 and not runtime.cancel_event.is_set()

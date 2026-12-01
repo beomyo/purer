@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-VERSION = "1.21.1"
+VERSION = "1.22.0"
 USER_AGENT = f"PurerDesktopScraper/{VERSION}"
 
 # ---- 失败标记（与 App 的 CloudMediaCache / CloudThumbnailScraper 一致） ----
@@ -94,9 +94,9 @@ DEFAULT_SPRITE_MIN_SECONDS = 75.0
 # 这类 PROPFIND 默认也按 2 次/秒 限速（0 表示不限速）。
 DEFAULT_SCAN_RATE = 2.0
 MAX_SCAN_RATE = 20.0
-# 已检查完、没有待处理视频的文件夹在这个时长内不再重复列目录（小时）。
-# 0 表示关闭目录缓存，每次启动都检查所有文件夹。
-DEFAULT_SCAN_CACHE_HOURS = 12.0
+# 目录缓存默认开启：已检查完、没有待处理视频和失败记录的文件夹以后不再
+# 重复列目录（记录不设有效期）。需要重新检查用 --rescan；--no-scan-cache 关闭。
+DEFAULT_SCAN_CACHE_ENABLED = True
 
 # ---- 运行节奏保护（长时间运行 / 5xx 风控） ----
 # 连续运行这么久后主动休息一次（分钟）。0 表示不按时间休息。
