@@ -7,9 +7,12 @@ import tempfile
 import time
 from urllib import request
 
+from . import upstream
 from .constants import (
     EXTRACT_TIMEOUT,
     MIN_THUMBNAIL_BYTES,
+    SPRITE_INDEX_MAX_MOOV,
+    SPRITE_INDEX_TAIL_BYTES,
     WINDOW_BYTES,
     WINDOW_HEAD_BYTES,
     USER_AGENT,
@@ -26,10 +29,10 @@ from .webdav import WebDav
 #
 # 少数大 MP4 交给 ffmpeg 远程打开时会退化成从头逐块读取（Range 请求一路往后
 # 爬），等于要把整个文件读完。这时改用下面的方式：
-#   1. 只读文件头（含 moov 索引）；
+#   1. 只读文件头找 moov；文件头没有（115 多是 mdat 在前、moov 在尾）再读尾部；
 #   2. 用索引算出目标百分比对应关键帧的文件偏移；
-#   3. 只读该位置附近的 48MB，拼成本地文件抽帧。
-# 每个视频最多下载约 72MB，绝不下载整个文件。
+#   3. 只读该位置附近的 48MB，连同头/尾索引拼成本地文件抽帧。
+# 每个视频最多读取约 120MB（头 24MB + 尾 16–48MB + 窗口 48MB），绝不下载整个文件。
 
 MP4_CONTAINER_BOXES = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"dinf", b"udta", b"mvex"}
 
@@ -341,16 +344,20 @@ def extract_frame_window(
     timeout: float = EXTRACT_TIMEOUT,
     label: str | None = None,
     task: TaskProgress | None = None,
+    file_size: int | None = None,
 ) -> tuple[bytes, float | None]:
-    """远端抽帧卡死时的兜底：只读文件头和目标附近的数据窗口，本地抽帧。
+    """远端抽帧卡死时的兜底：只读索引和目标附近的数据窗口，本地抽帧。
 
+    115 的 MP4 多数是 mdat 在前、moov 在文件尾：文件头里找不到索引时再读
+    一次尾部（和雪碧图索引路径一样），不要直接报「文件头里没有 MP4 索引」。
     返回 (JPEG, 视频时长)；解析不了 MP4 索引时抛 VideoError，由调用方保留原错误。
     """
     info = {"url": url, "percent": percent, "stage": "局部窗口"}
     if task is not None:
         task.set_phase("局部窗口")
         task.begin("读取文件头与索引")
-    head = _read_range(client, url, 0, WINDOW_HEAD_BYTES, timeout=30, budget=90)
+    with upstream.UPSTREAM_LIMIT:
+        head = _read_range(client, url, 0, WINDOW_HEAD_BYTES, timeout=30, budget=90)
     info["head_bytes"] = len(head)
     if not head:
         raise VideoError("timeout", "局部窗口兜底失败：读不到文件头", phase="局部窗口", context=info)
@@ -359,12 +366,52 @@ def extract_frame_window(
         if kind == b"moov":
             moov = (payload, stop)
             break
+
+    buffer = head
+    buffer_offset = 0
+    extra = None
     if moov is None:
-        raise VideoError(
-            "timeout", "局部窗口兜底失败：文件头里没有 MP4 索引（moov）",
-            phase="局部窗口", context=info,
-        )
-    plan = _mp4_window_plan(head, moov, percent)
+        size = int(file_size or 0)
+        if size <= len(head):
+            raise VideoError(
+                "timeout", "局部窗口兜底失败：文件头里没有 MP4 索引（moov）",
+                phase="局部窗口", context=info,
+            )
+        # moov 在文件尾：先读默认尾部窗口，不够再按 moov 上限补读一次
+        tail_len = min(SPRITE_INDEX_TAIL_BYTES, size)
+        tail_start = size - tail_len
+        with upstream.UPSTREAM_LIMIT:
+            extra = _read_range(
+                client, url, tail_start, tail_len, timeout=30, budget=120
+            )
+        from .mp4sprite import _find_tail_moov
+
+        candidate = _find_tail_moov(extra)
+        if candidate is None and SPRITE_INDEX_MAX_MOOV > tail_len:
+            want = min(SPRITE_INDEX_MAX_MOOV + 64 * 1024, size)
+            if want > tail_len:
+                tail_start = size - want
+                with upstream.UPSTREAM_LIMIT:
+                    extra = _read_range(
+                        client, url, tail_start, want, timeout=30, budget=180
+                    )
+                candidate = _find_tail_moov(extra)
+        if candidate is None:
+            raise VideoError(
+                "timeout", "局部窗口兜底失败：文件头和尾部都没有找到 MP4 索引（moov）",
+                phase="局部窗口", context=info,
+            )
+        box_start, box_size = candidate
+        if box_start + box_size > len(extra):
+            raise VideoError(
+                "timeout", "局部窗口兜底失败：moov 超出尾部数据窗口",
+                phase="局部窗口", context=info,
+            )
+        info["tail_bytes"] = len(extra)
+        buffer = extra
+        buffer_offset = tail_start
+        moov = (box_start + 8, box_start + box_size)
+    plan = _mp4_window_plan(buffer, moov, percent)
     if plan is None:
         raise VideoError(
             "timeout", "局部窗口兜底失败：无法解析 MP4 索引",
@@ -376,7 +423,10 @@ def extract_frame_window(
     if task is not None:
         task.begin(f"读取 {WINDOW_BYTES // 1048576}MB 数据窗口 @ {plan['start']}")
 
-    window = _read_range(client, url, plan["start"], WINDOW_BYTES, timeout=30, budget=180)
+    with upstream.UPSTREAM_LIMIT:
+        window = _read_range(
+            client, url, plan["start"], WINDOW_BYTES, timeout=30, budget=180
+        )
     info["window_bytes"] = len(window)
     if len(window) < 65536:
         raise VideoError(
@@ -387,12 +437,19 @@ def extract_frame_window(
     tmpdir = tempfile.mkdtemp(prefix="purer-window-")
     local = os.path.join(tmpdir, "video.mp4")
     try:
-        end = plan["start"] + len(window)
+        end = max(
+            plan["start"] + len(window),
+            buffer_offset + len(buffer),
+            len(head),
+        )
         with open(local, "wb") as fh:
             _mark_sparse(fh)
             fh.truncate(end)
             fh.seek(0)
             fh.write(head)
+            if buffer_offset:
+                fh.seek(buffer_offset)
+                fh.write(buffer)
             fh.seek(plan["start"])
             fh.write(window)
 

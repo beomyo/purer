@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-VERSION = "1.22.1"
+VERSION = "1.22.2"
 USER_AGENT = f"PurerDesktopScraper/{VERSION}"
 
 # ---- 失败标记（与 App 的 CloudMediaCache / CloudThumbnailScraper 一致） ----
@@ -53,7 +53,7 @@ MAX_RETRY_TIMEOUT = 300.0   # 重试时超时延长的上限（秒）
 # 卡死检测：ffmpeg/ffprobe 连续这么多秒没有任何进展就判定卡住并终止。
 # 避免服务器一直发送一点流量、进程却始终解析不出画面，把整次刮削拖住。0 表示不检测。
 STALL_TIMEOUT = 75.0
-# 远端卡死兜底：只读文件头（含 MP4 索引）和目标位置附近的一段数据。
+# 远端卡死兜底：只读文件头/尾部（找 MP4 索引）和目标位置附近的一段数据。
 # 少数大 MP4 交给 ffmpeg 远程打开会退化成顺序读整文件，这时改用这种方式取帧。
 WINDOW_HEAD_BYTES = 24 * 1024 * 1024
 WINDOW_BYTES = 48 * 1024 * 1024

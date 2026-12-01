@@ -31,7 +31,7 @@ from .constants import (
     SPRITE_AVI_WORKERS,
 )
 from .errors import VideoError, is_upstream_block
-from .ffmpeg import _run_capture
+from .ffmpeg import _run_capture, parse_avi_duration
 from .mp4window import read_range_retry
 from .pacing import SpritePacer
 from .progress import TaskProgress
@@ -73,6 +73,8 @@ class AviInfo:
     chunk_id: bytes
     width: int
     height: int
+    # 文件头里的时长；缩略图模式可直接用，省掉再读一遍头部
+    duration: float | None = None
 
 
 def _iter_chunks(buf: bytes, start: int, stop: int):
@@ -186,6 +188,7 @@ def prepare_avi_info(
         chunk_id=_chunk_id(head),
         width=width,
         height=height,
+        duration=parse_avi_duration(head),
     )
 
 

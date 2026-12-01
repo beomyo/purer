@@ -9,8 +9,9 @@
 - 记录按 源根 + 缓存根 + 模式/格子/时长下限 区分（``signature``），设置变了自动作废；
 - 已完成的文件夹直接跳过，只沿记录的子目录继续往下走，一个列目录请求都不发；
   记录**不会过期**，需要重新检查时用 ``--rescan``（或启动时输入 r）；
-- 列目录失败、有视频失败、还有待处理视频，或文件夹里仍有失败清单里的视频时，
-  不记录完成，下次运行会重新检查。这样删掉 failed_videos.json 后重跑就能重试；
+- 列目录失败、有视频失败、还有待处理视频时，不记录完成，下次运行会重新检查；
+- 文件夹里只有失败清单里的视频时仍记为完成，同时记下这些失败记录的键：下次
+  运行只有当这些记录都还在 failed_videos.json 里才跳过，删掉清单后会自动重扫；
 - 启动时可以在「继续扫描」和「从头扫描」之间选择；「从头扫描」只重新检查目录，
   不会重新生成已有的缩略图。
 
@@ -108,10 +109,12 @@ class ScanCache:
             except (TypeError, ValueError):
                 continue
             dirs = item.get("dirs")
+            failed = item.get("failed")
             loaded[url] = {
                 "checked": checked,
                 "done": bool(item.get("done")),
                 "dirs": [str(child) for child in dirs] if isinstance(dirs, list) else [],
+                "failed": [str(key) for key in failed] if isinstance(failed, list) else [],
             }
         self._folders = loaded
 
@@ -127,11 +130,16 @@ class ScanCache:
         checked = max((float(item.get("checked") or 0) for item in items), default=0.0)
         return len(items), done, (checked or None)
 
-    def skip(self, folder_url: str) -> FolderRecord | None:
+    def skip(
+        self,
+        folder_url: str,
+        failed_still_present=None,
+    ) -> FolderRecord | None:
         """本轮可以直接跳过时返回记录（带子目录），否则返回 None。
 
-        只有「上次检查完时没有待处理视频、也没有失败记录」的文件夹才会被跳过；
-        记录不设有效期，要重新检查请用 --rescan。
+        文件夹只有失败清单里的视频时也能跳过，但会检查这些记录是否还在：
+        ``failed_still_present(key)`` 返回 False（例如删掉了 failed_videos.json）
+        就重新检查该文件夹，让重试立刻生效。记录本身不设有效期。
         """
         if not self.enabled:
             return None
@@ -144,9 +152,24 @@ class ScanCache:
         checked = float(item.get("checked") or 0)
         if checked <= 0:
             return None
+        failed = [str(key) for key in (item.get("failed") or ()) if isinstance(key, str)]
+        if failed:
+            if failed_still_present is None:
+                return None
+            try:
+                if any(not failed_still_present(key) for key in failed):
+                    return None
+            except Exception:
+                return None
         return FolderRecord(checked=checked, dirs=tuple(item.get("dirs") or ()))
 
-    def mark(self, folder_url: str, done: bool, dirs: tuple[str, ...] | list[str] = ()) -> None:
+    def mark(
+        self,
+        folder_url: str,
+        done: bool,
+        dirs: tuple[str, ...] | list[str] = (),
+        failed: tuple[str, ...] | list[str] = (),
+    ) -> None:
         """记录一个文件夹本轮的检查结果；目录缓存关闭时不写入。"""
         if not self.enabled:
             return
@@ -154,6 +177,7 @@ class ScanCache:
             "checked": time.time(),
             "done": bool(done),
             "dirs": [normalize_folder(child) for child in dirs],
+            "failed": [str(key) for key in failed],
         }
         with self._lock:
             self._folders[_key(folder_url)] = record

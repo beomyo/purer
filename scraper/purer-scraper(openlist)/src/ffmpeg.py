@@ -423,12 +423,14 @@ def probe_duration(
     label: str | None = None,
     stall_timeout: float = 0.0,
     task: TaskProgress | None = None,
+    force_avi: bool = False,
 ) -> float | None:
     info = {"url": url, "timeout": timeout}
     cmd = [ffprobe, "-v", "error", "-hide_banner"]
     cmd += _ffmpeg_net_args(url, token, insecure)
-    # 避免为读 OpenDML 索引去读文件尾部；头部的 avih/dmlh 足够
-    avi_options = AVI_INPUT_OPTIONS if is_avi_url(url) else []
+    # 避免为读 OpenDML 索引去读文件尾部；头部的 avih/dmlh 足够。
+    # 走本地缓存代理时 URL 不带 .avi 扩展名，由调用方用 force_avi 保留这些参数。
+    avi_options = AVI_INPUT_OPTIONS if (force_avi or is_avi_url(url)) else []
     tail = ["-show_entries", "format=duration:stream=duration", "-of", "json", url]
     try:
         returncode, stdout, stderr = _run_with_input_options(
@@ -482,6 +484,7 @@ def extract_frame(
     label: str | None = None,
     stall_timeout: float = 0.0,
     task: TaskProgress | None = None,
+    force_avi: bool = False,
 ) -> bytes:
     """取一帧 JPEG。
 
@@ -507,6 +510,7 @@ def extract_frame(
                 label=label,
                 stall_timeout=stall_timeout,
                 task=task,
+                force_avi=force_avi,
             )
         except VideoError as exc:
             errors.append(exc)
@@ -561,13 +565,14 @@ def _extract_frame_once(
     label: str | None = None,
     stall_timeout: float = 0.0,
     task: TaskProgress | None = None,
+    force_avi: bool = False,
 ) -> bytes:
     position = f"{max(0.0, timestamp):.3f}"
     # -progress pipe:2：把解码进度写到 stderr（画质数据仍在 stdout），
     # 这样可以显示「已用多久、是否还有新进展」，并在没有进展时判卡死。
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-progress", "pipe:2"]
     cmd += _ffmpeg_net_args(url, token, insecure)
-    avi_options = AVI_INPUT_OPTIONS if is_avi_url(url) else []
+    avi_options = AVI_INPUT_OPTIONS if (force_avi or is_avi_url(url)) else []
     if input_seek:
         tail = ["-ss", position, "-i", url]
     else:

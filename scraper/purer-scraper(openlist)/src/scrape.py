@@ -11,7 +11,7 @@ import unicodedata
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 
-from . import compress, durations, runtime
+from . import compress, durations, runtime, upstream
 from .aviwindow import (
     AviCodecUnsupported,
     AviWindowUnavailable,
@@ -250,6 +250,7 @@ def scrape_one(
     stall_timeout: float = STALL_TIMEOUT,
     window_fallback: bool = True,
     task: TaskProgress | None = None,
+    unsupported_codecs: frozenset[str] | None = None,
 ) -> tuple[str, float | None]:
     """生成并上传一个视频的缩略图，返回缓存文件名与时长。
 
@@ -279,9 +280,78 @@ def scrape_one(
     if source_client is not None and not hls:
         range_ok = source_client.supports_range(video.url)
 
+    # .avi 扩展名不可靠：先读文件头判断封装和编码。CUVC 等 ffmpeg 没有解码器的
+    # 编码直接跳过，不要等到远程抽帧卡 75 秒；改名的 MP4 取消 AVI 标记。
+    avi_info = None
+    if avi and range_ok and source_client is not None and video.size:
+        try:
+            avi_info = prepare_avi_info(
+                source_client, video.url, video.size, unsupported_codecs
+            )
+        except AviCodecUnsupported as exc:
+            raise VideoUnsupported(str(exc), codec=exc.codec) from exc
+        except AviWindowUnavailable as exc:
+            if getattr(exc, "not_avi", False):
+                avi = False
+                log(f"  {video.name}：扩展名是 .avi，但封装不是 AVI，改用普通方式取帧")
+        except VideoError:
+            # 上游读取失败：后面的正常流程会再次请求并给出完整分类
+            pass
+
     # 地址带查询参数：IDM 等下载器按扩展名接管 .ts/.avi/.mp4 请求时就会放行
-    ffmpeg_url = cache_bust(video.url)
+    remote_url = cache_bust(video.url)
     ffmpeg_token = token
+    # 缩略图模式也走本地 Range 代理：ffprobe/ffmpeg 的上游读取统一经过
+    # httpcache 的全局 1 路限速，重复的头部/尾部索引只读一次。
+    frame_proxy = None
+    if source_client is not None and video.size and range_ok and not hls:
+        try:
+            frame_proxy = start_cache_proxy(source_client, video.url, video.size)
+            remote_url = cache_bust(frame_proxy.url)
+            log(f"  {video.name}：使用本地 Range 缓存代理（上游读取统一限速）")
+        except Exception as exc:  # noqa: BLE001
+            log(f"  {video.name}：本地缓存代理启动失败（{exc}），直接远程读取")
+            frame_proxy = None
+            remote_url = cache_bust(video.url)
+
+    def grab_frame(position: float, timeout: float, label: str) -> bytes:
+        """抽一帧；经过本地代理时把上游真实失败（5xx/403 等）还原出来。
+
+        代理已经回了 206、读一半才断开时，ffmpeg 只看到 I/O 错误；真实原因
+        记录在代理里，按它分类才能触发 5xx 暂停/认证提示。
+        """
+        version = frame_proxy.error_version() if frame_proxy is not None else 0
+        try:
+            return extract_frame(
+                ffmpeg,
+                remote_url,
+                position,
+                width,
+                ffmpeg_token,
+                insecure,
+                timeout=timeout,
+                seek_modes=(True,),
+                label=label,
+                stall_timeout=stall_timeout,
+                task=task,
+                force_avi=avi,
+            )
+        except VideoError as exc:
+            upstream_error = (
+                frame_proxy.error_since(version) if frame_proxy is not None else None
+            )
+            if upstream_error is None or not is_upstream_block(upstream_error):
+                raise
+            context = dict(exc.context)
+            context["upstream_error"] = str(upstream_error)
+            context["upstream_reason"] = upstream_error.reason
+            raise VideoError(
+                upstream_error.reason,
+                f"本地缓存代理读取上游失败：{upstream_error}",
+                retryable=upstream_error.reason not in ("auth", "notfound"),
+                phase=exc.phase or "抽帧",
+                context=context,
+            ) from exc
 
     attempt_no = 0
     probe_done = False
@@ -312,10 +382,14 @@ def scrape_one(
             else:
                 if avi and range_ok and source_client is not None and hasattr(source_client, "probe_avi_duration"):
                     header_reader = getattr(source_client, "probe_avi_header", None)
-                    if header_reader is not None:
-                        real_avi, header_value = header_reader(video.url)
+                    if avi_info is not None and avi_info.duration:
+                        real_avi, header_value = True, avi_info.duration
+                    elif header_reader is not None:
+                        with upstream.UPSTREAM_LIMIT:
+                            real_avi, header_value = header_reader(video.url)
                     else:
-                        real_avi, header_value = True, source_client.probe_avi_duration(video.url)
+                        with upstream.UPSTREAM_LIMIT:
+                            real_avi, header_value = True, source_client.probe_avi_duration(video.url)
                     if not real_avi:
                         # 扩展名是 .avi，但封装不是 AVI：AVI 专属参数会失效，按普通视频处理
                         avi = False
@@ -329,7 +403,7 @@ def scrape_one(
                     try:
                         duration = _probe_duration_cached(
                             ffprobe,
-                            ffmpeg_url,
+                            remote_url,
                             ffmpeg_token,
                             insecure,
                             cache_url=video.url,
@@ -338,6 +412,7 @@ def scrape_one(
                             label=f"{video.name} 读时长",
                             stall_timeout=stall_timeout,
                             task=task,
+                            force_avi=avi,
                         )
                     except VideoError as exc:
                         # 卡死（不可重试）直接放弃远端读取：马上改走局部窗口兜底，
@@ -381,18 +456,8 @@ def scrape_one(
                     raise VideoError("timeout", "已取消")
                 limiter.wait(folder)
                 try:
-                    jpeg = extract_frame(
-                        ffmpeg,
-                        ffmpeg_url,
-                        position,
-                        width,
-                        ffmpeg_token,
-                        insecure,
-                        timeout=timeout,
-                        seek_modes=(True,),
-                        label=f"{video.name} 抽帧 {position:g}s",
-                        stall_timeout=stall_timeout,
-                        task=task,
+                    jpeg = grab_frame(
+                        position, timeout, f"{video.name} 抽帧 {position:g}s"
                     )
                 except VideoError as exc:
                     errors.append(exc)
@@ -465,18 +530,10 @@ def scrape_one(
         else:
             log(f"  {video.name}：未读到时长 · 取帧位置 {fallback_seconds:g}s")
         try:
-            jpeg = extract_frame(
-                ffmpeg,
-                ffmpeg_url,
+            jpeg = grab_frame(
                 timestamp,
-                width,
-                ffmpeg_token,
-                insecure,
-                timeout=current_extract_timeout,
-                seek_modes=(True,),
-                label=f"{video.name} 抽帧 {timestamp:.0f}s",
-                stall_timeout=stall_timeout,
-                task=task,
+                current_extract_timeout,
+                f"{video.name} 抽帧 {timestamp:.0f}s",
             )
         except VideoError as exc:
             if runtime.cancel_event.is_set():
@@ -488,18 +545,10 @@ def scrape_one(
             )
             if can_retry_near_start:
                 try:
-                    jpeg = extract_frame(
-                        ffmpeg,
-                        ffmpeg_url,
+                    jpeg = grab_frame(
                         fallback_seconds,
-                        width,
-                        ffmpeg_token,
-                        insecure,
-                        timeout=current_extract_timeout,
-                        seek_modes=(True,),
-                        label=f"{video.name} 抽帧 {fallback_seconds:g}s（兜底）",
-                        stall_timeout=stall_timeout,
-                        task=task,
+                        current_extract_timeout,
+                        f"{video.name} 抽帧 {fallback_seconds:g}s（兜底）",
                     )
                     log(f"  {video.name}：目标位置抽帧失败，改用 {fallback_seconds:g}s 位置成功")
                 except VideoError as retry_exc:
@@ -557,40 +606,45 @@ def scrape_one(
         return jpeg, duration
 
     try:
-        jpeg, duration = retry(f"抽帧 {video.name}", retries, remote)
-    except VideoError as exc:
-        # 只有「卡死」（不可重试的超时）才走局部窗口兜底；
-        # 404、认证失败、无法解码等换一种读法也不会成功。
-        if not window_fallback or source_client is None or exc.reason != "timeout" or exc.retryable:
-            raise
-        log(
-            f"  {video.name}：远端读取卡住，改用局部窗口补图"
-            f"（只读索引和 {percent:g}% 附近约 {WINDOW_BYTES // 1048576}MB）"
-        )
-        started = time.monotonic()
         try:
-            jpeg, duration = extract_frame_window(
-                ffmpeg,
-                source_client,
-                video.url,
-                percent,
-                width,
-                timeout=extract_timeout,
-                label=f"{video.name} 本地窗口",
-                task=task,
+            jpeg, duration = retry(f"抽帧 {video.name}", retries, remote)
+        except VideoError as exc:
+            # 只有「卡死」（不可重试的超时）才走局部窗口兜底；
+            # 404、认证失败、无法解码等换一种读法也不会成功。
+            if not window_fallback or source_client is None or exc.reason != "timeout" or exc.retryable:
+                raise
+            log(
+                f"  {video.name}：远端读取卡住，改用局部窗口补图"
+                f"（只读索引和 {percent:g}% 附近约 {WINDOW_BYTES // 1048576}MB）"
             )
-        except VideoError as fallback_error:
-            log(f"  {video.name}：局部窗口补图失败（{fallback_error}），保留原失败原因")
-            exc.context.setdefault(
-                "window_fallback",
-                {
-                    "reason": fallback_error.reason,
-                    "message": str(fallback_error),
-                    "context": fallback_error.context,
-                },
-            )
-            raise exc from fallback_error
-        log(f"  {video.name}：局部窗口取帧成功（用时 {time.monotonic() - started:.1f}s）")
+            started = time.monotonic()
+            try:
+                jpeg, duration = extract_frame_window(
+                    ffmpeg,
+                    source_client,
+                    video.url,
+                    percent,
+                    width,
+                    timeout=extract_timeout,
+                    label=f"{video.name} 本地窗口",
+                    task=task,
+                    file_size=video.size,
+                )
+            except VideoError as fallback_error:
+                log(f"  {video.name}：局部窗口补图失败（{fallback_error}），保留原失败原因")
+                exc.context.setdefault(
+                    "window_fallback",
+                    {
+                        "reason": fallback_error.reason,
+                        "message": str(fallback_error),
+                        "context": fallback_error.context,
+                    },
+                )
+                raise exc from fallback_error
+            log(f"  {video.name}：局部窗口取帧成功（用时 {time.monotonic() - started:.1f}s）")
+    finally:
+        if frame_proxy is not None:
+            frame_proxy.close()
     jpeg = compress.optimize_jpeg(jpeg)
     filename = cache_base_name(video.name, duration) + ".jpg"
     file_url = normalize_folder(mirror_dir) + quote_name(filename)
@@ -814,7 +868,8 @@ def backfill_thumbnail_from_sprite(
 
     def download() -> bytes:
         limiter.wait(folder)
-        return cache_client.get_bytes(sprite.url)
+        with upstream.UPSTREAM_LIMIT:
+            return cache_client.get_bytes(sprite.url)
 
     def upload(data: bytes) -> None:
         put_ensured(cache_client, thumb_url, data, "image/jpeg", cache_root)
@@ -1051,6 +1106,7 @@ def scrape_one_sprite(
                 label=f"{video.name} 读时长",
                 stall_timeout=stall_timeout,
                 task=task,
+                force_avi=avi,
             )
 
         duration = retry(f"雪碧图 {video.name} 读时长", retries, probe)
@@ -1176,6 +1232,7 @@ def scrape_one_sprite(
                             label=f"{video.name} 第 {index}/{count} 帧",
                             stall_timeout=stall_timeout,
                             task=task,
+                            force_avi=avi,
                         )
                     except VideoError as exc:
                         # 代理已经回了 206、取到中途才断开时，ffmpeg 只看到
@@ -1302,13 +1359,18 @@ def scrape_one_sprite(
     # 同时写一张普通缩略图：取雪碧图最后一帧，省得用户再跑一遍缩略图模式。
     # 目标路径已有缩略图时不覆盖；失败也不影响雪碧图本身，下次运行会自动补上。
     thumb_name = cache_base_name(video.name, duration) + ".jpg"
-    if existing_thumbnails is not None:
+    if existing_thumbnails is None:
+        # 调用方不知道缓存里有没有缩略图（重试模式且读不到目录）：不覆盖也不补，
+        # 交给后续扫描的补图逻辑；正常扫描/重试读到了目录会传一个 set 进来。
+        already_cached = True
+    else:
         with _existing_thumbnails_lock:
             already_cached = thumb_name in existing_thumbnails
-    else:
-        already_cached = False
     if already_cached:
-        log(f"  {video.name}：已有缩略图，保留不覆盖")
+        if existing_thumbnails is None:
+            log(f"  {video.name}：未知缩略图状态，不覆盖、不补（后续扫描会补上）")
+        else:
+            log(f"  {video.name}：已有缩略图，保留不覆盖")
     else:
         thumb_url = normalize_folder(mirror_dir) + quote_name(thumb_name)
 
@@ -1448,11 +1510,20 @@ def scrape(
     cache_is_server_root = same_location(cache_root, source_base)
     use_scan_cache = scan_cache is not None and not scan_ignore_cache
 
-    def remember_folder(folder_url: str, done: bool, dirs: list[str]) -> None:
-        """把本轮检查结果写入目录缓存；dry-run 只读不写。"""
+    def remember_folder(
+        folder_url: str,
+        done: bool,
+        dirs: list[str],
+        failed_keys: list[str] | None = None,
+    ) -> None:
+        """把本轮检查结果写入目录缓存；dry-run 只读不写。
+
+        failed_keys 是这个文件夹里被失败清单跳过的记录键：记为已完成时一并保存，
+        下次只有这些记录都还在清单里才跳过；删掉 failed_videos.json 后自动重扫。
+        """
         if scan_cache is None or dry_run:
             return
-        scan_cache.mark(folder_url, done, dirs)
+        scan_cache.mark(folder_url, done, dirs, failed_keys or ())
 
     def list_source(folder_url: str) -> list[Resource]:
         """列源目录；5xx/网络类临时错误按扫描节奏再试一次。
@@ -1567,7 +1638,10 @@ def scrape(
             # 上次已经检查完、没有待处理视频且还在有效期内的文件夹：直接沿缓存的
             # 子目录继续往下走，不发任何列目录请求。
             if use_scan_cache:
-                record = scan_cache.skip(folder)
+                record = scan_cache.skip(
+                    folder,
+                    failed_still_present=store.has_key if store is not None else None,
+                )
                 if record is not None:
                     cached_folders += 1
                     for child in record.dirs:
@@ -1674,6 +1748,7 @@ def scrape(
             skipped_here = 0
             skipped_short_scan = 0
             failed_here = 0
+            failed_keys: list[str] = []
             existing_label = "雪碧图" if mode == "sprite" else "缩略图"
             # 按文件名精确判断缩略图是否已在目标路径上（listings.frames 会同时接受
             # 带/不带时长前缀两种写法，不能用来判断某个具体路径有没有文件）
@@ -1738,6 +1813,8 @@ def scrape(
                             # 上次失败过：先跳过，去重读一遍时长不值得。删除
                             # failed_videos.json 后这里就查不到记录，会重新尝试。
                             failed_here += 1
+                            if store is not None:
+                                failed_keys.append(store.key(video.url))
                             continue
                         name_duration = duration_from_name(video.name)
                         known_duration = (
@@ -1782,6 +1859,8 @@ def scrape(
                     continue
                 if stale is not None or stored:
                     failed_here += 1
+                    if stored and store is not None:
+                        failed_keys.append(store.key(video.url))
                     continue
                 todo.append(video)
             stats.bump(
@@ -1802,8 +1881,9 @@ def scrape(
                 )
                 remember_folder(
                     folder,
-                    queued_backfills == 0 and failed_here == 0,
+                    queued_backfills == 0 and failed_here == len(failed_keys),
                     dir_urls,
+                    failed_keys,
                 )
                 continue
 
@@ -1898,6 +1978,7 @@ def scrape(
                     stall_timeout=stall_timeout,
                     window_fallback=window_fallback,
                     task=task,
+                    unsupported_codecs=skip_codecs,
                 )
 
             done_count = 0
@@ -2194,13 +2275,14 @@ def scrape(
             folder_done = (
                 done_count >= len(todo)
                 and not folder_failed
-                and failed_here == 0
+                # 失败跳过的视频必须都有本地清单记录，删清单后才能重新扫到它们
+                and failed_here == len(failed_keys)
                 and not pending_thumbs
                 and not todo_truncated
                 and queued_backfills == 0
                 and not runtime.cancel_event.is_set()
             )
-            remember_folder(folder, folder_done, dir_urls)
+            remember_folder(folder, folder_done, dir_urls, failed_keys)
 
         if cached_folders:
             log(f"目录缓存：跳过 {cached_folders} 个已完成文件夹（未发列目录请求）。")
@@ -2260,6 +2342,8 @@ def scrape(
                 f"本次记录 {stats.recorded_local} 个失败视频到 {DEFAULT_FAILED.name}，"
                 "后续运行会自动跳过；可用重试脚本或 --retry-failed 单独重试。"
             )
+        if runtime.failure_store is not None:
+            runtime.failure_store.flush()
         return stats
 
     try:

@@ -1,6 +1,7 @@
 """失败标记的扫描、本地失败记录与交互式重试。"""
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
@@ -14,6 +15,7 @@ from urllib import parse
 
 from . import runtime
 from .cache import (
+    cache_listing,
     format_stamp,
     shorten,
     utc_stamp,
@@ -75,6 +77,12 @@ def _store_key(url: str) -> str:
         return url
 
 
+# 失败记录写盘节流：同类失败集中出现时不再每一条都重写整个 JSON。
+# 进程正常退出/重试结束时会 flush；硬杀最多丢掉最近几秒的记录，下次重试即可。
+SAVE_EVERY = 10
+SAVE_INTERVAL = 2.0
+
+
 class FailureStore:
     """本地失败记录：所有失败视频（含临时失败）都写入 failed_videos.json。
 
@@ -85,6 +93,9 @@ class FailureStore:
         self.path = path
         self._lock = threading.Lock()
         self._items: dict[str, dict] = self._load()
+        self._dirty = 0
+        self._last_save = 0.0
+        atexit.register(self.flush)
 
     def _load(self) -> dict[str, dict]:
         try:
@@ -117,6 +128,23 @@ class FailureStore:
                 tmp.unlink()
             except OSError:
                 pass
+            return
+        self._dirty = 0
+        self._last_save = time.monotonic()
+
+    def _should_save_locked(self) -> bool:
+        if self._dirty <= 0:
+            return False
+        return (
+            self._dirty >= SAVE_EVERY
+            or time.monotonic() - self._last_save >= SAVE_INTERVAL
+        )
+
+    def flush(self) -> None:
+        """把尚未落盘的记录写回磁盘（进程退出、每轮重试结束时调用）。"""
+        with self._lock:
+            if self._dirty:
+                self._save_locked()
 
     def record(
         self,
@@ -150,12 +178,24 @@ class FailureStore:
             item["elapsed"] = details.get("elapsed")
         with self._lock:
             self._items[_store_key(video_url)] = item
-            self._save_locked()
+            self._dirty += 1
+            if self._should_save_locked():
+                self._save_locked()
 
     def remove(self, video_url: str) -> None:
+        # 成功/跳过会移除记录：这是「可以少跳过」的方向，立即落盘更安全
         with self._lock:
             if self._items.pop(_store_key(video_url), None) is not None:
+                self._dirty += 1
                 self._save_locked()
+
+    def key(self, video_url: str) -> str:
+        """失败记录的规范化键，供目录缓存判断记录是否仍然存在。"""
+        return _store_key(video_url)
+
+    def has_key(self, key: str) -> bool:
+        with self._lock:
+            return key in self._items
 
     def get(self, video_url: str) -> dict | None:
         with self._lock:
@@ -426,6 +466,15 @@ def _retry_one(ctx: RetryContext, marker: FailedMarker) -> bool:
     try:
         video = Resource(url=marker.video_url, name=marker.name, is_dir=False)
         if mode == "sprite":
+            # 重试也要遵守「已有缩略图不覆盖」：先读一次镜像目录。读不到就传 None，
+            # 让 scrape_one_sprite 不动缩略图，留给后续扫描补图，以免盲目覆盖。
+            existing_thumbs = None
+            try:
+                ctx.limiter.wait(marker.folder)
+                listing = cache_listing(ctx.cache_client, marker.mirror_dir)
+                existing_thumbs = {entry.name for entry in listing.thumbnails}
+            except WebDavError:
+                existing_thumbs = None
             filename, duration = scrape_one_sprite(
                 video,
                 marker.folder,
@@ -451,6 +500,7 @@ def _retry_one(ctx: RetryContext, marker: FailedMarker) -> bool:
                 sprite_window=ctx.sprite_window,
                 unsupported_codecs=ctx.unsupported_codecs,
                 thumb_width=ctx.width,
+                existing_thumbnails=existing_thumbs,
             )
         else:
             filename, duration = scrape_one(
@@ -474,6 +524,7 @@ def _retry_one(ctx: RetryContext, marker: FailedMarker) -> bool:
                 source_client=ctx.source_client,
                 stall_timeout=ctx.stall_timeout,
                 window_fallback=ctx.window_fallback,
+                unsupported_codecs=ctx.unsupported_codecs,
             )
     except VideoSkipped as exc:
         # 时长不足被跳过：不是失败，失败清单里的记录作废。
@@ -734,3 +785,5 @@ def interactive_retry(
 
     if markers:
         print(f"仍有 {len(markers)} 个失败记录，下次运行会自动跳过。")
+    if runtime.failure_store is not None:
+        runtime.failure_store.flush()

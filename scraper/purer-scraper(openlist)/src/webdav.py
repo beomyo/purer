@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from urllib import error, parse, request
 
+from . import upstream
 from .constants import PROPFIND_BODY, USER_AGENT
 from .console import log
 from .errors import WebDavError
@@ -217,11 +218,13 @@ class WebDav:
         req.add_header("Range", "bytes=0-0")
         supported = False
         try:
-            with self.opener.open(req, timeout=timeout) as response:
-                status = getattr(response, "status", None)
-                if status is None:
-                    status = response.getcode()
-                supported = status == 206
+            # 探测也算一路上游请求：和快速路径/代理共用全局 1 路限速
+            with upstream.UPSTREAM_LIMIT:
+                with self.opener.open(req, timeout=timeout) as response:
+                    status = getattr(response, "status", None)
+                    if status is None:
+                        status = response.getcode()
+                    supported = status == 206
                 # 不读取响应体：服务器忽略 Range 时这里会返回 200，
                 # 立即关闭可以避免把整个视频读进内存/磁盘。
         except error.HTTPError as exc:
