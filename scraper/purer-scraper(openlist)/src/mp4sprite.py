@@ -45,6 +45,7 @@ from .mp4window import (
     _mp4_chunk_offsets,
     _mp4_find,
     _mp4_sample_at,
+    _mp4_sample_time,
     _mp4_table,
     _mp4_timescale_duration,
     _mp4_video_track,
@@ -72,6 +73,7 @@ class _SampleTables:
 
     duration: float          # 视频总时长（秒，mvhd）
     track_duration: float    # 视频轨时长（track timescale ticks）
+    track_scale: float       # 视频轨时间刻度（mdhd timescale，与 mvhd 不同）
     sample_sizes: list[int]
     chunk_offsets: list[int]
     chunk_starts: list[tuple[int, int]]  # (该 chunk 的第一个样本序号, chunk 序号)
@@ -127,6 +129,29 @@ class SpriteIndex:
             ranges.append((start, end - start))
         return ranges
 
+    def frame_skip_limit(self) -> float:
+        """本地抽到的帧允许比目标晚多少秒。
+
+        固定 5 秒会把长 GOP 视频（关键帧间隔 10 秒以上）的正常结果误判为
+        「数据窗口不完整」。这里用关键帧间隔的中位值放宽，同时保留上限。
+        """
+        tables = self.sample_tables
+        if tables.track_scale <= 0 or len(tables.syncs) < 2:
+            return SPRITE_INDEX_MAX_SKIP
+        gaps: list[float] = []
+        previous: int | None = None
+        # 只看开头一部分关键帧：它们的间隔足以代表这份视频的 GOP
+        for sample in tables.syncs[:200]:
+            current = _mp4_sample_time(tables.stts, sample)
+            if previous is not None:
+                gaps.append((current - previous) / tables.track_scale)
+            previous = current
+        if not gaps:
+            return SPRITE_INDEX_MAX_SKIP
+        gaps.sort()
+        median = gaps[len(gaps) // 2]
+        return max(SPRITE_INDEX_MAX_SKIP, min(20.0, median * 1.5))
+
     def _sample_offset(self, sample: int) -> int:
         tables = self.sample_tables
         if sample < 0 or sample >= len(tables.sample_sizes):
@@ -159,6 +184,7 @@ class SpriteIndex:
         pacer 用来把各数据段的读取按时间均匀铺开（见 pacing.py）。
         """
         positions = sprite_positions(self.duration, count)
+        max_skip = self.frame_skip_limit()
         ranges = self.byte_ranges(positions)
         total_bytes = sum(length for _, length in ranges)
         if total_bytes > SPRITE_INDEX_MAX_TOTAL:
@@ -183,7 +209,8 @@ class SpriteIndex:
             if task is not None:
                 task.set_phase("本地抽帧", steps=len(positions))
             return _extract_local(
-                ffmpeg, local, positions, cell_width, extract_timeout, task, serial
+                ffmpeg, local, positions, cell_width, extract_timeout, task, serial,
+                max_skip=max_skip,
             )
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
@@ -319,6 +346,7 @@ def _extract_local(
     timeout: float,
     task: TaskProgress | None,
     serial: bool = False,
+    max_skip: float = SPRITE_INDEX_MAX_SKIP,
 ) -> list[bytes]:
     """在本地稀疏文件上抽帧；任何一帧失败都交给调用方回退远程路径。"""
 
@@ -344,7 +372,7 @@ def _extract_local(
             raise SpriteIndexUnavailable(
                 f"本地抽帧第 {index + 1}/{len(positions)} 帧失败：{exc}"
             ) from exc
-        if probe.decoded > SPRITE_INDEX_MAX_SKIP:
+        if probe.decoded > max_skip:
             raise SpriteIndexUnavailable(
                 f"本地抽帧第 {index + 1}/{len(positions)} 帧跳到 {probe.decoded:.1f}s"
                 " 之后，数据窗口不完整"
@@ -496,6 +524,7 @@ def _parse_tables(buffer: bytes, moov: tuple[int, int]) -> _SampleTables:
     return _SampleTables(
         duration=movie_duration / movie_scale,
         track_duration=float(track_duration),
+        track_scale=float(track_scale),
         sample_sizes=sizes,
         chunk_offsets=offsets,
         chunk_starts=chunk_starts,
@@ -559,6 +588,18 @@ def prepare_sprite_index(
     with upstream.UPSTREAM_LIMIT:
         tail = read_range_retry(client, url, file_size - tail_length, tail_length, timeout=30, budget=120)
     candidate = _find_tail_moov(tail)
+    if candidate is None and SPRITE_INDEX_MAX_MOOV > tail_length:
+        # moov 可能比默认的尾部窗口还大（4K 视频的样本表十几 MB）：按上限
+        # 补读一次再找。之前这个分支只在找到 moov 之后才执行，长 moov 永远
+        # 报「文件尾部没有找到 moov」。
+        want = min(SPRITE_INDEX_MAX_MOOV + _TAIL_SLACK, file_size)
+        if want > tail_length:
+            with upstream.UPSTREAM_LIMIT:
+                tail = read_range_retry(
+                    client, url, file_size - want, want, timeout=30,
+                    budget=max(180.0, want / 1048576 * 10.0),
+                )
+            candidate = _find_tail_moov(tail)
     if candidate is None:
         raise SpriteIndexUnavailable("文件尾部没有找到 moov")
     box_start, box_size = candidate

@@ -38,8 +38,8 @@ describe('buildTargetFolder', () => {
   })
 
   it('地址里的 %20 只解码一次，不会把 %2520 写进缓存路径', () => {
-    const source = parseSourceFolder('http://10.2.31.10/dav/115/Pack%20From%20Shared/', {
-      sourceWebdavRoot: 'http://10.2.31.10/dav/115',
+    const source = parseSourceFolder('http://example.test/dav/115/Pack%20From%20Shared/', {
+      sourceWebdavRoot: 'http://example.test/dav/115',
       sourcePrefix: '115',
     })
     expect(source.path).toBe('Pack From Shared')
@@ -51,8 +51,8 @@ describe('buildTargetFolder', () => {
   })
 
   it('从「要处理的 115 文件夹」地址直接镜像到缓存根', () => {
-    const source = parseSourceFolder('http://10.2.31.10/dav/115/要处理的文件夹', {
-      sourceWebdavRoot: 'http://10.2.31.10/dav/115',
+    const source = parseSourceFolder('http://example.test/dav/115/要处理的文件夹', {
+      sourceWebdavRoot: 'http://example.test/dav/115',
       sourcePrefix: '115',
     })
     const url = buildTargetFolder(

@@ -11,15 +11,15 @@ export interface ScraperSettings {
   settingsVersion: number
   /** 是否已经完成过一次配置 */
   configured: boolean
-  /** 缓存根地址，例如 http://10.2.31.10/dav/UC/cache */
+  /** 缓存根地址（WebDAV 中存放缩略图的目录），例如 https://example.com/dav/cache */
   cacheRoot: string
-  /** 115 在源 WebDAV 中的根地址，用于从 sourceFolder 推导路径（默认 http://10.2.31.10/dav/115） */
+  /** 115 在源 WebDAV 中的根地址，用于从 sourceFolder 推导路径，例如 https://example.com/dav/115 */
   sourceWebdavRoot: string
   username: string
   password: string
   /** 115 在 WebDAV 中的路径前缀，例如 115 */
   sourcePrefix: string
-  /** 要处理的 115 文件夹（WebDAV 地址，例如 http://10.2.31.10/dav/115/要处理的文件夹） */
+  /** 要处理的 115 文件夹（WebDAV 地址，例如 https://example.com/dav/115/要处理的文件夹） */
   sourceFolder: string
   /** 由 sourceFolder 推导出的 115 内路径（不单独编辑） */
   folderPath: string
@@ -43,9 +43,10 @@ export interface ScraperSettings {
 export const DEFAULT_SETTINGS: ScraperSettings = {
   settingsVersion: SETTINGS_VERSION,
   configured: false,
-  cacheRoot: 'http://10.2.31.10/dav/UC/cache',
-  sourceWebdavRoot: 'http://10.2.31.10/dav/115',
-  username: 'admin',
+  // 留空由用户在配置面板里填写：仓库里不保存任何真实服务器地址或账号
+  cacheRoot: '',
+  sourceWebdavRoot: '',
+  username: '',
   password: '',
   sourcePrefix: '115',
   sourceFolder: '',

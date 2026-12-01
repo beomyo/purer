@@ -34,7 +34,7 @@ const settings = {
   ...DEFAULT_SETTINGS,
   folderPath: 'Pack From Shared/獣会',
   recursive: true,
-  sourceWebdavRoot: 'http://10.2.31.10/dav/115',
+  sourceWebdavRoot: 'http://example.test/dav/115',
 }
 
 beforeEach(() => {

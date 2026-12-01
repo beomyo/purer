@@ -84,10 +84,13 @@ def put(url: str, size: int | None, duration: float | None) -> None:
 
 def flush() -> None:
     """把缓存写回磁盘（进程退出时也会调用）。"""
+    # 本次运行没有读写过缓存（例如只跑了 --dry-run 或直接退出）：
+    # 不要为了「写回」而把整个文件加载再重写一遍
+    if _data is None:
+        return
     if not _lock.acquire(timeout=5):
         return
     try:
-        _ensure_loaded_locked()
         _save_locked()
     finally:
         _lock.release()

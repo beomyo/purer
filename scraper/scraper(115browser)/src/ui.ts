@@ -225,7 +225,7 @@ const PANEL_HTML = `
         <div class="ts-section-title">保存地址</div>
         <div class="ts-grid">
           <label class="ts-field ts-span-2"><span>WebDAV 缓存根（与 Purer 的 cache_folder 一致）</span><input id="ts-cache-root" class="ts-input" data-ts-config autocomplete="off"></label>
-          <div class="ts-field ts-span-2"><span>要处理的 115 文件夹（WebDAV 地址）</span><div class="ts-folder-row"><input id="ts-source-folder" class="ts-input" data-ts-config autocomplete="off" placeholder="http://10.2.31.10/dav/115/要处理的文件夹"><button id="ts-browse-folder" class="ts-btn" data-ts-config type="button">浏览 DAV</button></div></div>
+          <div class="ts-field ts-span-2"><span>要处理的 115 文件夹（WebDAV 地址）</span><div class="ts-folder-row"><input id="ts-source-folder" class="ts-input" data-ts-config autocomplete="off" placeholder="https://example.com/dav/115/要处理的文件夹"><button id="ts-browse-folder" class="ts-btn" data-ts-config type="button">浏览 DAV</button></div></div>
           <label class="ts-field"><span>用户名</span><input id="ts-user" class="ts-input" data-ts-config autocomplete="off"></label>
           <label class="ts-field"><span>密码（保存在脚本本地）</span><input id="ts-pass" class="ts-input" data-ts-config type="password" autocomplete="off"></label>
           <div class="ts-field"><span>&nbsp;</span><div class="ts-actions-row" style="padding:0"><button id="ts-test" class="ts-btn" data-ts-config type="button">测试连接</button></div></div>
@@ -1253,6 +1253,10 @@ function handleVideoEvent(event: RunEvent): void {
     // 账号验证失败是整批问题，不写进按视频重试的失败记录，改为提醒用户去验证
     if (event.reason === 'verify') {
       showVerifyNotice(event.message)
+      return
+    }
+    // 115 未转码的视频重试也不会成功，只计日志，不进「可重试失败」列表
+    if (event.reason === 'no-hls') {
       return
     }
     failureRecords = addFailure({

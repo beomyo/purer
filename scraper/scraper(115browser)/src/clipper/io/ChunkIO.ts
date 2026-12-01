@@ -47,7 +47,7 @@ export class ChunkReader {
     this.stoped = true
   }
 
-  async _read(start: number, end: number) {
+  async _read(start: number, end?: number) {
     return await this.io.fetchBufferRange(this.url, start, end)
   }
 
@@ -58,8 +58,10 @@ export class ChunkReader {
 
     this.count++
     const start = this.offset
-    const end = this.limit === 0 ? undefined : this.offset + this.limit - 1
-    const res = await this._read(start, end ?? start)
+    // limit 为 0 表示「读到结尾」：必须省略 Range 的终点，而不是发
+    // `bytes=start-start` 只取一个字节（那样 offset 永远不前进）
+    const end = this.limit > 0 ? this.offset + this.limit - 1 : undefined
+    const res = await this._read(start, end)
 
     if (res.status === 200) {
       // 服务器忽略了 Range，返回了完整响应；只消费一次，避免反复读整个文件
@@ -68,8 +70,10 @@ export class ChunkReader {
     }
 
     if (res.status === 206) {
-      this.offset += this.limit
-      if (res.contentLength < this.limit) {
+      // 按实际收到的字节推进：不设上限时这是读到结尾的长度，服务器也可能
+      // 因为分片短于请求而提前结束
+      this.offset += res.data.byteLength
+      if (this.limit > 0 ? res.contentLength < this.limit : true) {
         this.doned = true
       }
       return res.data

@@ -474,8 +474,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             cache_password = password_for("缓存 WebDAV ", None)
 
-    # 首次输入后立即保存；即使本次连接失败，下次也不用重新输入
-    remember_credentials(config_path, config, server, user, cache_server, cache_user, password, cache_password)
+    # 首次输入后立即保存；即使本次连接失败，下次也不用重新输入。
+    # dry-run 只查看，不改动配置文件。
+    if not args.dry_run:
+        remember_credentials(config_path, config, server, user, cache_server, cache_user, password, cache_password)
 
     try:
         source_client = WebDav(server, user, password, insecure=args.insecure, proxy=args.proxy)
@@ -567,7 +569,8 @@ def main(argv: list[str] | None = None) -> int:
         config["sprite_index"] = sprite_index
         config["sprite_window"] = sprite_window
         config["unsupported_codecs"] = sorted(unsupported_codecs)
-        save_config(config_path, config)
+        if not args.dry_run:
+            save_config(config_path, config)
         markers = collect_all_failures(cache_client, cache_folder, source_base, pacer=scan_pacer)
         if not markers:
             print("没有失败记录。")
@@ -782,7 +785,8 @@ def main(argv: list[str] | None = None) -> int:
     }
     if caesium_tool:
         saved_config["caesium"] = caesium_tool
-    save_config(config_path, saved_config)
+    if not args.dry_run:
+        save_config(config_path, saved_config)
 
     try:
         stats = scrape(

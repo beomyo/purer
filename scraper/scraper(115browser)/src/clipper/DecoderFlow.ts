@@ -62,6 +62,8 @@ export class DecoderFlow {
   private io: FetchIO
   private firstPts: number | undefined
   private reader: ChunkReader | undefined
+  // one chunk read at a time: several callers ask for data concurrently
+  private chunkReadInFlight = false
   private error: Error | undefined
   constructor(
     options: DecoderFlowOptions,
@@ -134,7 +136,10 @@ export class DecoderFlow {
     await this.autoReadChunk()
 
     this.videoDecoder.ondequeue = () => {
-      this.autoReadChunk()
+      // an async event callback cannot propagate its rejection; the wait loop
+      // below reports `this.error`, so swallow it here instead of leaving an
+      // unhandled promise rejection
+      void this.autoReadChunk().catch(() => {})
     }
 
     let loopCount = 0
@@ -310,7 +315,9 @@ export class DecoderFlow {
       return
     }
 
-    if (!avcFrame.pts) {
+    // pts === 0 is a valid timestamp (the first frame of a segment); only a
+    // missing value means the frame is unusable
+    if (avcFrame.pts === undefined || avcFrame.pts === null) {
       this.logger.warn('_onDecodeChunk avcFrame lost pts')
       return
     }
@@ -325,7 +332,7 @@ export class DecoderFlow {
       return
     }
 
-    if (!this.firstPts) {
+    if (this.firstPts === undefined) {
       this.firstPts = avcFrame.pts
       if (!avcFrame.keyframe) {
         this.logger.warn('_onDecodeChunk first avcFrame is not keyframe')
@@ -413,6 +420,12 @@ export class DecoderFlow {
    * 自动读取分块
    */
   private async autoReadChunk() {
+    // the loop, the decoder's dequeue event and the unconfigured-decoder
+    // fallback can ask at the same time; without this guard two calls both saw
+    // an empty queue and read the same chunk twice (racing the reader's offset)
+    if (this.chunkReadInFlight) {
+      return
+    }
     const decodeQueueSize = this.videoDecoder?.decodeQueueSize ?? 0
     const shouldRead = (
       decodeQueueSize === 0
@@ -423,6 +436,7 @@ export class DecoderFlow {
     )
 
     if (shouldRead && this.reader) {
+      this.chunkReadInFlight = true
       try {
         this.logger.debug(`autoReadChunk 开始读取, decodeQueueSize: ${decodeQueueSize}`)
         const arrayBuffer = await this.reader.next()
@@ -440,6 +454,9 @@ export class DecoderFlow {
           error,
         )
         throw this.error
+      }
+      finally {
+        this.chunkReadInFlight = false
       }
     }
   }

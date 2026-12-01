@@ -78,3 +78,6 @@ app.*.map.json
 # scraper runtime cache
 scraper/*/duration_cache.json
 scraper/*/scan_cache.json
+
+# 上传前压缩工具（自行下载后放到 tools/caesiumclt/）
+scraper/**/tools/caesiumclt/*.exe

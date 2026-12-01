@@ -241,7 +241,12 @@ class WebDav:
         return supported
 
     def get_range(self, file_url: str, start: int, length: int, timeout: float = 20) -> bytes:
-        """只读取指定字节范围；服务器忽略 Range 时最多也只读 length 字节。"""
+        """只读取指定字节范围。
+
+        服务器忽略 Range（返回 200）时，只有在从头读取（start=0）才安全：
+        否则读到的其实是文件开头，不能当成该位置的数据。401/5xx 等错误也直接
+        抛出，交给上层按鉴权/限流处理，不能吞成空字节让调用方以为读到了数据。
+        """
         req = request.Request(cache_bust(file_url), method="GET")
         req.add_header("User-Agent", USER_AGENT)
         if self.auth_header:
@@ -249,9 +254,27 @@ class WebDav:
         req.add_header("Range", f"bytes={start}-{start + length - 1}")
         try:
             with self.opener.open(req, timeout=timeout) as response:
-                return response.read(length)
-        except Exception:
-            return b""
+                status = getattr(response, "status", None) or response.getcode()
+                if status == 206:
+                    return response.read(length)
+                if status == 200 and start == 0:
+                    # 服务器没实现 Range，但这次只要开头的数据
+                    return response.read(length)
+                if status == 200:
+                    raise WebDavError(
+                        f"GET {display_url(file_url)} 忽略了 Range，无法读取 {start} 之后的数据",
+                        416,
+                    )
+                raise WebDavError(f"GET {display_url(file_url)} -> HTTP {status}", status)
+        except WebDavError:
+            raise
+        except error.HTTPError as exc:
+            hint = "（账号或密码可能不正确）" if exc.code == 401 else ""
+            raise WebDavError(f"GET {display_url(file_url)} -> HTTP {exc.code}{hint}", exc.code) from exc
+        except error.URLError as exc:
+            raise WebDavError(f"GET {display_url(file_url)} 失败：{exc.reason}") from exc
+        except TimeoutError as exc:
+            raise WebDavError(f"GET {display_url(file_url)} 超时") from exc
 
     def probe_avi_header(self, file_url: str) -> tuple[bool, float | None]:
         """读文件头：返回（是否真的是 AVI，时长）。

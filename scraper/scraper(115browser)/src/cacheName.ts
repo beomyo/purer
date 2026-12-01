@@ -62,8 +62,15 @@ export function splitSpriteSuffix(base: string): { plain: string, grid?: Grid } 
   }
 }
 
+/** Unicode NFC，避免同一个名字的两种编码（macOS 的 NFD 与服务器的 NFC）互不相认 */
+function normalizedName(value: string): string {
+  return value.normalize('NFC').toLowerCase()
+}
+
 /**
  * 判断缓存文件名是否对应某个视频
+ * @description 先按完整文件名精确匹配；只有视频名本身没有时长前缀时，才接受
+ * 「缓存名去掉时长前缀」的解释，和 Flutter 端的索引规则一致。
  */
 export function cacheNameMatchesVideo(cacheName: string, videoName: string): boolean {
   if (!cacheName.toLowerCase().endsWith('.jpg')) {
@@ -71,17 +78,17 @@ export function cacheNameMatchesVideo(cacheName: string, videoName: string): boo
   }
   const base = cacheName.slice(0, -4)
   const { plain } = splitSpriteSuffix(base)
-  const target = videoName.toLowerCase()
+  const target = normalizedName(videoName)
+  const cacheBase = normalizedName(plain)
 
-  if (DURATION_PREFIX_RE.test(videoName)) {
-    return plain.toLowerCase() === target
+  if (cacheBase === target) {
+    return true
   }
-
-  const candidates = new Set([
-    plain.toLowerCase(),
-    plain.replace(DURATION_PREFIX_RE, '').toLowerCase(),
-  ])
-  return candidates.has(target)
+  // 视频名自带时长前缀时，剥掉前缀后的同名缓存属于另一个视频
+  if (DURATION_PREFIX_RE.test(videoName)) {
+    return false
+  }
+  return normalizedName(plain.replace(DURATION_PREFIX_RE, '')) === target
 }
 
 /**
@@ -93,8 +100,12 @@ export function createCacheLookup(
   cacheFiles: string[],
   grid: Grid,
 ): (videoName: string) => ExistingFlags {
-  const thumbs = new Set<string>()
-  const sprites = new Set<string>()
+  // 精确名字与「去掉时长前缀」分开登记：精确匹配优先，否则
+  // `00.10.00_a.mp4` 的缓存会让名为 `a.mp4` 的另一个视频被误判为已处理
+  const exactThumbs = new Set<string>()
+  const strippedThumbs = new Set<string>()
+  const exactSprites = new Set<string>()
+  const strippedSprites = new Set<string>()
 
   for (const cacheName of cacheFiles) {
     if (!cacheName.toLowerCase().endsWith('.jpg')) {
@@ -105,26 +116,23 @@ export function createCacheLookup(
     if (fileGrid && (fileGrid.cols !== grid.cols || fileGrid.rows !== grid.rows)) {
       continue
     }
-    // 同时登记「带时长前缀」和「去掉时长前缀」两种写法，兼容不同来源的缓存
-    const keys = new Set([
-      plain.toLowerCase(),
-      plain.replace(DURATION_PREFIX_RE, '').toLowerCase(),
-    ])
-    for (const key of keys) {
-      if (fileGrid) {
-        sprites.add(key)
-      }
-      else {
-        thumbs.add(key)
-      }
+    const exactKey = normalizedName(plain)
+    const strippedKey = normalizedName(plain.replace(DURATION_PREFIX_RE, ''))
+    const exact = fileGrid ? exactSprites : exactThumbs
+    const stripped = fileGrid ? strippedSprites : strippedThumbs
+    exact.add(exactKey)
+    if (strippedKey !== exactKey) {
+      stripped.add(strippedKey)
     }
   }
 
   return (videoName: string): ExistingFlags => {
-    const target = videoName.toLowerCase()
+    const target = normalizedName(videoName)
+    // 视频名本身带时长前缀时只认精确文件名
+    const allowStripped = !DURATION_PREFIX_RE.test(videoName)
     return {
-      sprite: sprites.has(target),
-      thumb: thumbs.has(target),
+      sprite: exactSprites.has(target) || (allowStripped && strippedSprites.has(target)),
+      thumb: exactThumbs.has(target) || (allowStripped && strippedThumbs.has(target)),
     }
   }
 }

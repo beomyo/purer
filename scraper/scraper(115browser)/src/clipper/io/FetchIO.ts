@@ -11,6 +11,21 @@ export interface RangeResponse {
 /** 原生 fetch 不可用的站点；后续直接走 GM 请求，避免每个分片都先失败一次 */
 const gmOnlyHosts = new Set<string>()
 
+/** 原生 fetch 的超时：没有它，一个不响应的连接会一直挂住分片读取 */
+const FETCH_TIMEOUT_MS = 30_000
+
+/** 带超时的 fetch，超时后中止连接 */
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = FETCH_TIMEOUT_MS): Promise<Response> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...init, signal: controller.signal })
+  }
+  finally {
+    clearTimeout(timer)
+  }
+}
+
 /** 取 URL 的 host */
 function hostOf(url: string): string {
   try {
@@ -50,7 +65,7 @@ export class FetchIO {
     const host = hostOf(url)
     if (!gmOnlyHosts.has(host)) {
       try {
-        const response = await fetch(url, { headers: mergedHeaders })
+        const response = await fetchWithTimeout(url, { headers: mergedHeaders })
         if (response.ok) {
           return await response.text()
         }
@@ -99,7 +114,7 @@ export class FetchIO {
     const host = hostOf(url)
     if (!gmOnlyHosts.has(host)) {
       try {
-        const response = await fetch(url, { headers: mergedHeaders })
+        const response = await fetchWithTimeout(url, { headers: mergedHeaders })
         if (response.status === 200 || response.status === 206) {
           const data = await response.arrayBuffer()
           const headerLength = Number.parseInt(response.headers.get('content-length') ?? '0', 10) || 0

@@ -60,13 +60,18 @@ describe('UI 初始化', () => {
   it('输入 115 文件夹地址后目标直接镜像到缓存根', () => {
     initUi()
 
+    // 默认设置不再预填任何服务器地址，测试里显式填一个缓存根
+    const cacheInput = document.getElementById('ts-cache-root') as HTMLInputElement
+    cacheInput.value = 'http://example.test/dav/UC/cache'
+    cacheInput.dispatchEvent(new Event('input'))
+
     const input = document.getElementById('ts-source-folder') as HTMLInputElement
-    input.value = 'http://10.2.31.10/dav/115/要处理的文件夹'
+    input.value = 'http://example.test/dav/115/要处理的文件夹'
     input.dispatchEvent(new Event('input'))
 
     const target = document.getElementById('ts-target')
     expect(target?.textContent).toContain(
-      'http://10.2.31.10/dav/UC/cache/115/要处理的文件夹/',
+      'http://example.test/dav/UC/cache/115/要处理的文件夹/',
     )
   })
 

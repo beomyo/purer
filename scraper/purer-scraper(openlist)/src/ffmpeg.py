@@ -186,6 +186,9 @@ def _run_capture(
             pass
 
     started = time.monotonic()
+    # stdout/stderr 读取线程与主循环同时访问下面的字典；没有锁时
+    # `captured["stderr"] += raw` 与心跳读取可能看到写了一半的字节串
+    capture_lock = threading.Lock()
     captured = {
         "stdout": b"",
         "stderr": bytearray(),
@@ -197,16 +200,21 @@ def _run_capture(
 
     def fail(reason: str, message: str, retryable: bool = True) -> VideoError:
         """创建带当前运行上下文的 VideoError（finally 还会补充最终状态）。"""
+        with capture_lock:
+            stderr_bytes = bytes(captured["stderr"])
+            stdout_count = len(captured["stdout"] or b"")
         info["elapsed"] = round(time.monotonic() - started, 1)
-        info["stderr_tail"] = _stderr_tail(bytes(captured["stderr"]))
-        info["stdout_bytes"] = len(captured["stdout"] or b"")
+        info["stderr_tail"] = _stderr_tail(stderr_bytes)
+        info["stdout_bytes"] = stdout_count
         info["exit_code"] = process.poll()
         info["timeout"] = timeout
         return VideoError(reason, message, retryable, context=info)
 
     def read_stdout() -> None:
         try:
-            captured["stdout"] = process.stdout.read() or b""
+            data = process.stdout.read() or b""
+            with capture_lock:
+                captured["stdout"] = data
         except Exception:
             pass
 
@@ -214,32 +222,41 @@ def _run_capture(
         # 逐行读取：一边收集输出，一边把 -progress 的进度行转成「最近进展」
         try:
             for raw in process.stderr:
-                captured["stderr"] += raw
                 line = raw.decode("utf-8", "replace").strip()
-                if line.startswith("frame="):
-                    try:
-                        captured["frame"] = int(line.split("=", 1)[1])
-                    except ValueError:
-                        pass
-                    captured["advance_at"] = time.monotonic()
-                    if task is not None:
-                        task.feed(frame=captured["frame"])
-                elif line.startswith("out_time_us="):
-                    try:
-                        value = int(line.split("=", 1)[1]) / 1_000_000.0
-                    except ValueError:
-                        continue
-                    if value != captured["decoded"]:
-                        captured["decoded"] = value
+                frame = None
+                decoded = None
+                speed = None
+                with capture_lock:
+                    captured["stderr"] += raw
+                    if line.startswith("frame="):
+                        try:
+                            captured["frame"] = int(line.split("=", 1)[1])
+                        except ValueError:
+                            pass
                         captured["advance_at"] = time.monotonic()
-                        if task is not None:
-                            task.feed(decoded=value)
-                elif line.startswith("speed="):
-                    captured["speed"] = line.split("=", 1)[1].strip()
-                    if task is not None:
-                        task.feed(speed=captured["speed"])
-                elif line.startswith("progress="):
-                    captured["advance_at"] = time.monotonic()
+                        frame = captured["frame"]
+                    elif line.startswith("out_time_us="):
+                        try:
+                            value = int(line.split("=", 1)[1]) / 1_000_000.0
+                        except ValueError:
+                            continue
+                        if value != captured["decoded"]:
+                            captured["decoded"] = value
+                            captured["advance_at"] = time.monotonic()
+                            decoded = value
+                    elif line.startswith("speed="):
+                        captured["speed"] = line.split("=", 1)[1].strip()
+                        speed = captured["speed"]
+                    elif line.startswith("progress="):
+                        captured["advance_at"] = time.monotonic()
+                # 进度回调放在锁外：它可能比较慢，不该挡住另一个读取线程
+                if task is not None:
+                    if frame is not None:
+                        task.feed(frame=frame)
+                    elif decoded is not None:
+                        task.feed(decoded=decoded)
+                    elif speed is not None:
+                        task.feed(speed=speed)
         except Exception:
             pass
 
@@ -263,7 +280,8 @@ def _run_capture(
                 raise fail("timeout", "已取消")
             if timeout > 0 and elapsed >= timeout:
                 raise fail("timeout", timeout_message)
-            idle = now - captured["advance_at"]
+            with capture_lock:
+                idle = now - captured["advance_at"]
             if stall_timeout > 0 and idle >= stall_timeout:
                 info["idle"] = round(idle, 1)
                 if progress:
@@ -276,12 +294,16 @@ def _run_capture(
                 # ffprobe 没有进度输出，只说已用时间；ffmpeg 才能显示解码进展
                 extra = f" · 最近进展 {idle:.0f}s 前" if progress else ""
                 if progress:
-                    extra += f" · 帧 {captured['frame']}"
-                    if captured["decoded"] > 0:
-                        extra += f" · 已解码 {captured['decoded']:.1f}s"
-                    speed = captured["speed"].rstrip("x").strip()
+                    with capture_lock:
+                        frame_count = captured["frame"]
+                        decoded = captured["decoded"]
+                        speed_text = captured["speed"]
+                    extra += f" · 帧 {frame_count}"
+                    if decoded > 0:
+                        extra += f" · 已解码 {decoded:.1f}s"
+                    speed = speed_text.rstrip("x").strip()
                     if speed and speed != "N/A":
-                        extra += f" · 速度 {captured['speed']}"
+                        extra += f" · 速度 {speed_text}"
                 log(f"  {label}：已用 {elapsed:.0f}s{extra}")
     except BaseException:
         try:
@@ -306,12 +328,16 @@ def _run_capture(
             runtime.running_processes.discard(process)
         info["elapsed"] = round(time.monotonic() - started, 1)
         info["exit_code"] = process.returncode
-        info["stderr_tail"] = _stderr_tail(bytes(captured["stderr"]))
-        info["stdout_bytes"] = len(captured["stdout"] or b"")
+        with capture_lock:
+            stderr_bytes = bytes(captured["stderr"])
+            stdout_bytes = captured["stdout"] or b""
+        info["stderr_tail"] = _stderr_tail(stderr_bytes)
+        info["stdout_bytes"] = len(stdout_bytes)
 
     if runtime.cancel_event.is_set():
         raise VideoError("timeout", "已取消", context=info)
-    return process.returncode, captured["stdout"] or b"", bytes(captured["stderr"])
+    with capture_lock:
+        return process.returncode, captured["stdout"] or b"", bytes(captured["stderr"])
 
 
 def _is_unknown_option_error(stderr: bytes) -> bool:

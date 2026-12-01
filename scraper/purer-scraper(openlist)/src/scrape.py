@@ -103,6 +103,7 @@ from .urls import (
     is_under,
     mirror_folder,
     normalize_folder,
+    parent_folder,
     quote_name,
     same_location,
     split_sprite_suffix,
@@ -115,6 +116,10 @@ from .webdav import Resource, WebDav, WebDavError
 # ---------------------------------------------------------------------------
 # 刮削
 # ---------------------------------------------------------------------------
+
+# 「已有缩略图」集合同时在主线程（补图/清理判断）和雪碧图工作线程（写完后
+# 登记）里访问；加锁保证两边看到一致的结果。
+_existing_thumbnails_lock = threading.Lock()
 
 
 @dataclass
@@ -1248,7 +1253,12 @@ def scrape_one_sprite(
     # 同时写一张普通缩略图：取雪碧图最后一帧，省得用户再跑一遍缩略图模式。
     # 目标路径已有缩略图时不覆盖；失败也不影响雪碧图本身，下次运行会自动补上。
     thumb_name = cache_base_name(video.name, duration) + ".jpg"
-    if existing_thumbnails is not None and thumb_name in existing_thumbnails:
+    if existing_thumbnails is not None:
+        with _existing_thumbnails_lock:
+            already_cached = thumb_name in existing_thumbnails
+    else:
+        already_cached = False
+    if already_cached:
         log(f"  {video.name}：已有缩略图，保留不覆盖")
     else:
         thumb_url = normalize_folder(mirror_dir) + quote_name(thumb_name)
@@ -1280,7 +1290,8 @@ def scrape_one_sprite(
             )
             if existing_thumbnails is not None:
                 # 本文件夹后续判断「缩略图是否已存在」时也看得到这一张
-                existing_thumbnails.add(thumb_name)
+                with _existing_thumbnails_lock:
+                    existing_thumbnails.add(thumb_name)
         except Exception as exc:  # noqa: BLE001 - 雪碧图已经上传成功，缩略图失败下次再补
             log(f"  {video.name}：缩略图生成失败（{exc}），下次运行会从雪碧图补上")
     waited = pacer.finish()
@@ -1500,6 +1511,22 @@ def scrape(
             try:
                 entries = source_client.list(folder)
             except WebDavError as exc:
+                if exc.status == 404 and use_scan_cache:
+                    # 目录缓存里记的目录已经在源端删除：作废它的记录，并把父
+                    # 目录重新列一次（子目录的增减都发生在父目录里）。这不是
+                    # 本次运行的失败，不该计入 folders_failed。根目录不存在时
+                    # parent_folder 返回 None，照旧按失败记录。
+                    scan_cache.mark(folder, False, ())
+                    parent = parent_folder(folder, source_base)
+                    if parent is None:
+                        stats.add_failure(folder, f"列目录失败：{exc}")
+                        log(f"列目录失败 {display_url(folder)}：{exc}")
+                    else:
+                        scan_cache.mark(parent, False, ())
+                        visited.discard(_url_key(parent))
+                        stack.append(normalize_folder(parent))
+                        log(f"目录已不存在，改为重新检查 {display_url(parent)}")
+                    continue
                 stats.add_failure(folder, f"列目录失败：{exc}")
                 log(f"列目录失败 {display_url(folder)}：{exc}")
                 continue
@@ -1595,7 +1622,9 @@ def scrape(
                             if sprite_resource is not None
                             else None
                         )
-                        if thumb_name is not None and thumb_name not in cache_file_names:
+                        with _existing_thumbnails_lock:
+                            thumb_known = thumb_name is not None and thumb_name in cache_file_names
+                        if not thumb_known:
                             # 旧版雪碧图模式只写了雪碧图：等扫描完再下载雪碧图补缩略图
                             if dry_run:
                                 log(f"  待补缩略图（取雪碧图最后一帧）：{thumb_name}")
@@ -1837,7 +1866,12 @@ def scrape(
                                 store.remove(video.url)
                         else:
                             thumb_target = thumbnail_name_for_sprite(filename)
-                            if thumb_target is not None and thumb_target in cache_file_names:
+                            with _existing_thumbnails_lock:
+                                thumb_known = (
+                                    thumb_target is not None
+                                    and thumb_target in cache_file_names
+                                )
+                            if thumb_known:
                                 # 普通缩略图已经存在（这次刚写或本来就有）：
                                 # 缩略图模式留下的失败标记/本地记录都过期了
                                 stale = listing.failures.get(video.name)

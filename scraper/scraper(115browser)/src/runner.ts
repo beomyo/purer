@@ -454,9 +454,6 @@ async function extractImages(options: ExtractOptions): Promise<ExtractedImages> 
     let spriteMissing = 0
     if (wantsSprite) {
       const positions = spritePositions(duration, spriteCount)
-      // 缺太多帧说明整条视频/分片都有问题，不再生成残缺雪碧图
-      const required = Math.max(1, Math.ceil(positions.length * 2 / 3))
-      const allowedMissing = positions.length - required
       const frames = await mapLimit(
         positions,
         frameConcurrency,
@@ -472,10 +469,6 @@ async function extractImages(options: ExtractOptions): Promise<ExtractedImages> 
             spriteMissing++
             // 这一帧已经尝试过，让进度条继续前进
             reportProgress()
-            // 已经不可能达到可用帧数时立刻停手，避免整条视频卡在超时上
-            if (spriteMissing > allowedMissing) {
-              throw new Error(`雪碧图取帧失败：已缺 ${spriteMissing}/${positions.length} 帧`)
-            }
             console.warn(`[Thumb] ${videoName} ${time.toFixed(1)}s 取帧失败，跳过该帧：${messageOf(error)}`)
             return undefined
           }
@@ -483,11 +476,16 @@ async function extractImages(options: ExtractOptions): Promise<ExtractedImages> 
       )
       ensureNotCancelled(cancel)
       const usable = frames.filter((frame): frame is ImageBitmap => !!frame)
-      if (usable.length < required) {
-        throw new Error(`雪碧图取帧失败：只取到 ${usable.length}/${frames.length} 帧`)
+      // A sheet with an empty cell would show as a black tile in the App; the
+      // App never writes one either. Skip the sheet (the thumbnail is still
+      // saved) instead of uploading an incomplete one.
+      if (frames.length > 0 && usable.length === frames.length) {
+        lastSpriteFrame = usable[usable.length - 1]
+        sprite = await composeSprite(frames, grid, maxBytes)
       }
-      lastSpriteFrame = usable[usable.length - 1]
-      sprite = await composeSprite(frames, grid, maxBytes)
+      else {
+        console.warn(`[Thumb] ${videoName} 雪碧图缺 ${frames.length - usable.length}/${frames.length} 帧，跳过雪碧图`)
+      }
     }
 
     let thumb: Blob | undefined

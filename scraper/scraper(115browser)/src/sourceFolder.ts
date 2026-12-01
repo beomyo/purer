@@ -53,7 +53,7 @@ export function parseSourceFolder(
   const raw = input.trim()
   if (!raw) {
     throw new SourceFolderError(
-      '请填写要处理的 115 文件夹地址，例如 http://10.2.31.10/dav/115/要处理的文件夹',
+      '请填写要处理的 115 文件夹地址，例如 https://example.com/dav/115/要处理的文件夹',
     )
   }
 

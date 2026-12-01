@@ -91,7 +91,7 @@ src/                   实现代码
   pauses.py            连续运行休息与 5xx 递增暂停（运行保护）
   compress.py          上传前用 caesiumclt 压缩缩略图/雪碧图
   ...（urls/errors/rate/retry/settings/constants/paths/runtime）
-tools/caesiumclt/     caesiumclt.exe（上传前压缩用的命令行工具，随项目一起提供）
+tools/caesiumclt/     放置 caesiumclt.exe（上传前压缩用的命令行工具，需自行下载，见下）
 scraper_config.json    配置（首次运行后生成，含明文密码）
 scraper.log            运行日志（完整）
 scraper_success.log    成功记录（每个生成的缩略图/雪碧图一行，含文件夹与源地址）
@@ -111,8 +111,9 @@ scan_cache.json        目录扫描缓存（已完成文件夹与子目录，可
 - Python 3.8 或更高版本
 - ffmpeg 与 ffprobe（脚本会自动在 PATH、`D:\Program Files\Environment\ffmpeg\bin`
   等常见位置查找，也可以用 `--ffmpeg` / `--ffprobe` 指定）
-- caesiumclt 压缩工具：已放在 `tools/caesiumclt/caesiumclt.exe`，不需要单独安装；
-  也可以用 `--caesium` 指定路径，或加入 PATH。找不到时只是不压缩，刮削照常进行
+- caesiumclt 压缩工具：从上游发布页下载后放到 `tools/caesiumclt/caesiumclt.exe`
+  （该二进制不再提交进仓库，避免把可执行文件塞进 Git）；也可以用 `--caesium`
+  指定路径，或加入 PATH。找不到时只是不压缩，刮削照常进行
 
 ## 支持的视频格式
 
@@ -320,7 +321,7 @@ https://host/dav/cache/media/movies/00.10.00_vid.mp4~5x5.jpg
 ## 上传前压缩
 
 缩略图和雪碧图由本地 ffmpeg 以较高画质生成，上传前会再用 caesiumclt
-（`tools/caesiumclt/caesiumclt.exe`，随项目提供）压一遍，缓存文件能再小一截：
+（`tools/caesiumclt/caesiumclt.exe`，需自行下载）压一遍，缓存文件能再小一截：
 
 - 普通缩略图：抽帧/缩放后压一次再上传；雪碧图顺带写出的缩略图、从旧雪碧图补出的
   缩略图同样会压缩。

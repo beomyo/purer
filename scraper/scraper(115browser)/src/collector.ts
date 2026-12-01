@@ -31,7 +31,7 @@ export interface FolderNode {
 /** 递归扫描参数 */
 export interface WalkOptions {
   settings: ScraperSettings
-  /** 源 WebDAV 客户端（http://10.2.31.10/dav/115），为空时只用 115 API 递归 */
+  /** 源 WebDAV 客户端（sourceWebdavRoot，例如 https://example.com/dav/115），为空时只用 115 API 递归 */
   sourceClient: WebDavClient | null
   /** 起始 115 文件夹 cid（由源文件夹地址按路径解析） */
   startCid: string

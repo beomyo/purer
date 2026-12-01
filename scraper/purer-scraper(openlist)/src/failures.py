@@ -64,6 +64,16 @@ class FailedMarker:
     detail: str = ""
 
 
+def _store_key(url: str) -> str:
+    """失败记录的键：用规范化后的 URL（协议/主机/端口/解码路径），
+    避免同一条视频因为大小写主机名、百分号编码或结尾斜杠的差异被记两次。"""
+    try:
+        scheme, netloc, path = _url_key(url)
+        return f"{scheme}://{netloc}{path}"
+    except Exception:
+        return url
+
+
 class FailureStore:
     """本地失败记录：所有失败视频（含临时失败）都写入 failed_videos.json。
 
@@ -87,7 +97,9 @@ class FailureStore:
         result: dict[str, dict] = {}
         for url, item in items.items():
             if isinstance(url, str) and isinstance(item, dict):
-                result[url] = item
+                # 旧记录按原始 URL 存：迁移到规范化键，同时保留原地址供重试使用
+                item.setdefault("url", url)
+                result[_store_key(url)] = item
         return result
 
     def _save_locked(self) -> None:
@@ -119,6 +131,7 @@ class FailureStore:
         details: dict | None = None,
     ) -> None:
         item = {
+            "url": video_url,
             "name": name,
             "folder": normalize_folder(folder),
             "mirror_dir": normalize_folder(mirror_dir),
@@ -135,28 +148,29 @@ class FailureStore:
             item["size"] = details.get("size")
             item["elapsed"] = details.get("elapsed")
         with self._lock:
-            self._items[video_url] = item
+            self._items[_store_key(video_url)] = item
             self._save_locked()
 
     def remove(self, video_url: str) -> None:
         with self._lock:
-            if self._items.pop(video_url, None) is not None:
+            if self._items.pop(_store_key(video_url), None) is not None:
                 self._save_locked()
 
     def get(self, video_url: str) -> dict | None:
         with self._lock:
-            item = self._items.get(video_url)
+            item = self._items.get(_store_key(video_url))
             return dict(item) if item is not None else None
 
     def has(self, video_url: str) -> bool:
         with self._lock:
-            return video_url in self._items
+            return _store_key(video_url) in self._items
 
     def to_markers(self) -> list[FailedMarker]:
         with self._lock:
             items = list(self._items.items())
         markers: list[FailedMarker] = []
-        for video_url, item in items:
+        for canonical_url, item in items:
+            video_url = str(item.get("url") or canonical_url)
             name = item.get("name")
             folder = item.get("folder")
             mirror_dir = item.get("mirror_dir")
