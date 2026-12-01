@@ -225,15 +225,22 @@ class WebDav:
                 # 不读取响应体：服务器忽略 Range 时这里会返回 200，
                 # 立即关闭可以避免把整个视频读进内存/磁盘。
         except error.HTTPError as exc:
-            supported = exc.code == 206
             try:
                 exc.close()
             except Exception:
                 pass
+            if exc.code == 416:
+                # 服务器看懂了 Range，只是这个范围（0-0）无效
+                supported = True
+            else:
+                # 401/403/404/429/5xx 是「这次探测失败」，不是「不支持 Range」。
+                # 不能把整台主机记成不支持：一次抖动会让雪碧图模式的所有视频
+                # 都报「服务器不支持 Range」。本次按支持处理、不写缓存，
+                # 下一个视频会重新探测；真正的服务端问题由 ffmpeg 上报。
+                return True
         except Exception:
-            # 证书、连接、超时、重定向等任何失败都按「不支持 Range」处理，
-            # 后续只从开头附近取帧，避免顺序读取大文件。
-            supported = False
+            # 证书、连接、超时等探测失败同样不写缓存，本次按支持处理
+            return True
         with self._range_lock:
             self._range_cache[key] = supported
         if not supported:

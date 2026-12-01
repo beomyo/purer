@@ -50,6 +50,12 @@ _MIN_JPEG_BYTES = 800
 class AviWindowUnavailable(Exception):
     """这份 AVI 无法走 DV 快速路径（不是 AVI、不是 DV 或窗口里没找到帧）。"""
 
+    def __init__(self, message: str, *, not_avi: bool = False) -> None:
+        super().__init__(message)
+        # 扩展名是 .avi 但实际不是 AVI（常见于改成 .avi 的 MP4）：
+        # 调用方据此取消 AVI 标记，让 MP4 索引快速路径继续尝试。
+        self.not_avi = not_avi
+
 
 class AviCodecUnsupported(Exception):
     """AVI 使用了 ffmpeg 无法解码的编码。"""
@@ -155,7 +161,7 @@ def prepare_avi_info(
     with upstream.UPSTREAM_LIMIT:
         head = read_range_retry(client, url, 0, min(256 * 1024, size), timeout=20, budget=60)
     if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"AVI ":
-        raise AviWindowUnavailable("不是 AVI")
+        raise AviWindowUnavailable("不是 AVI", not_avi=True)
     stream = _video_stream(head)
     if stream is None:
         raise AviWindowUnavailable("没有视频轨")

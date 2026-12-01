@@ -348,36 +348,66 @@ def _extract_local(
     serial: bool = False,
     max_skip: float = SPRITE_INDEX_MAX_SKIP,
 ) -> list[bytes]:
-    """在本地稀疏文件上抽帧；任何一帧失败都交给调用方回退远程路径。"""
+    """在本地稀疏文件上抽帧。
+
+    某一帧取不到画面时先往前退几帧重试（95% 可能越过视频轨末帧），仍然
+    失败才抛 :class:`SpriteIndexUnavailable`，由调用方回退远程路径。
+    """
+
+    step = positions[1] - positions[0] if len(positions) > 1 else 1.0
+    frame_timeout = min(timeout, 120.0) if timeout > 0 else 120.0
 
     def grab(index: int) -> tuple[int, bytes]:
         if runtime.cancel_event.is_set():
             raise VideoError("timeout", "已取消", phase="本地抽帧")
-        probe = _ProgressProbe()
-        try:
-            jpeg = extract_frame(
-                ffmpeg,
-                local,
-                positions[index],
-                width,
-                None,
-                False,
-                timeout=min(timeout, 120.0) if timeout > 0 else 120.0,
-                seek_modes=(True,),
-                label=None,
-                stall_timeout=0.0,
-                task=probe,
-            )
-        except VideoError as exc:
-            raise SpriteIndexUnavailable(
-                f"本地抽帧第 {index + 1}/{len(positions)} 帧失败：{exc}"
-            ) from exc
-        if probe.decoded > max_skip:
-            raise SpriteIndexUnavailable(
-                f"本地抽帧第 {index + 1}/{len(positions)} 帧跳到 {probe.decoded:.1f}s"
-                " 之后，数据窗口不完整"
-            )
-        return index, jpeg
+        # 95% 这类位置可能已经越过视频轨的最后一帧。本地数据都在稀疏文件里，
+        # 往前退一/两/三帧重取的代价很小；仍然不行再交给调用方回退远程，
+        # 不要因为最后一格没画面就把整个索引快速路径作废。
+        candidates = [positions[index]]
+        for back in (1, 2, 3):
+            fallback = positions[index] - step * back
+            if fallback < positions[0] - 0.01:
+                break
+            candidates.append(fallback)
+        last_error: VideoError | None = None
+        for position in candidates:
+            for attempt in range(2):
+                probe = _ProgressProbe()
+                try:
+                    jpeg = extract_frame(
+                        ffmpeg,
+                        local,
+                        position,
+                        width,
+                        None,
+                        False,
+                        timeout=frame_timeout,
+                        seek_modes=(True,),
+                        label=None,
+                        stall_timeout=0.0,
+                        task=probe,
+                    )
+                except VideoError as exc:
+                    last_error = exc
+                    if exc.reason == "noframe":
+                        break  # 这个位置没有画面，换更早的位置
+                    # 解码线程初始化失败等偶发错误：本地重试一次再回退远程
+                    if attempt == 0 and not runtime.cancel_event.is_set():
+                        continue
+                    raise SpriteIndexUnavailable(
+                        f"本地抽帧第 {index + 1}/{len(positions)} 帧失败：{exc}"
+                    ) from exc
+                if probe.decoded > max_skip:
+                    last_error = VideoError(
+                        "noframe",
+                        f"解码位置跳到 {probe.decoded:.1f}s 之后，数据窗口不完整",
+                        phase="本地抽帧",
+                    )
+                    break
+                return index, jpeg
+        raise SpriteIndexUnavailable(
+            f"本地抽帧第 {index + 1}/{len(positions)} 帧失败：{last_error}"
+        ) from last_error
 
     frames: list[bytes | None] = [None] * len(positions)
     workers = 1 if serial else max(1, min(SPRITE_INDEX_FRAME_WORKERS, len(positions)))

@@ -325,14 +325,24 @@ def read_marker_info(client: WebDav, marker: FailedMarker) -> None:
         marker.detail = "\n".join(lines[2:]).strip()
 
 
-def read_marker_info_all(client: WebDav, markers: list[FailedMarker]) -> None:
-    """并发读取标记内容；读取失败保持为空，不影响重试。"""
+def read_marker_info_all(client: WebDav, markers: list[FailedMarker], pacer=None) -> None:
+    """并发读取标记内容；读取失败保持为空，不影响重试。
+
+    标记读取走和目录扫描同一个限速器：以前 8 路并发 GET，115 的风控对短时间内
+    的并发请求很敏感，容易把这些小文件的读取也算进去。
+    """
     if len(markers) <= 1:
         for marker in markers:
             read_marker_info(client, marker)
         return
+
+    def read_one(marker: FailedMarker) -> None:
+        if pacer is not None and not pacer.wait():
+            return
+        read_marker_info(client, marker)
+
     executor = ThreadPoolExecutor(max_workers=min(8, len(markers)))
-    futures = [executor.submit(read_marker_info, client, marker) for marker in markers]
+    futures = [executor.submit(read_one, marker) for marker in markers]
     completed = False
     try:
         for future in futures:
@@ -376,6 +386,8 @@ class RetryContext:
     sprite_index: bool = True
     sprite_window: bool = True
     unsupported_codecs: frozenset[str] | None = None
+    # 重试同样要遵守长时间运行休息 / 5xx 递增暂停（与普通刮削一致）
+    scheduler=None
 
 
 def _select_markers(markers: list[FailedMarker], raw: str) -> list[FailedMarker]:
@@ -468,12 +480,16 @@ def _retry_one(ctx: RetryContext, marker: FailedMarker) -> bool:
         log(f"  {dim('已跳过')} {marker.name}：{exc}")
         if runtime.failure_store is not None:
             runtime.failure_store.remove(marker.video_url)
+        if ctx.scheduler is not None:
+            ctx.scheduler.video_ok()
         return False
     except VideoUnsupported as exc:
         # 编码不在支持列表：主动跳过，不是失败
         log(f"  {dim('已跳过')} {marker.name}：{exc}")
         if runtime.failure_store is not None:
             runtime.failure_store.remove(marker.video_url)
+        if ctx.scheduler is not None:
+            ctx.scheduler.video_ok()
         return False
     except Exception as exc:  # noqa: BLE001
         reason = exc.reason if isinstance(exc, VideoError) else "unknown"
@@ -507,6 +523,8 @@ def _retry_one(ctx: RetryContext, marker: FailedMarker) -> bool:
                 f" · 已写入失败清单，下次运行跳过 · 用时 {elapsed:.1f}s"
             )
             log_failure_details(details)
+            if reason == "server" and ctx.scheduler is not None:
+                ctx.scheduler.server_error(started)
             return False
         if runtime.failure_store is not None:
             runtime.failure_store.record(
@@ -559,6 +577,8 @@ def _retry_one(ctx: RetryContext, marker: FailedMarker) -> bool:
             f" · 用时 {elapsed:.1f}s · {display_url(marker.folder)} · {marker.video_url}"
         )
         log_failure_details(details)
+        if reason == "server" and ctx.scheduler is not None:
+            ctx.scheduler.server_error(started)
         return False
 
     # 成功后才删除旧标记和本地失败记录；雪碧图不动缩略图的 App 失败标记
@@ -570,6 +590,8 @@ def _retry_one(ctx: RetryContext, marker: FailedMarker) -> bool:
         except WebDavError as exc:
             if exc.status != 404:
                 log(f"  删除失败标记失败 {old_name}：{exc}")
+    if ctx.scheduler is not None:
+        ctx.scheduler.video_ok()
     suffix = "" if duration is None else f" · {duration:.0f}s"
     elapsed = time.monotonic() - started
     log(f"  {green('✓')} {filename}{suffix} · 用时 {elapsed:.1f}s")
@@ -585,6 +607,7 @@ def interactive_retry(
     markers: list[FailedMarker],
     limit: int | None = None,
     list_only: bool = False,
+    pacer=None,
 ) -> None:
     """列出失败标记，按序号单独重试，或删除不想再尝试的标记。
 
@@ -615,14 +638,14 @@ def interactive_retry(
 
     if list_only:
         shown = markers[:limit] if limit is not None else markers
-        read_marker_info_all(ctx.cache_client, shown)
+        read_marker_info_all(ctx.cache_client, shown, pacer=pacer)
         print_markers(shown)
         if limit is not None and len(markers) > len(shown):
             print(dim(f"  共 {len(markers)} 个失败记录，按 --limit 只显示前 {len(shown)} 个。"))
         print(dim("  dry-run：只列出失败记录，未重试、未上传。"))
         return
 
-    read_marker_info_all(ctx.cache_client, markers)
+    read_marker_info_all(ctx.cache_client, markers, pacer=pacer)
     one_pass = not sys.stdin.isatty()
     attempted = 0
 
@@ -692,6 +715,8 @@ def interactive_retry(
         still_failed: list[FailedMarker] = []
         succeeded = 0
         for marker in selected:
+            if ctx.scheduler is not None:
+                ctx.scheduler.rest_if_due()
             retry_started = time.monotonic()
             if _retry_one(ctx, marker):
                 succeeded += 1

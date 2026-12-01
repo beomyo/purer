@@ -66,6 +66,7 @@ from .failures import (
 )
 from .ffmpeg import find_tool
 from .paths import DEFAULT_CONFIG, DEFAULT_FAILED, DEFAULT_LOG, DEFAULT_SCAN_CACHE
+from .pauses import RestScheduler
 from .rate import RateLimiter, ScanPacer
 from .scancache import ScanCache, scan_signature
 from .scrape import scrape
@@ -613,12 +614,15 @@ def main(argv: list[str] | None = None) -> int:
             sprite_index=sprite_index,
             sprite_window=sprite_window,
             unsupported_codecs=unsupported_codecs,
+            scheduler=RestScheduler(
+                run_minutes, rest_minutes, server_pause_minutes, server_pause_factor
+            ),
         )
         if args.dry_run:
-            interactive_retry(ctx, markers, limit=args.limit, list_only=True)
+            interactive_retry(ctx, markers, limit=args.limit, list_only=True, pacer=scan_pacer)
             runtime.run_summary = f"列出 {len(markers)} 个失败记录（dry-run）"
             return 0
-        interactive_retry(ctx, markers, limit=args.limit)
+        interactive_retry(ctx, markers, limit=args.limit, pacer=scan_pacer)
         runtime.run_summary = f"失败记录 {len(markers)} 个 · 重试结束"
         return 0
 
@@ -940,8 +944,15 @@ def main(argv: list[str] | None = None) -> int:
                     sprite_index=sprite_index,
                     sprite_window=sprite_window,
                     unsupported_codecs=unsupported_codecs,
+                    scheduler=RestScheduler(
+                        run_minutes, rest_minutes, server_pause_minutes, server_pause_factor
+                    ),
                 )
-                interactive_retry(ctx, collect_all_failures(cache_client, cache_folder, source_base, pacer=scan_pacer))
+                interactive_retry(
+                    ctx,
+                    collect_all_failures(cache_client, cache_folder, source_base, pacer=scan_pacer),
+                    pacer=scan_pacer,
+                )
     if runtime.log_path:
         print(f"日志：{runtime.log_path}")
         print(f"      成功：{runtime.success_log_path}")

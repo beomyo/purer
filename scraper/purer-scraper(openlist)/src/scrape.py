@@ -508,9 +508,10 @@ def scrape_one(
                     detail = f"抽帧失败（{exc}）；开头重试失败（{retry_exc}）"
                     if probe_error is not None:
                         detail = f"读取视频时长失败（{probe_error}）；" + detail
-                    # 尽量沿用第一次失败的临时原因，避免因服务器抖动写出永久失败标记
+                    # 目标位置没有画面时，开头兜底也失败才判断为永久失败；
+                    # 如果兜底是网络/服务器错误，保留那个临时原因，避免误写永久标记。
                     reason = exc.reason
-                    if reason == "unknown":
+                    if reason in ("unknown", "noframe"):
                         reason = retry_exc.reason
                     context = dict(retry_exc.context)
                     context["first_attempt"] = {
@@ -857,8 +858,12 @@ def scrape_one_sprite(
     thumb_width: int | None = None,
     existing_thumbnails: set[str] | None = None,
     task: TaskProgress | None = None,
+    pending_thumb: list[str] | None = None,
 ) -> tuple[str, float | None]:
     """生成雪碧图并上传，返回缓存文件名与时长。
+
+    pending_thumb 不为空时，如果随附的普通缩略图上传失败，会把文件名记进去；
+    调用方据此不把该文件夹记为「已完成」，下次运行会从雪碧图补缩略图。
 
     与普通缩略图唯一的区别是取帧次数：在视频 10%–95% 区间内均匀取 cols*rows 个
     时间点（含两端）。优先走 MP4 索引快速路径：只读一次 moov，按样本表只取每帧
@@ -950,8 +955,13 @@ def scrape_one_sprite(
             )
         except AviCodecUnsupported as exc:
             avi_codec_error = exc
-        except AviWindowUnavailable:
+        except AviWindowUnavailable as exc:
             avi_info = None
+            if getattr(exc, "not_avi", False):
+                # 扩展名是 .avi，但文件头不是 AVI（多半是改名的 MP4）：
+                # 取消 AVI 标记，让下面的 MP4 索引快速路径继续尝试。
+                avi = False
+                log(f"  {video.name}：扩展名是 .avi，但封装不是 AVI，改用普通方式取帧")
         except VideoError as exc:
             if runtime.cancel_event.is_set() or is_upstream_block(exc):
                 raise
@@ -1021,6 +1031,10 @@ def scrape_one_sprite(
             duration = header_value
             if duration:
                 durations.put(video.url, video.size, duration)
+        else:
+            # 关闭快速路径时才会走到这里：.avi 实际不是 AVI，后面不要再加 AVI 参数
+            avi = False
+            log(f"  {video.name}：扩展名是 .avi，但封装不是 AVI，改用普通方式取帧")
     if duration is None:
         if task is not None:
             task.set_phase("读时长")
@@ -1328,6 +1342,8 @@ def scrape_one_sprite(
                 with _existing_thumbnails_lock:
                     existing_thumbnails.add(thumb_name)
         except Exception as exc:  # noqa: BLE001 - 雪碧图已经上传成功，缩略图失败下次再补
+            if pending_thumb is not None:
+                pending_thumb.append(thumb_name)
             log(f"  {video.name}：缩略图生成失败（{exc}），下次运行会从雪碧图补上")
     waited = pacer.finish()
     if waited > 0.5:
@@ -1438,6 +1454,22 @@ def scrape(
             return
         scan_cache.mark(folder_url, done, dirs)
 
+    def list_source(folder_url: str) -> list[Resource]:
+        """列源目录；5xx/网络类临时错误按扫描节奏再试一次。
+
+        缓存镜像目录已有重试（cache_listing_with_retry），源目录没有的话，
+        一次 115 抖动就会让整个文件夹本轮被跳过、所有视频都处理不到。
+        """
+        try:
+            return source_client.list(folder_url)
+        except WebDavError as exc:
+            if exc.status in (401, 403, 404) or runtime.cancel_event.is_set():
+                raise
+            if not scan_pacer.wait():
+                raise
+            time.sleep(1.0)
+            return source_client.list(folder_url)
+
     def scan() -> Stats:
         store = runtime.failure_store
         stack = [source_folder]
@@ -1451,6 +1483,7 @@ def scrape(
         # 避免补图（每个都要先下载一次雪碧图）把视频处理的启动拖慢。
         backfills: list[tuple[str, Resource, Resource | None, str, str]] = []
         cache_auth_failed = False
+        source_auth_failed = False
 
         log(f"开始刮削：{display_url(source_folder)}")
         log(f"缓存根目录：{display_url(cache_root)}")
@@ -1544,8 +1577,15 @@ def scrape(
             if not scan_pacer.wait():
                 break
             try:
-                entries = source_client.list(folder)
+                entries = list_source(folder)
             except WebDavError as exc:
+                if exc.status in (401, 403):
+                    # 和缓存目录一样：认证/权限失败时继续列其余文件夹只会
+                    # 把更多 401/403 请求打到已经被拦截的账号上，直接停止本轮。
+                    log(f"源 WebDAV 认证/权限失败，停止本次刮削：{exc}")
+                    runtime.run_summary = "源 WebDAV 认证失败，已停止"
+                    source_auth_failed = True
+                    break
                 if exc.status == 404 and use_scan_cache:
                     # 目录缓存里记的目录已经在源端删除：作废它的记录，并把父
                     # 目录重新列一次（子目录的增减都发生在父目录里）。这不是
@@ -1728,11 +1768,15 @@ def scrape(
                     item = store.get(video.url)
                     stored = item is not None and str(item.get("mode") or "thumb") == "thumb"
                 if video.name in listing.frames:
-                    # 已有缩略图：顺带清掉可能残留的失败标记和本地失败记录
+                    # 已有缩略图：顺带清掉可能残留的失败标记和本地失败记录。
+                    # dry-run 只报告，不删除任何东西。
                     if stale is not None:
-                        delete_marker(cache_client, stale)
-                        log(f"  已有{existing_label}，清除过期失败标记 {stale.name}")
-                    if store is not None:
+                        if dry_run:
+                            log(f"  已有{existing_label}，待清除过期失败标记 {stale.name}")
+                        else:
+                            delete_marker(cache_client, stale)
+                            log(f"  已有{existing_label}，清除过期失败标记 {stale.name}")
+                    if store is not None and not dry_run:
                         store.remove(video.url)
                     skipped_here += 1
                     continue
@@ -1830,6 +1874,7 @@ def scrape(
                         thumb_width=width,
                         existing_thumbnails=cache_file_names,
                         task=task,
+                        pending_thumb=pending_thumbs,
                     )
                 return scrape_one(
                     video,
@@ -1857,6 +1902,9 @@ def scrape(
 
             done_count = 0
             folder_failed = False
+            # 雪碧图成功、随附缩略图失败的视频：本文件夹不能记为已完成，
+            # 否则下次会直接跳过，永远没人来补这张缩略图。
+            pending_thumbs: list[str] = []
             executor = ThreadPoolExecutor(max_workers=max(1, jobs))
             futures: dict = {}
             completed = False
@@ -2138,10 +2186,16 @@ def scrape(
 
             # 只有整夹都检查/处理完、没有失败、没有被 --limit 截断、没有待补缩略图，
             # 才记成「已完成」；否则下次运行要重新检查（雪碧图失败下次会重试）。
+            if pending_thumbs:
+                log(
+                    f"  {len(pending_thumbs)} 个缩略图没有上传成功，"
+                    "下次运行会从雪碧图补上（本文件夹暂不记为已完成）。"
+                )
             folder_done = (
                 done_count >= len(todo)
                 and not folder_failed
                 and failed_here == 0
+                and not pending_thumbs
                 and not todo_truncated
                 and queued_backfills == 0
                 and not runtime.cancel_event.is_set()
@@ -2155,7 +2209,12 @@ def scrape(
 
         # 所有文件夹都扫完、视频也都处理完之后，再补「有雪碧图、没普通缩略图」的
         # 旧缓存：下载雪碧图（≤1MB，走限速）裁右下角一格上传，不重新读视频。
-        if backfills and not cache_auth_failed and not runtime.cancel_event.is_set():
+        if (
+            backfills
+            and not cache_auth_failed
+            and not source_auth_failed
+            and not runtime.cancel_event.is_set()
+        ):
             log(
                 f"补缩略图：{len(backfills)} 个雪碧图缺少普通缩略图"
                 "（下载雪碧图取最后一帧，不重新读视频）"
