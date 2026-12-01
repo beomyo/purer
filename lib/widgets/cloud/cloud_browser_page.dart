@@ -1445,16 +1445,6 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     });
   }
 
-  void _startFolderSelectionMode(CloudResource folder) {
-    setState(() {
-      _selectionMode = true;
-      _selectedEntries.clear();
-      _selectedFolders
-        ..clear()
-        ..add(folder);
-    });
-  }
-
   void _exitSelectionMode() {
     setState(() {
       _selectionMode = false;
@@ -2838,7 +2828,11 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       leading: _selectionMode
           // a folder takes part in selection exactly like a picture; the row
           // itself toggles too, so the whole width is a target
-          ? Checkbox(value: selected, onChanged: (_) => _toggleSelectFolder(folder))
+          // drawing only: the row's onTap toggles, so a tap on the checkbox
+          // cannot toggle twice (once here, once by the tile)
+          ? IgnorePointer(
+              child: Checkbox(value: selected, onChanged: (_) {}),
+            )
           : SizedBox(
               width: 56,
               child: Column(
