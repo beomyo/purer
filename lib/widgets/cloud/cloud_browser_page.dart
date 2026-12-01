@@ -152,6 +152,9 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   // Batch selection state
   bool _selectionMode = false;
   final Set<PurerEntry> _selectedEntries = {};
+  // folders take part in selection too: a whole subtree can be deleted in one
+  // action instead of opening the folder or using its long-press menu
+  final Set<CloudResource> _selectedFolders = {};
   // background cache cleanup of deleted entries, chained so several batches
   // do not hit the cache server at the same time
   Future<void> _cacheCleanup = Future<void>.value();
@@ -1435,9 +1438,20 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     setState(() {
       _selectionMode = true;
       _selectedEntries.clear();
+      _selectedFolders.clear();
       if (initialEntry != null) {
         _selectedEntries.add(initialEntry);
       }
+    });
+  }
+
+  void _startFolderSelectionMode(CloudResource folder) {
+    setState(() {
+      _selectionMode = true;
+      _selectedEntries.clear();
+      _selectedFolders
+        ..clear()
+        ..add(folder);
     });
   }
 
@@ -1445,15 +1459,19 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     setState(() {
       _selectionMode = false;
       _selectedEntries.clear();
+      _selectedFolders.clear();
     });
   }
 
   // called while navigating: the surrounding setState renders it
   void _clearSelection() {
-    if (!_selectionMode && _selectedEntries.isEmpty) return;
+    if (!_selectionMode && _selectedEntries.isEmpty && _selectedFolders.isEmpty) return;
     _selectionMode = false;
     _selectedEntries.clear();
+    _selectedFolders.clear();
   }
+
+  int get _selectionCount => _selectedEntries.length + _selectedFolders.length;
 
   void _toggleSelectEntry(PurerEntry entry) {
     setState(() {
@@ -1465,18 +1483,40 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     });
   }
 
+  void _toggleSelectFolder(CloudResource folder) {
+    setState(() {
+      if (_selectedFolders.contains(folder)) {
+        _selectedFolders.remove(folder);
+      } else {
+        _selectedFolders.add(folder);
+      }
+    });
+  }
+
   // entries actually shown with the current media filter: select-all must not
   // reach files hidden by the filter, which would otherwise be deleted unseen
   List<PurerEntry> get _visibleMedia => _sortedMediaFor(_media.value, settings.cloudMediaFilter, settings.cloudSort);
 
+  // folders currently on screen: the same order and "hide completed" filter the
+  // grid/list uses, so select-all never reaches a hidden row
+  List<CloudResource> get _visibleFolders {
+    final sorted = _sortedFoldersFor(_folders.value, descending: settings.cloudSort == 'nameDesc');
+    if (!settings.cloudHideCompletedFolders) return sorted;
+    return sorted.where((folder) => !settings.cloudFolderProgressComplete(folder.url)).toList();
+  }
+
   void _toggleSelectAll() {
     final visible = _visibleMedia;
-    if (visible.isEmpty) return;
+    final folders = _visibleFolders;
+    if (visible.isEmpty && folders.isEmpty) return;
     setState(() {
-      if (visible.every(_selectedEntries.contains)) {
+      final all = (visible.isEmpty || visible.every(_selectedEntries.contains)) && (folders.isEmpty || folders.every(_selectedFolders.contains));
+      if (all) {
         _selectedEntries.clear();
+        _selectedFolders.clear();
       } else {
         _selectedEntries.addAll(visible);
+        _selectedFolders.addAll(folders);
       }
     });
   }
@@ -1494,7 +1534,10 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   // copies one absolute URL per line, ready to paste into a browser or another
   // app. The URLs are the storage URLs, without embedded credentials.
   Future<void> _copySelectedLinks() async {
-    final links = _selectedEntries.map((entry) => entry.uri).toList();
+    final links = [
+      ..._selectedEntries.map((entry) => entry.uri),
+      ..._selectedFolders.map((folder) => folder.url),
+    ];
     if (links.isEmpty) return;
     await Clipboard.setData(ClipboardData(text: links.join('\n')));
     if (!mounted) return;
@@ -1502,7 +1545,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   }
 
   Future<void> _deleteSelectedEntries() async {
-    final count = _selectedEntries.length;
+    final count = _selectionCount;
     if (count == 0 || !mounted) return;
 
     final confirmed = await _confirm(
@@ -1515,12 +1558,14 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     if (client == null) return;
 
     final entriesToDelete = List.of(_selectedEntries);
-    final total = entriesToDelete.length;
-    final outcome = await _runTaskDialog<(List<PurerEntry>, int)>(
+    final foldersToDelete = List.of(_selectedFolders);
+    final total = entriesToDelete.length + foldersToDelete.length;
+    final outcome = await _runTaskDialog<(List<PurerEntry>, List<CloudResource>, int)>(
       title: context.l10n.entryActionDelete,
       total: total,
       task: (progress, cancelled) async {
         final deleted = <PurerEntry>[];
+        final deletedFolders = <CloudResource>[];
         var failed = 0;
         for (final entry in entriesToDelete) {
           if (cancelled.value) break;
@@ -1533,23 +1578,39 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
           }
           progress.value = (progress.value.$1 + 1, total);
         }
-        return (deleted, failed);
+        // WebDAV DELETE on a collection removes the folder and everything in it
+        for (final folder in foldersToDelete) {
+          if (cancelled.value) break;
+          try {
+            await client.delete(folder.url);
+            deletedFolders.add(folder);
+          } catch (error) {
+            failed++;
+            purerLog.warn(PurerLogCategory.network, '删除文件夹失败 ${PurerLog.redactUrl(folder.url)} error=$error');
+          }
+          progress.value = (progress.value.$1 + 1, total);
+        }
+        return (deleted, deletedFolders, failed);
       },
     );
-    final (deleted, failed) = outcome.result;
+    final (deleted, deletedFolders, failed) = outcome.result;
     final wasCancelled = outcome.cancelled;
     if (!mounted) return;
     _exitSelectionMode();
-    if (deleted.isNotEmpty) {
-      _removeMultipleMedia(deleted);
+    _removeMultipleMedia(deleted);
+    _removeMultipleFolders(deletedFolders);
+    if (deleted.isNotEmpty || deletedFolders.isNotEmpty) {
       // the shared-cache cleanup needs one listing per folder and many DELETEs:
       // keep it off the delete loop (and off the dialog)
       _cacheCleanup = _cacheCleanup
           .then((_) async {
-            await evictCloudThumbnails(deleted);
+            if (deleted.isNotEmpty) await evictCloudThumbnails(deleted);
             for (final entry in deleted) {
               if (entry.isImage) settings.forgetCloudImage(entry.uri);
               if (entry.isVideo) settings.setCloudVideoProgress(entry.uri, 0, 0);
+            }
+            for (final folder in deletedFolders) {
+              await cloudMediaCache.removeFolder(folder.url);
             }
           })
           .catchError((Object error) {
@@ -1557,7 +1618,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
           });
     }
     _showMessage(
-      wasCancelled ? context.l10n.cloudTaskCancelled(outcome.done, total) : context.l10n.cloudDeleteDone(deleted.length, failed),
+      wasCancelled ? context.l10n.cloudTaskCancelled(outcome.done, total) : context.l10n.cloudDeleteDone(deleted.length + deletedFolders.length, failed),
     );
   }
 
@@ -2032,6 +2093,34 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       if (!mounted) return;
       _showMessage('${context.l10n.cloudDeleteFailed}: ${cloudErrorText(error)}', type: FeedbackType.warn);
     }
+  }
+
+  // same local/settings cleanup as `_removeFolder`, for a bulk deletion
+  void _removeMultipleFolders(Iterable<CloudResource> folders) {
+    if (!mounted) return;
+    final list = folders.toList();
+    if (list.isEmpty) return;
+    final urls = list.map((folder) => folder.url).toSet();
+    final url = _currentUrl;
+    final remaining = _folders.value.where((folder) => !urls.contains(folder.url)).toList();
+    final media = _media.value;
+    _folders.value = remaining;
+    _rememberSnapshot(url, _FolderSnapshot(remaining, media));
+    settings.recordCloudFolder(
+      url,
+      imageCount: media.where((e) => e.isImage).length,
+      folderCount: remaining.length,
+    );
+    for (final folder in list) {
+      settings.forgetCloudFolder(folder.url);
+      final removedSnapshot = _folderSnapshots.remove(folder.url);
+      if (removedSnapshot != null) {
+        _snapshotEntryCount -= removedSnapshot.folders.length + removedSnapshot.media.length;
+        _forgetSnapshotKeys(removedSnapshot);
+      }
+      _folderLists.remove(folder.url);
+    }
+    setState(() {});
   }
 
   void _removeFolder(CloudResource folder) {
@@ -2562,27 +2651,31 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
 
   List<Widget> _buildSelectionActions(BuildContext context) {
     final visible = _visibleMedia;
-    final allVisibleSelected = visible.isNotEmpty && visible.every(_selectedEntries.contains);
+    final folders = _visibleFolders;
+    final allVisibleSelected = (visible.isEmpty || visible.every(_selectedEntries.contains)) && (folders.isEmpty || folders.every(_selectedFolders.contains)) && (visible.isNotEmpty || folders.isNotEmpty);
+    // moving/renaming a folder involves its mirror subtree as well: those
+    // actions stay limited to files, deletion handles both
+    final filesOnly = _selectedFolders.isEmpty;
     return [
       IconButton(
         tooltip: context.l10n.menuActionSelectAll,
         icon: Icon(allVisibleSelected ? Icons.deselect : Icons.select_all),
-        onPressed: visible.isEmpty ? null : _toggleSelectAll,
+        onPressed: visible.isEmpty && folders.isEmpty ? null : _toggleSelectAll,
       ),
       IconButton(
         tooltip: context.l10n.entryActionMove,
         icon: const Icon(Icons.drive_file_move_outline),
-        onPressed: _selectedEntries.isEmpty ? null : _moveSelectedEntries,
+        onPressed: filesOnly && _selectedEntries.isNotEmpty ? _moveSelectedEntries : null,
       ),
       IconButton(
         tooltip: context.l10n.entryActionRename,
         icon: const Icon(Icons.drive_file_rename_outline),
-        onPressed: _selectedEntries.length == 1 ? _renameSelectedEntry : null,
+        onPressed: filesOnly && _selectedEntries.length == 1 ? _renameSelectedEntry : null,
       ),
       IconButton(
         tooltip: context.l10n.entryActionDelete,
         icon: const Icon(Icons.delete_outline),
-        onPressed: _selectedEntries.isEmpty ? null : _deleteSelectedEntries,
+        onPressed: _selectionCount == 0 ? null : _deleteSelectedEntries,
       ),
       PopupMenuButton<String>(
         tooltip: context.l10n.cloudMoreActions,
@@ -2603,7 +2696,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
           ),
           PopupMenuItem(
             value: 'copy',
-            enabled: _selectedEntries.isNotEmpty,
+            enabled: _selectionCount > 0,
             child: Text(context.l10n.cloudCopySelectedLinks),
           ),
         ],
@@ -2638,7 +2731,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       // drawer in this app: no leading button, no title while browsing
       leading: leadingActions.isEmpty ? null : Row(mainAxisSize: MainAxisSize.min, children: leadingActions),
       leadingWidth: leadingActions.isEmpty ? null : (_selectionMode ? kToolbarHeight : leadingActions.length * _appBarActionWidth),
-      title: _selectionMode ? Text(context.l10n.cloudSelectedCount(_selectedEntries.length)) : null,
+      title: _selectionMode ? Text(context.l10n.cloudSelectedCount(_selectionCount)) : null,
       actions: actions,
       bottom: PreferredSize(
         preferredSize: const Size.fromHeight(CloudBrowserPage.addressBarHeight),
@@ -2660,7 +2753,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       automaticallyImplyLeading: false,
       leading: leadingActions.isEmpty ? null : Row(mainAxisSize: MainAxisSize.min, children: leadingActions),
       leadingWidth: leadingActions.isEmpty ? null : (_selectionMode ? kToolbarHeight : leadingActions.length * _appBarActionWidth),
-      title: _selectionMode ? Text(context.l10n.cloudSelectedCount(_selectedEntries.length)) : null,
+      title: _selectionMode ? Text(context.l10n.cloudSelectedCount(_selectionCount)) : null,
       actions: actions,
       bottom: PreferredSize(
         preferredSize: const Size.fromHeight(CloudBrowserPage.addressBarHeight),
@@ -2738,30 +2831,36 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     // "loaded/total" for an image folder, "opened/total" for a folder of
     // folders; one level deep, nothing is counted recursively
     final progress = settings.cloudFolderProgressText(folder.url);
+    final selected = _selectedFolders.contains(folder);
     final tile = ListTile(
       minLeadingWidth: 56,
-      leading: SizedBox(
-        width: 56,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(AIcons.folder, color: color),
-            if (progress != null)
-              FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Text(
-                  progress,
-                  maxLines: 1,
-                  style: TextStyle(fontSize: 10, height: 1.1, color: color ?? hintColor),
-                ),
+      selected: _selectionMode && selected,
+      leading: _selectionMode
+          // a folder takes part in selection exactly like a picture; the row
+          // itself toggles too, so the whole width is a target
+          ? Checkbox(value: selected, onChanged: (_) => _toggleSelectFolder(folder))
+          : SizedBox(
+              width: 56,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(AIcons.folder, color: color),
+                  if (progress != null)
+                    FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        progress,
+                        maxLines: 1,
+                        style: TextStyle(fontSize: 10, height: 1.1, color: color ?? hintColor),
+                      ),
+                    ),
+                ],
               ),
-          ],
-        ),
-      ),
+            ),
       title: Text(folder.name, style: TextStyle(color: color)),
-      onTap: () => _openFolder(folder),
-      onLongPress: () => _showFolderActions(folder),
+      onTap: _selectionMode ? () => _toggleSelectFolder(folder) : () => _openFolder(folder),
+      onLongPress: _selectionMode ? () => _toggleSelectFolder(folder) : () => _showFolderActions(folder),
     );
     if (!showDivider) return tile;
     // a hairline between folders, aligned under the names: enough to tell the
