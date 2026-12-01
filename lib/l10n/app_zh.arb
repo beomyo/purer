@@ -63,12 +63,7 @@
   "cloudVideoSoftwareFallback": "硬件解码未能启动，已改用软件解码重试",
   "webdavOrientationPortrait": "竖屏",
   "webdavOrientationLandscape": "横屏",
-  "webdavJumpToPath": "跳转到路径",
-  "webdavPathHint": "文件夹路径，例如 folder/subfolder",
-  "webdavActionGo": "跳转",
   "cloudContinueBrowsing": "继续浏览",
-  "cloudServicesRoot": "云服务",
-  "cloudResumeNameHidden": "文件夹名已隐藏",
   "cloudResumeToggleName": "显示/隐藏上次浏览的文件夹名",
   "cloudAddService": "添加服务",
   "cloudAddWebDav": "添加 WebDAV",
@@ -76,7 +71,6 @@
   "cloudEmptyServers": "未配置任何服务",
   "cloudServerAddress": "服务器地址",
   "cloudTypeWebDav": "WebDAV",
-  "cloudTypeWebDavHint": "WebDAV 服务器，如 AList、Nextcloud",
   "cloudSort": "排序",
   "cloudVideoBrowserTitle": "播放其他视频",
   "cloudDefaultViews": "默认视图",
@@ -100,7 +94,6 @@
   "cloudViewerAutoPageFlip": "自动翻页",
   "cloudViewerAutoPageFlipInterval": "翻页间隔",
   "cloudViewerAutoPageFlipDistance": "翻动距离",
-  "cloudViewerCustom": "自定义",
   "cloudViewerCustomSpeedTitle": "自定义滑动倍率",
   "cloudViewerCustomIntervalTitle": "自定义翻页间隔（秒）",
   "cloudViewerCustomDistanceTitle": "自定义翻动距离（屏幕宽度的百分比）",
@@ -210,7 +203,6 @@
   "cloudRenameInvalid": "名称不能为空，也不能包含 / 或 \\",
   "cloudRenameFailed": "重命名失败",
   "cloudRenameDone": "已重命名",
-  "cloudJumpOutsideServer": "只能跳转到当前服务内的地址",
   "cloudProgressImported": "已导入 {count} 个文件夹的进度",
   "cloudSortNameAsc": "名称升序（A→Z）",
   "cloudSortNameDesc": "名称降序（Z→A）",
@@ -232,7 +224,6 @@
   "cloudFolderPickerServer": "服务",
   "cloudFolderPickerLoadError": "无法列出文件夹",
   "cloudFolderPickerEmpty": "没有子文件夹",
-  "cloudFolderPickerNoWebDav": "请先添加 WebDAV 服务",
   "cloudFolderPickerNoServers": "请先添加云服务",
   "cloudScrapeDescription": "递归扫描所选文件夹及其子文件夹，在后台提前生成视频缩略图；缩略图已存在的视频直接跳过，不再读取。无法解码等失败的视频会记录在缓存文件夹中，下次刮削直接跳过，可在列表中单独重试。长按某一项可复制完整详情。",
   "cloudScrapeLastTarget": "上次目标：{target}",
@@ -311,7 +302,6 @@
     }
   },
   "cloudRegenerateNone": "没有选中的视频",
-  "cloudSpriteAction": "雪碧图",
   "cloudSpriteLoadNow": "立即加载本文件夹雪碧图",
   "cloudSpriteNotFound": "没有找到可用的雪碧图，缩略图保持不变",
   "cloudSpriteDone": "雪碧图动画：已启用 {generated} 个，无雪碧图 {skipped} 个，失败 {failed} 个",
@@ -352,7 +342,6 @@
   "cloudLogCopy": "复制日志",
   "cloudLogCopied": "日志已复制到剪贴板",
   "cloudLogEmpty": "暂无日志",
-  "cloudLogCount": "{count} 条记录",
   "cloudLogCountSessions": "本次 {current} 条 · 上次 {previous} 条",
   "@cloudLogCountSessions": {
     "placeholders": {
@@ -368,7 +357,6 @@
   "cloudLogCurrentSession": "本次启动",
   "cloudLogCategoryAll": "全部类别",
   "cloudLogSave": "保存完整日志",
-  "cloudLogSaveDescription": "导出上次启动与本次启动的完整日志，可选择保存位置",
   "cloudLogSaved": "日志已导出",
   "cloudTrafficTitle": "实时流量",
   "cloudTrafficActive": "正在传输 {count} 项",
@@ -448,7 +436,6 @@
   "cloudThumbnailDiskCache": "缓存缩略图副本",
   "cloudThumbnailDiskCacheDescription": "把看过的图片保存为小尺寸副本，再次打开文件夹时直接本地显示，节省流量",
   "cloudClearCacheConfirmation": "确定清理本地缓存？下载的原图、视频帧和雪碧图都需要重新下载。",
-  "cloudPreparingShare": "正在准备分享…",
   "cloudTaskCancelled": "已取消，已处理 {done} / {total} 项",
   "@cloudTaskCancelled": {
     "placeholders": {
@@ -501,7 +488,6 @@
     }
   },
   "cloudTrafficUnknownSize": "大小未知",
-  "cloudTrafficWaiting": "大小未知，可能正在等待服务器响应",
   "cloudServerAddressInvalid": "请输入以 http:// 或 https:// 开头的完整地址",
   "cloudShowPassword": "显示密码",
   "cloudHidePassword": "隐藏密码"

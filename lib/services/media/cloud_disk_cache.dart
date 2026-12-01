@@ -24,6 +24,11 @@ class CloudDiskCache {
   static const int _fnvPrime = 0x100000001b3;
 
   Directory? _dir;
+  // tests point the cache at a temporary directory instead of the app cache
+  final Directory? _directoryOverride;
+
+  new({Directory? directory}) : _directoryOverride = directory;
+
   // rough total of the cached files, so a write does not have to list and stat
   // the whole directory (which used to happen once per downloaded image).
   // Null while the initial scan is still running; writes made during the scan
@@ -51,8 +56,8 @@ class CloudDiskCache {
   Future<Directory> _cacheDir() async {
     final existing = _dir;
     if (existing != null) return existing;
-    final root = await storageService.getExternalCacheDirectory();
-    final dir = Directory('$root/cloud');
+    final override = _directoryOverride;
+    final dir = override ?? Directory('${await storageService.getExternalCacheDirectory()}/cloud');
     if (!await dir.exists()) {
       await dir.create(recursive: true);
     }

@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:purer/model/settings/modules/cloud.dart';
 import 'package:purer/model/settings/settings.dart';
@@ -400,6 +399,17 @@ class CloudMediaCache {
     }
     return {...stripped, ...exact};
   }
+
+  // Exposed for the name-matching tests: these rules must stay identical to
+  // the scrapers' (`scraper/...`), which write the files being read here.
+  @visibleForTesting
+  static Map<String, CloudCachedFrame> indexFramesForTest(List<CloudResource> resources) => _indexResources(resources);
+
+  @visibleForTesting
+  static Map<String, CloudFailedVideo> indexFailuresForTest(List<CloudResource> resources) => _failureResources(resources);
+
+  @visibleForTesting
+  static Map<String, CloudSprite> indexSpritesForTest(List<CloudResource> resources) => _spriteResources(resources);
 
   // ---- frames ----
 

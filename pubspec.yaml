@@ -50,7 +50,6 @@ dependencies:
   http:
   image:
   intl:
-  latlong2:
   leak_tracker:
   material_color_utilities:
   material_symbols_icons:
