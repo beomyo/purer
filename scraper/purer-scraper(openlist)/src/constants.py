@@ -172,7 +172,7 @@ PROPFIND_BODY = (
 )
 
 # 与 cloud_mime.dart 的 cloudMimeForName 保持一致
-# .m3u8（HLS 播放列表）是脚本额外支持的格式，App 端没有对应项
+# .m3u8（HLS 播放列表）：脚本用 ffmpeg 读取列表，App 用 libmpv 播放与抽帧
 VIDEO_EXT_MIME = {
     ".mp4": "video/mp4",
     ".m4v": "video/mp4",

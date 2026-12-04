@@ -126,8 +126,12 @@ scan_cache.json        目录扫描缓存（已完成文件夹与子目录，可
 按扩展名识别（不区分大小写）：
 
 ```text
-.mp4 .m4v .mkv .webm .mov .avi .wmv .flv
-.ts .m2ts .mpg .mpeg .3gp .3g2 .ogv .m3u8
+.mp4 .m4v .m4s .f4v .mkv .mk3d .webm .mov .qt
+.avi .divx .xvid .wmv .asf .wm .wtv .dvr-ms .flv
+.ts .m2ts .mts .m2t .mpg .mpeg .mpe .m1v .m2v .mpv .m2p .mpg2 .vob .vro
+.3gp .3gpp .3g2 .3gp2 .ogv .ogm .rm .rmvb .dv .mxf .nut .amv
+.h264 .264 .avc .h265 .265 .hevc .ivf .y4m
+.bik .bk2 .smk .fli .flc .roq .gxf .m3u8
 ```
 
 WebDAV 返回的 MIME 以 `video/` 开头的文件也会被当作视频，即使扩展名不在上表里。
@@ -135,8 +139,8 @@ WebDAV 返回的 MIME 以 `video/` 开头的文件也会被当作视频，即使
 分片本身可以是 `.ts` 或 fMP4（`.m4s`）。直播流（播放列表里没有 `#EXT-X-ENDLIST`）
 没有稳定时长，只会用 `--fallback-seconds` 附近的位置取帧，不建议用于刮削。
 
-> 手机 App 自身的视频扩展名列表里没有 `.m3u8`，所以这类缩略图只有桌面端和
-> 任何按文件名读取缓存的工具能用；App 不会把 `.m3u8` 当视频点播。
+> 手机 App 1.2.12 起也会把 `.m3u8` 当作视频：播放和抽帧都交给 libmpv，
+> 播放列表和分片需要能用同一套 WebDAV 认证直接访问。
 
 ## 使用
 

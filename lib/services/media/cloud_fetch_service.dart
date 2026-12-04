@@ -1730,6 +1730,11 @@ class CloudAwareMediaFetchService implements MediaFetchService {
       case 'video/gxf':
       case 'video/x-ivf':
       case 'video/x-yuv4mpeg':
+      // HLS: the platform extractor cannot read a playlist, and libmpv
+      // follows the playlist and its segments by itself.
+      case 'application/vnd.apple.mpegurl':
+      case 'application/x-mpegurl':
+      case 'video/vnd.apple.mpegurl':
         return true;
       default:
         return false;

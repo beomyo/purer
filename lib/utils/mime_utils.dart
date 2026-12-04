@@ -5,6 +5,10 @@ class MimeUtils {
     switch (mime) {
       case MimeTypes.art:
         return 'ART';
+      case MimeTypes.hls:
+      case MimeTypes.hlsX:
+      case MimeTypes.hlsVnd:
+        return 'HLS';
       case MimeTypes.ico:
       case MimeTypes.icoX:
         return 'ICO';

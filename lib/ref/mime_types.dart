@@ -87,6 +87,11 @@ class MimeTypes {
 
   static const anyVideo = 'video/*';
 
+  // HLS playlists are text files, but every consumer treats them as video
+  static const hls = 'application/vnd.apple.mpegurl';
+  static const hlsX = 'application/x-mpegurl';
+  static const hlsVnd = 'video/vnd.apple.mpegurl';
+
   static const v3gpp = 'video/3gpp';
   static const v3gpp2 = 'video/3gpp2';
   static const asf = 'video/x-ms-asf'; // https://en.wikipedia.org/wiki/Advanced_Systems_Format
@@ -157,7 +162,7 @@ class MimeTypes {
 
   static bool isImage(String mimeType) => mimeType.startsWith('image');
 
-  static bool isVideo(String mimeType) => mimeType.startsWith('video');
+  static bool isVideo(String mimeType) => mimeType.startsWith('video') || mimeType == hls || mimeType == hlsX;
 
   static bool isVisual(String mimeType) => isImage(mimeType) || isVideo(mimeType);
 
@@ -177,6 +182,10 @@ class MimeTypes {
       case heic:
       case heif:
         return heic;
+      case hls:
+      case hlsX:
+      case hlsVnd:
+        return hls;
       case mov:
       case movX:
         return mov;

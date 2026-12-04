@@ -183,6 +183,7 @@ const Map<String, String> _videoMimesByExtension = {
   '.flc': MimeTypes.flic,
   '.roq': MimeTypes.roq,
   '.gxf': MimeTypes.gxf,
+  '.m3u8': MimeTypes.hls,
 };
 
 String cloudMimeForName(String name) {
