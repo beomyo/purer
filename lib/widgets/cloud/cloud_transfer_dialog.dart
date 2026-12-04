@@ -56,8 +56,8 @@ Future<bool?> runCloudTransfer(
                 Text(
                   total > 0
                       ? l10n.cloudTransferDownloading(
-                          formatFileSize(settings.purerLocale, done, round: 0),
-                          formatFileSize(settings.purerLocale, total, round: 0),
+                          formatFileSize(settings.purerLocale, done),
+                          formatFileSize(settings.purerLocale, total),
                         )
                       : l10n.cloudTransferPreparing,
                 ),

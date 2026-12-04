@@ -499,7 +499,7 @@ class _CacheUsageTileState extends State<_CacheUsageTile> {
       leading: const Icon(Icons.cleaning_services_outlined),
       title: Text(context.l10n.aboutDataUsageClearCache),
       subtitle: Text(
-        context.l10n.cloudDiskCacheUsage(bytes == null ? '…' : formatFileSize(settings.purerLocale, bytes, round: 0)),
+        context.l10n.cloudDiskCacheUsage(bytes == null ? '…' : formatFileSize(settings.purerLocale, bytes)),
       ),
       onTap: () => _clear(context),
     );

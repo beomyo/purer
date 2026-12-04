@@ -31,7 +31,7 @@ def _fmt_size(size: int | None) -> str:
     value = float(size)
     for unit in ("B", "KB", "MB", "GB"):
         if value < 1024 or unit == "GB":
-            return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
+            return f"{value:.2f} {unit}" if unit != "B" else f"{int(value)} B"
         value /= 1024
     return ""
 

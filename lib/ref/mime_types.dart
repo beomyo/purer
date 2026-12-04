@@ -20,14 +20,20 @@ class MimeTypes {
   // unsupported
   static const aces = 'image/aces'; // https://en.wikipedia.org/wiki/Academy_Color_Encoding_System
   static const art = 'image/x-jg';
+  static const bpg = 'image/bpg';
   static const cdr = 'image/x-coreldraw';
   static const cdrt = 'image/x-coreldrawtemplate';
   static const cpt = 'image/x-corelphotopaint';
+  static const cur = 'image/x-cursor';
+  static const dds = 'image/vnd-ms.dds';
   static const djvu = 'image/vnd.djvu';
   static const dwg = 'image/vnd.dwg';
   static const dxf = 'image/vnd.dxf';
   static const emf = 'image/emf'; // https://en.wikipedia.org/wiki/Windows_Metafile
+  static const exr = 'image/x-exr'; // https://en.wikipedia.org/wiki/OpenEXR
   static const fits = 'image/fits'; // https://en.wikipedia.org/wiki/FITS
+  static const flif = 'image/flif'; // https://en.wikipedia.org/wiki/Free_Lossless_Image_Format
+  static const icns = 'image/icns';
   static const jng = 'image/x-jng';
   static const jpeg2000 = 'image/jp2';
   static const jpx = 'image/jpx';
@@ -41,14 +47,17 @@ class MimeTypes {
   static const ppm = 'image/x-portable-pixmap'; // https://en.wikipedia.org/wiki/Netpbm
   static const psdVnd = 'image/vnd.adobe.photoshop';
   static const psdX = 'image/x-photoshop';
+  static const qoi = 'image/qoi'; // https://qoiformat.org
   static const ras = 'image/x-cmu-raster';
   static const rgb = 'image/x-rgb'; // ?
   static const rgbe = 'image/vnd.radiance';
   static const sgif = 'image/vnd.sealedmedia.softseal.gif';
   static const tap = 'image/vnd.tencent.tap';
+  static const tga = 'image/x-tga';
   static const vtf = 'image/vnd.valve.source.texture';
   static const wmf = 'image/wmf'; // https://en.wikipedia.org/wiki/Windows_Metafile
   static const xbm = 'image/x-xbitmap'; // https://en.wikipedia.org/wiki/X_BitMap
+  static const xcf = 'image/x-xcf'; // https://en.wikipedia.org/wiki/XCF_(file_format)
   static const xpm = 'image/x-xpixmap'; // https://en.wikipedia.org/wiki/X_PixMap
   static const xwd = 'image/x-xwindowdump'; // https://en.wikipedia.org/wiki/Xwd
 
@@ -79,19 +88,28 @@ class MimeTypes {
   static const anyVideo = 'video/*';
 
   static const v3gpp = 'video/3gpp';
+  static const v3gpp2 = 'video/3gpp2';
   static const asf = 'video/x-ms-asf'; // https://en.wikipedia.org/wiki/Advanced_Systems_Format
   static const avc = 'video/avc'; // https://en.wikipedia.org/wiki/Advanced_Video_Coding
   static const avi = 'video/avi'; // https://en.wikipedia.org/wiki/Audio_Video_Interleave
   static const aviMSVideo = 'video/msvideo'; // https://en.wikipedia.org/wiki/Audio_Video_Interleave
   static const aviVnd = 'video/vnd.avi'; // https://en.wikipedia.org/wiki/Audio_Video_Interleave
   static const aviXMSVideo = 'video/x-msvideo'; // https://en.wikipedia.org/wiki/Audio_Video_Interleave
+  static const amv = 'video/x-amv';
+  static const bik = 'video/vnd.radgamettools.bik'; // https://en.wikipedia.org/wiki/Bink_(codec)
   static const dl = 'video/dl';
   static const dv = 'video/dv';
+  static const dvrMs = 'video/x-ms-dvr';
   static const dvd = 'video/dvd';
+  static const f4v = 'video/x-f4v';
   static const flic = 'video/fli'; // https://en.wikipedia.org/wiki/FLIC_(file_format)
   static const flv = 'video/flv';
   static const flvX = 'video/x-flv';
   static const gl = 'video/gl';
+  static const gxf = 'video/gxf';
+  static const h264 = 'video/h264';
+  static const h265 = 'video/h265';
+  static const ivf = 'video/x-ivf';
   static const lsf = 'video/x-la-asf';
   static const m4s = 'video/iso.segment';
   static const mkv = 'video/mkv';
@@ -103,11 +121,17 @@ class MimeTypes {
   static const mp2ts = 'video/mp2ts'; // .ts (prefer `mp2t` when possible)
   static const mp4 = 'video/mp4';
   static const mpeg = 'video/mpeg';
+  static const mxf = 'video/mxf';
+  static const nut = 'video/x-nut';
   static const ogv = 'video/ogg';
   static const realVideo = 'video/x-pn-realvideo';
+  static const roq = 'video/x-roq';
+  static const smk = 'video/vnd.radgamettools.smacker';
   static const webm = 'video/webm';
   static const wm = 'video/x-ms-wm';
   static const wmv = 'video/x-ms-wmv';
+  static const wtv = 'video/x-ms-wtv';
+  static const y4m = 'video/x-yuv4mpeg';
 
   // non-media
   static const csv = 'text/csv';

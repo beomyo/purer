@@ -177,7 +177,7 @@ def video_mime(name: str, reported: str | None) -> str | None:
 
 
 def is_avi_url(url: str) -> bool:
-    return parse.urlsplit(url).path.lower().endswith(".avi")
+    return parse.urlsplit(url).path.lower().endswith((".avi", ".divx", ".xvid"))
 
 
 def is_hls_url(url: str) -> bool:

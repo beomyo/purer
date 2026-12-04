@@ -430,7 +430,7 @@ class _TrafficPanelState extends State<_TrafficPanel> {
     final summary = [
       active.isEmpty ? l10n.cloudTrafficIdle : l10n.cloudTrafficActive(active.length),
       ?speedText,
-      l10n.cloudTrafficSession(formatFileSize(locale, cloudTraffic.sessionBytes, round: 0)),
+      l10n.cloudTrafficSession(formatFileSize(locale, cloudTraffic.sessionBytes)),
     ].join(' · ');
     // a short (landscape) screen must keep room for the log itself
     final maxRows = MediaQuery.sizeOf(context).height < 520 ? 2 : _maxRows;
@@ -477,7 +477,7 @@ class _TrafficPanelState extends State<_TrafficPanel> {
   Widget _buildTransfer(BuildContext context, CloudTransfer transfer) {
     final theme = Theme.of(context);
     final muted = theme.colorScheme.onSurfaceVariant;
-    final size = transfer.bytes > 0 ? formatFileSize(settings.purerLocale, transfer.bytes, round: 0) : context.l10n.cloudTrafficUnknownSize;
+    final size = transfer.bytes > 0 ? formatFileSize(settings.purerLocale, transfer.bytes) : context.l10n.cloudTrafficUnknownSize;
     final secondaryStyle = theme.textTheme.bodySmall?.copyWith(color: muted);
     return Padding(
       padding: const EdgeInsetsDirectional.fromSTEB(16, 0, 16, 6),

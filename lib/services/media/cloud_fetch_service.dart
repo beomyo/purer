@@ -1707,8 +1707,33 @@ class CloudAwareMediaFetchService implements MediaFetchService {
   }
 
   static bool _prefersLibMpv(String mimeType) {
-    final mime = mimeType.toLowerCase();
-    return mime == 'video/x-msvideo' || mime == 'video/avi' || mime == 'video/msvideo' || mime == 'video/vnd.avi' || mime == 'video/x-ms-wmv' || mime == 'video/x-ms-asf' || mime == 'video/x-ms-wm';
+    switch (mimeType.toLowerCase()) {
+      // Android cannot decode these on most devices; asking it anyway burns
+      // the full platform timeout. libmpv reads them, so go there directly.
+      case 'video/x-msvideo':
+      case 'video/avi':
+      case 'video/msvideo':
+      case 'video/vnd.avi':
+      case 'video/x-ms-wmv':
+      case 'video/x-ms-asf':
+      case 'video/x-ms-wm':
+      case 'video/x-ms-wtv':
+      case 'video/x-ms-dvr':
+      case 'video/x-pn-realvideo':
+      case 'video/dv':
+      case 'video/mxf':
+      case 'video/x-nut':
+      case 'video/x-amv':
+      case 'video/vnd.radgamettools.bik':
+      case 'video/vnd.radgamettools.smacker':
+      case 'video/x-roq':
+      case 'video/gxf':
+      case 'video/x-ivf':
+      case 'video/x-yuv4mpeg':
+        return true;
+      default:
+        return false;
+    }
   }
 
   // a frame extracted by libmpv, PNG encoded so the shared cache can store the

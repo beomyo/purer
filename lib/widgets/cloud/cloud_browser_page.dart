@@ -3069,7 +3069,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
         final isSelected = _selectedEntries.contains(entry);
         final watched = entry.isVideo && settings.isCloudVisited(entry.uri);
         final sizeBytes = entry.sizeBytes;
-        final sizeText = (showSizes && sizeBytes != null) ? formatFileSize(settings.purerLocale, sizeBytes, round: 0) : null;
+        final sizeText = (showSizes && sizeBytes != null) ? formatFileSize(settings.purerLocale, sizeBytes) : null;
         final dimensionText = (showDimensions && entry.width > 0 && entry.height > 0) ? '${entry.width} × ${entry.height}' : null;
         final durationText = _cloudVideoDurationText(entry, visible: showVideoDuration);
         final subtitleText = [?sizeText, ?dimensionText, ?durationText].join('  ·  ');
@@ -3544,7 +3544,7 @@ class _CloudTile extends StatelessWidget {
     }
     if (showName || showSize || showDimensions) {
       final sizeBytes = entry.sizeBytes;
-      final sizeText = (showSize && sizeBytes != null) ? formatFileSize(settings.purerLocale, sizeBytes, round: 0) : null;
+      final sizeText = (showSize && sizeBytes != null) ? formatFileSize(settings.purerLocale, sizeBytes) : null;
       final dimensionText = (showDimensions && entry.width > 0 && entry.height > 0) ? '${entry.width} × ${entry.height}' : null;
       final detailsText = [?sizeText, ?dimensionText].join('  ·  ');
       final nameText = showName ? (entry.sourceTitle ?? entry.bestTitle ?? '') : null;
