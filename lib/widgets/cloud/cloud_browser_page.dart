@@ -18,7 +18,6 @@ import 'package:purer/services/media/cloud_client.dart';
 import 'package:purer/services/media/cloud_fetch_service.dart';
 import 'package:purer/services/log/purer_log.dart';
 import 'package:purer/services/media/cloud_media_cache.dart';
-import 'package:purer/services/media/cloud_progress_sync.dart';
 import 'package:purer/services/media/cloud_mime.dart';
 import 'package:purer/theme/format.dart';
 import 'package:purer/theme/icons.dart';
@@ -986,10 +985,6 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     return _siblingSortCache;
   }
 
-  // the entries of an album in the order the viewer uses, so the remembered
-  // index and the shown album agree
-  List<PurerEntry> _sortedImageEntries(Iterable<PurerEntry> media) => _sortEntries(media.where((e) => e.isImage).toList(), settings.cloudSort);
-
   Future<List<PurerEntry>> _loadFolderImages(String url) async {
     final client = cloudRegistry.clientForServer(widget.server);
     if (client == null) return [];
@@ -1227,10 +1222,6 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
           if (settings.cloudLastServerId != widget.server.id || settings.cloudLastUrl != url) {
             settings.setCloudLastLocation(widget.server.id, url);
           }
-          // another device may have browsed this folder since this app read the
-          // shared record: opening a folder is a natural point to merge
-          unawaited(cloudProgressSync.sync());
-          unawaited(cloudProgressSync.flush());
         }
       });
     } catch (error) {
@@ -2278,26 +2269,16 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     // even in a layout/deep link that never primed siblings
     _primeSiblingsForViewer();
     final index = visibleEntries.indexOf(entry);
-    // the viewer's own entry order (see `_loadFolderImages`): the remembered
-    // picture index refers to it, not to this grid's layout
-    final images = _sortedImageEntries(visibleEntries);
-    final imageIndex = images.indexWhere((e) => e.uri == entry.uri);
+    final images = visibleEntries.where((e) => e.isImage).toList();
+    final imageIndex = images.indexOf(entry);
     if (index < 0 || images.isEmpty || imageIndex < 0) return;
-    // A tap at the top of the grid opens the picture this account left off at
-    // (the same position another device recorded); tapping a picture further
-    // down still opens that one, so the grid keeps its direct access.
-    var viewerIndex = imageIndex;
-    final resumeIndex = settings.cloudFolderImageIndex(_currentUrl);
-    if (resumeIndex != null && resumeIndex > 0 && resumeIndex < images.length && imageIndex <= 1) {
-      viewerIndex = resumeIndex;
-    }
     final resultUrl = await Navigator.push<String>(
       context,
       MaterialPageRoute(
         settings: const RouteSettings(name: CloudViewerPage.routeName),
         builder: (context) => CloudViewerPage(
           entries: images,
-          initialIndex: viewerIndex,
+          initialIndex: imageIndex,
           currentFolderUrl: _currentUrl,
           getNextFolder: _nextFolderInParent,
           loadFolderImages: _loadFolderImages,

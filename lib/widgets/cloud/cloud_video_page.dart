@@ -10,7 +10,6 @@ import 'package:purer/services/common/services.dart';
 import 'package:purer/services/log/purer_log.dart';
 import 'package:purer/services/media/cloud_fetch_service.dart';
 import 'package:purer/services/media/cloud_mime.dart';
-import 'package:purer/services/media/cloud_progress_sync.dart';
 import 'package:purer/theme/format.dart';
 import 'package:purer/theme/icons.dart';
 import 'package:purer/widgets/cloud/cloud_transfer_dialog.dart';
@@ -186,10 +185,7 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     _recordProgress();
     // the position is written on a timer while playing; leaving the page is a
     // good moment to write it right away
-    if (persist) {
-      settings.flushCloudVideoPositions();
-      unawaited(cloudProgressSync.flush());
-    }
+    if (persist) settings.flushCloudVideoPositions();
   }
 
   void _recordProgress() {
@@ -201,9 +197,6 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     if (duration <= 0 || position <= 0) return;
     // clear the resume point once the video is (almost) over
     settings.setCloudVideoProgress(_storageUri, position >= duration - 2000 ? 0 : position, duration);
-    // the position is what "continue on another device" needs: publish it with
-    // the rest of the browsing record
-    unawaited(cloudProgressSync.scheduleWrite());
   }
 
   void _toggleOrientation() {

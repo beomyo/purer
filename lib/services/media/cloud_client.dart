@@ -7,11 +7,8 @@ import 'package:purer/model/source/cloud/cloud_resource.dart';
 class CloudException implements Exception {
   final String message;
   final int? statusCode;
-  // a specific, user facing explanation that overrides the generic status
-  // mapping of `cloudErrorText` (e.g. why a MOVE did not take effect)
-  final String? detail;
 
-  const new(this.message, {this.statusCode, this.detail});
+  const new(this.message, {this.statusCode});
 
   bool get isAuthError => statusCode == 401 || statusCode == 403;
 
@@ -41,8 +38,6 @@ class CloudAbort {
 // of generic wrappers and the few non-cloud errors that can reach the UI.
 String cloudErrorText(Object error) {
   if (error is CloudException) {
-    final detail = error.detail;
-    if (detail != null && detail.isNotEmpty) return detail;
     final status = error.statusCode;
     return switch (status) {
       401 => '认证失败，请检查用户名和密码',

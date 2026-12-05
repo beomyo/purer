@@ -8,7 +8,6 @@ import 'package:purer/model/settings/settings.dart';
 import 'package:purer/services/accessibility_service.dart';
 import 'package:purer/services/common/services.dart';
 import 'package:purer/services/media/cloud_fetch_service.dart';
-import 'package:purer/services/media/cloud_progress_sync.dart';
 import 'package:purer/services/log/purer_log.dart';
 import 'package:purer/theme/system_ui.dart';
 import 'package:purer/theme/themes.dart';
@@ -56,13 +55,6 @@ class _CloudAppState extends State<CloudApp> with WidgetsBindingObserver {
     // background (permission dialogs, video playback, ...): hide them again
     if (state == AppLifecycleState.resumed) {
       _applySystemUiMode();
-      // another device may have browsed since this one was last used
-      unawaited(cloudProgressSync.sync());
-      return;
-    }
-    if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
-      // the process may not come back: publish what was browsed here now
-      unawaited(cloudProgressSync.flush());
     }
   }
 
@@ -116,12 +108,6 @@ class _CloudAppState extends State<CloudApp> with WidgetsBindingObserver {
       }
     });
     _applySystemUiMode();
-    // Read the shared browsing record before the home page is built: it holds
-    // the folder another device was last in, which the home page offers as the
-    // resume shortcut. A server that is slow or unreachable must not hold up
-    // the first screen, so the wait is bounded (the record is merged on the
-    // next resume or folder change anyway).
-    await cloudProgressSync.sync().timeout(const Duration(seconds: 4), onTimeout: () => false);
     final (animationsRemoved, longPressTimeout) = await accessibility;
     // writing an unchanged value would write SharedPreferences on every launch
     if (settings.areAnimationsRemoved != animationsRemoved) {
