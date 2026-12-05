@@ -8,6 +8,7 @@ import 'package:purer/services/log/purer_log.dart';
 import 'package:purer/services/media/cloud_disk_cache.dart';
 import 'package:purer/services/media/cloud_fetch_service.dart';
 import 'package:purer/services/media/cloud_media_cache.dart';
+import 'package:purer/services/media/cloud_progress_sync.dart';
 import 'package:purer/services/media/cloud_thumbnail_scraper.dart';
 import 'package:purer/theme/icons.dart';
 import 'package:purer/utils/file_utils.dart';
@@ -145,6 +146,20 @@ class CloudSettingsPage extends StatelessWidget {
                   subtitle: Text(_cacheFolderText(context)),
                   onTap: () => _pickCacheFolder(context),
                 ),
+              // the browsing record lives next to the cache (config/browsing.json),
+              // so the option needs the same destination
+              SwitchListTile(
+                secondary: const Icon(Icons.sync_outlined),
+                title: _titleWithInfo(l10n.cloudProgressSync, l10n.cloudProgressSyncDescription),
+                subtitle: settings.cloudThumbnailCacheReady ? null : Text(l10n.cloudProgressSyncUnavailable),
+                value: settings.cloudProgressSyncEnabled && settings.cloudThumbnailCacheReady,
+                onChanged: settings.cloudThumbnailCacheReady
+                    ? (value) {
+                        settings.cloudProgressSyncEnabled = value;
+                        if (value) unawaited(cloudProgressSync.sync());
+                      }
+                    : null,
+              ),
               ValueListenableBuilder<CloudScrapeProgress>(
                 valueListenable: cloudThumbnailScraper.progress,
                 builder: (context, progress, child) {

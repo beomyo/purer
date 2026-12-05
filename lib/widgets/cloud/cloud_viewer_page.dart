@@ -11,6 +11,7 @@ import 'package:purer/model/source/cloud/cloud_resource.dart';
 import 'package:purer/services/common/cloud_registry.dart';
 import 'package:purer/services/common/services.dart';
 import 'package:purer/services/media/cloud_client.dart';
+import 'package:purer/services/media/cloud_progress_sync.dart';
 import 'package:purer/theme/icons.dart';
 import 'package:purer/widgets/common/action_mixins/feedback.dart';
 import 'package:purer/widgets/common/basic/scaffold.dart';
@@ -179,9 +180,29 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
   // and decode its first picture, so the switch does not show a spinner or a
   // blurry frame.
   void _onIndexChangedForPrefetch() {
+    _prefetchAround(_indexNotifier.value);
     final remaining = _entries.length - 1 - _indexNotifier.value;
     if (remaining > 2) return;
     _prefetchNextAlbum();
+  }
+
+  // While the scrubber is dragged the neighbouring pictures are fetched as the
+  // handle passes them, so stopping on one shows it without a spinner.
+  void _onDraggedIndexChanged(int index) {
+    _prefetchAround(index);
+  }
+
+  void _prefetchAround(int index) {
+    if (_entries.isEmpty) return;
+    final index0 = index.clamp(0, _entries.length - 1);
+    _prefetchNeighbors(index0);
+    // a dragged-to picture is opened right away, so it is fetched (decoded)
+    // along with its neighbours instead of waiting to become the current page
+    final entry = _entries[index0];
+    if (!entry.isDecodingSupported) return;
+    final image = entry.getFullImage();
+    _prefetchedFullImages[entry.uri] = image;
+    unawaited(precacheImage(image, context).catchError((Object _) {}));
   }
 
   void _prefetchNextAlbum() {
@@ -240,6 +261,14 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
     _overscrollTimer?.cancel();
     _hideProgressBarTimer?.cancel();
     _hideExitTimer?.cancel();
+    // leaving the viewer before the settle delay still records the picture
+    _viewerRecordTimer?.cancel();
+    _viewerRecordTimer = null;
+    if (_entries.isNotEmpty) {
+      final index = _indexNotifier.value.clamp(0, _entries.length - 1);
+      final folder = _currentFolderUrl;
+      if (folder != null) settings.setCloudFolderImageIndex(folder, index);
+    }
     _magnifierPosition.dispose();
     _magnifierTimer?.cancel();
     super.dispose();
@@ -249,13 +278,11 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
     if (index < 0 || index >= _entries.length) return;
     if (settings.cloudViewerLayoutMode == 'continuous') {
       _continuousKey.currentState?.scrollToIndex(index, animate: animate);
-    } else {
-      if (_pageController.hasClients) {
-        if (animate) {
-          _pageController.animateToPage(index, duration: const Duration(milliseconds: 350), curve: Curves.easeInOutCubic);
-        } else {
-          _pageController.jumpToPage(index);
-        }
+    } else if (_pageController.hasClients) {
+      if (animate) {
+        _pageController.animateToPage(index, duration: const Duration(milliseconds: 350), curve: Curves.easeInOutCubic);
+      } else {
+        _pageController.jumpToPage(index);
       }
     }
   }
@@ -513,6 +540,26 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
   void _showImmersiveControls() {
     setState(() => _showExitImmersiveButton = !_showExitImmersiveButton);
     _restartImmersiveControlsTimer();
+  }
+
+  // The picture that stays on screen for a moment is what this account resumes
+  // at: the index is written to the shared browsing record (so another device
+  // opens the same picture), and the picture is marked as seen. A fast scan
+  // writes only where it settles, not every picture passed.
+  Timer? _viewerRecordTimer;
+
+  void _scheduleViewerRecord() {
+    _viewerRecordTimer?.cancel();
+    _viewerRecordTimer = Timer(const Duration(milliseconds: 1200), () {
+      _viewerRecordTimer = null;
+      if (!mounted || _entries.isEmpty) return;
+      final index = _indexNotifier.value.clamp(0, _entries.length - 1);
+      final uri = _entries[index].uri;
+      final folder = _currentFolderUrl;
+      if (folder != null) settings.setCloudFolderImageIndex(folder, index);
+      if (!settings.isCloudVisited(uri)) settings.markCloudVisited(uri);
+      unawaited(cloudProgressSync.scheduleWrite());
+    });
   }
 
   void _restartImmersiveControlsTimer() {
@@ -1176,6 +1223,7 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
                           _indexNotifier.value = index;
                           _blockPaging.value = false;
                           _prefetchNeighbors(index);
+                          _scheduleViewerRecord();
                         },
                         itemCount: entries.length,
                         itemBuilder: (context, index) => _RemoteImagePage(
@@ -1330,7 +1378,8 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
                                   child: _ImageProgressBar(
                                     count: entries.length,
                                     index: _indexNotifier,
-                                    onIndexChanged: _goTo,
+                                    onIndexChanged: (index) => _goTo(index, animate: false),
+                                    onIndexDragged: _onDraggedIndexChanged,
                                     axis: Axis.vertical,
                                   ),
                                 ),
@@ -1392,7 +1441,8 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
                                   child: _ImageProgressBar(
                                     count: entries.length,
                                     index: _indexNotifier,
-                                    onIndexChanged: _goTo,
+                                    onIndexChanged: (index) => _goTo(index, animate: false),
+                                    onIndexDragged: _onDraggedIndexChanged,
                                     axis: Axis.vertical,
                                   ),
                                 ),
@@ -1428,7 +1478,8 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
                                 child: _ImageProgressBar(
                                   count: entries.length,
                                   index: _indexNotifier,
-                                  onIndexChanged: _goTo,
+                                  onIndexChanged: (index) => _goTo(index, animate: false),
+                                  onIndexDragged: _onDraggedIndexChanged,
                                   axis: Axis.horizontal,
                                 ),
                               ),
@@ -2500,12 +2551,16 @@ class _ImageProgressBar extends StatefulWidget {
   final int count;
   final ValueListenable<int> index;
   final ValueChanged<int> onIndexChanged;
+  // called for each value the handle passes while being dragged, before the
+  // finger is lifted
+  final ValueChanged<int>? onIndexDragged;
   final Axis axis;
 
   const new({
     required this.count,
     required this.index,
     required this.onIndexChanged,
+    this.onIndexDragged,
     this.axis = Axis.horizontal,
   });
 
@@ -2524,6 +2579,35 @@ class _ImageProgressBarState extends State<_ImageProgressBar> {
     ],
   );
   int? _dragIndex;
+  // dragging has to preview the target, but switching pages on every step used
+  // to queue a full-size download for each picture passed over. The preview is
+  // immediate; the switch happens once the finger stops on a value for a
+  // moment, so a fast drag does not download everything it crossed.
+  Timer? _dragSettleTimer;
+
+  @override
+  void dispose() {
+    _dragSettleTimer?.cancel();
+    super.dispose();
+  }
+
+  void _previewAndSchedule(int target) {
+    _dragIndex = target;
+    widget.onIndexDragged?.call(target);
+    _dragSettleTimer?.cancel();
+    _dragSettleTimer = Timer(const Duration(milliseconds: 90), () {
+      if (!mounted) return;
+      _dragSettleTimer = null;
+      widget.onIndexChanged(target);
+    });
+  }
+
+  void _commit(int target) {
+    _dragSettleTimer?.cancel();
+    _dragSettleTimer = null;
+    widget.onIndexChanged(target);
+    setState(() => _dragIndex = null);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -2553,17 +2637,11 @@ class _ImageProgressBarState extends State<_ImageProgressBar> {
             min: 0,
             max: max,
             divisions: widget.count - 1,
-            // dragging only previews the target: switching pages on every
-            // step queued a full-size download for each picture passed over
-            onChanged: (v) {
-              final target = v.round().clamp(0, widget.count - 1);
-              if (target != _dragIndex) setState(() => _dragIndex = target);
-            },
-            onChangeEnd: (v) {
-              final target = v.round().clamp(0, widget.count - 1);
-              widget.onIndexChanged(target);
-              setState(() => _dragIndex = null);
-            },
+            // the picture is loaded as soon as the handle rests somewhere:
+            // waiting for the finger to lift made a quick scan through a long
+            // album impossible
+            onChanged: (v) => _previewAndSchedule(v.round().clamp(0, widget.count - 1)),
+            onChangeEnd: (v) => _commit(v.round().clamp(0, widget.count - 1)),
           ),
         );
 

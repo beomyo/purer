@@ -555,6 +555,11 @@ mixin CloudSettings on SettingsAccess {
 
   // opening a subfolder also advances the progress of its parent, so a folder
   // showing "3/12" does not need to be re-listed to know that
+  // every change to the browsing record marks it unsynced; the fields that are
+  // written on a timer (progress, positions, scrolls) call this from their
+  // schedulers instead of on every thumbnail
+  bool get cloudBrowsingRecordChanged => cloudProgressSyncPending;
+
   void markCloudFolderVisited(String url) {
     if (url.isEmpty) return;
     final key = cloudFolderKey(url);
@@ -845,6 +850,7 @@ mixin CloudSettings on SettingsAccess {
     _scrollPositionsFlushTimer = null;
     if (!_scrollPositionsDirty) return;
     _scrollPositionsDirty = false;
+    cloudProgressSyncPending = true;
     final rows = [
       for (final entry in _scrollPositions.entries) '${entry.key}\t${entry.value.toStringAsFixed(1)}',
     ];
@@ -852,11 +858,67 @@ mixin CloudSettings on SettingsAccess {
   }
 
   void clearCloudFolderScrolls() {
+    clearCloudFolderImageIndices();
     _scrollPositionsCache = <String, double>{};
     _scrollPositionsFlushTimer?.cancel();
     _scrollPositionsFlushTimer = null;
     _scrollPositionsDirty = false;
     set(SettingKeys.cloudFolderScrollPositionsKey, null);
+  }
+
+  // Which picture of a folder the viewer was last on, so another device can
+  // continue from the same picture instead of only the same folder. Stored in
+  // the same rows as the scroll offsets (only the most recent folders are
+  // kept) and merged as a keyed part of the browsing record.
+  Map<String, int> get _imageIndices {
+    final cached = _imageIndicesCache;
+    if (cached != null) return cached;
+    final map = <String, int>{};
+    for (final row in getStringList(SettingKeys.cloudImageIndicesKey) ?? const <String>[]) {
+      final index = row.lastIndexOf('\t');
+      if (index <= 0) continue;
+      final value = int.tryParse(row.substring(index + 1));
+      if (value == null || value < 0) continue;
+      map[cloudFolderKey(row.substring(0, index))] = value;
+    }
+    return _imageIndicesCache = map;
+  }
+
+  Map<String, int>? _imageIndicesCache;
+  Timer? _imageIndicesFlushTimer;
+  bool _imageIndicesDirty = false;
+
+  int? cloudFolderImageIndex(String url) => _imageIndices[cloudFolderKey(url)];
+
+  void setCloudFolderImageIndex(String url, int index) {
+    if (url.isEmpty || index < 0) return;
+    final key = cloudFolderKey(url);
+    final map = _imageIndices;
+    if (map[key] == index) return;
+    map.remove(key);
+    map[key] = index;
+    while (map.length > 500) {
+      map.remove(map.keys.first);
+    }
+    _imageIndicesDirty = true;
+    _imageIndicesFlushTimer ??= Timer(const Duration(seconds: 2), flushCloudFolderImageIndices);
+  }
+
+  void flushCloudFolderImageIndices() {
+    _imageIndicesFlushTimer?.cancel();
+    _imageIndicesFlushTimer = null;
+    if (!_imageIndicesDirty) return;
+    _imageIndicesDirty = false;
+    cloudProgressSyncPending = true;
+    store.setStringList(SettingKeys.cloudImageIndicesKey, [for (final entry in _imageIndices.entries) '${entry.key}\t${entry.value}']);
+  }
+
+  void clearCloudFolderImageIndices() {
+    _imageIndicesCache = <String, int>{};
+    _imageIndicesFlushTimer?.cancel();
+    _imageIndicesFlushTimer = null;
+    _imageIndicesDirty = false;
+    set(SettingKeys.cloudImageIndicesKey, null);
   }
 
   void _scheduleFolderStatsFlush() {
@@ -871,6 +933,7 @@ mixin CloudSettings on SettingsAccess {
     _folderStatsFlushTimer = null;
     if (!_folderStatsDirty) return;
     _folderStatsDirty = false;
+    cloudProgressSyncPending = true;
     final map = _folderStatsMap();
     // drop rows of folders that no longer exist, then rebuild only the rows
     // whose folder changed since the previous flush
@@ -890,6 +953,256 @@ mixin CloudSettings on SettingsAccess {
     // write silently: this runs every few seconds while thumbnails load, and a
     // notification would rebuild every settings listener for no visible change
     store.setStringList(SettingKeys.cloudFolderStatsKey, rows);
+  }
+
+  // ---- portable browsing record ----
+  //
+  // The same record is written to a file next to the shared thumbnail cache
+  // (`<cache folder>/config/browsing.json`), so several devices that share one
+  // account continue from the same place: the last folder opened, the browsing
+  // progress, the dimmed "already seen" files, the scroll offsets, the
+  // per-folder layouts and the video playback positions.
+  //
+  // Merging is additive by design. The record is one file that several devices
+  // write, so no device may overwrite what another one learned: counts never go
+  // down, "seen" marks and per-file values are unioned, and only the single
+  // last-location entry is decided by its own timestamp.
+
+  // where the record lives: a dedicated `config` folder keeps it out of the
+  // mirrored picture tree
+  String? get cloudPortableConfigFolder {
+    final root = cloudThumbnailCacheFolderUrl;
+    if (root == null || root.isEmpty) return null;
+    return '${root.endsWith('/') ? root : '$root/'}config/';
+  }
+
+  static const String cloudPortableConfigFileName = 'browsing.json';
+
+  String? get cloudPortableConfigFile {
+    final folder = cloudPortableConfigFolder;
+    return folder == null ? null : '$folder$cloudPortableConfigFileName';
+  }
+
+  // whether the record is kept in sync with the shared folder
+  bool get cloudProgressSyncEnabled => getBool(SettingKeys.cloudProgressSyncKey) ?? true;
+
+  set cloudProgressSyncEnabled(bool newValue) => set(SettingKeys.cloudProgressSyncKey, newValue);
+
+  // when the last location was written on this device, so a device that was
+  // used more recently wins over one that was not
+  int get cloudLastLocationChangedAt => getInt(SettingKeys.cloudLastLocationChangedAtKey) ?? 0;
+
+  set cloudLastLocationChangedAt(int newValue) => set(SettingKeys.cloudLastLocationChangedAtKey, newValue);
+
+  // Whether this device holds state the shared record has not received yet.
+  // The record itself has no per-device timestamps, so the flag is kept in the
+  // settings store and survives a restart: an offline session that learned new
+  // positions is written once the server answers again.
+  bool get cloudProgressSyncPending => getBool(SettingKeys.cloudProgressSyncPendingKey) ?? false;
+
+  set cloudProgressSyncPending(bool newValue) => set(SettingKeys.cloudProgressSyncPendingKey, newValue);
+
+  // The record as plain data, ready to be encoded as JSON.
+  Map<String, Object?> exportCloudBrowsingState() => {
+    'updatedAt': DateTime.now().millisecondsSinceEpoch,
+    'lastLocationAt': cloudLastLocationChangedAt,
+    'lastLocation': {
+      'serverId': cloudLastServerId,
+      'url': cloudLastUrl,
+    },
+    'folderStats': exportCloudFolderStats(),
+    'visited': cloudVisited,
+    'scrolls': [for (final entry in _scrollPositions.entries) '${entry.key}\t${entry.value.toStringAsFixed(1)}'],
+    'imageIndices': [for (final entry in _imageIndices.entries) '${entry.key}\t${entry.value}'],
+    'videoPositions': [for (final entry in _cloudVideoPositions.entries) '${entry.key}\t${entry.value.$1}\t${entry.value.$2}'],
+    'imageDimensions': [for (final entry in _cloudImageDimensions.entries) '${entry.key}\t${entry.value.$1}\t${entry.value.$2}'],
+    'layouts': [for (final entry in _cloudFolderLayouts.entries) '${entry.key}\t${entry.value}'],
+  };
+
+  // Merges a record read from the shared folder into this device's state.
+  // Returns whether anything was taken from it.
+  bool importCloudBrowsingState(Object? json) {
+    if (json is! Map) return false;
+    var changed = false;
+
+    // the last location only moves forward in time
+    final location = json['lastLocation'];
+    final remoteLastAt = (json['lastLocationAt'] as num?)?.toInt() ?? (json['updatedAt'] as num?)?.toInt() ?? 0;
+    if (location is Map && remoteLastAt > cloudLastLocationChangedAt) {
+      final serverId = location['serverId'];
+      final url = location['url'];
+      if (serverId is String && url is String && (cloudLastServerId != serverId || cloudLastUrl != url)) {
+        applyCloudLastLocation(serverId, url, changedAt: remoteLastAt);
+        changed = true;
+      }
+    }
+
+    // folder progress is additive; merging never lowers a count
+    if (importCloudFolderStats(json['folderStats']) > 0) changed = true;
+
+    // the dimmed "already seen" files, and playback positions / dimensions /
+    // layouts keyed by URL: a key this device already has is kept, so nothing
+    // learned here is lost
+    final visited = json['visited'];
+    if (visited is List) {
+      final merged = {...cloudVisited};
+      final before = merged.length;
+      for (final item in visited) {
+        if (item is String && item.isNotEmpty) merged.add(item);
+      }
+      if (merged.length > before) {
+        final list = merged.toList();
+        cloudVisited = list.length > 4000 ? list.sublist(list.length - 4000) : list;
+        changed = true;
+      }
+    }
+
+    final scrolls = json['scrolls'];
+    if (scrolls is List) {
+      final remote = _parseScrollRows(scrolls);
+      final local = _scrollPositions;
+      var added = 0;
+      for (final entry in remote.entries) {
+        if (local.containsKey(entry.key)) continue;
+        local[entry.key] = entry.value;
+        added++;
+      }
+      if (added > 0) {
+        while (local.length > 500) {
+          local.remove(local.keys.first);
+        }
+        _scrollPositionsDirty = true;
+        flushCloudFolderScrolls();
+        changed = true;
+      }
+    }
+
+    final indices = json['imageIndices'];
+    if (indices is Map || indices is List) {
+      final remote = _parseIndexRows(indices);
+      final local = _imageIndices;
+      var added = 0;
+      for (final entry in remote.entries) {
+        if (local.containsKey(entry.key)) continue;
+        local[entry.key] = entry.value;
+        added++;
+      }
+      if (added > 0) {
+        _imageIndicesDirty = true;
+        flushCloudFolderImageIndices();
+        changed = true;
+      }
+    }
+
+    final positions = json['videoPositions'];
+    if (positions is List) {
+      final remote = _parsePositionRows(positions);
+      final local = _cloudVideoPositions;
+      var added = 0;
+      for (final entry in remote.entries) {
+        if (local.containsKey(entry.key)) continue;
+        local[entry.key] = entry.value;
+        added++;
+      }
+      if (added > 0) {
+        _videoPositionsDirty = true;
+        flushCloudVideoPositions();
+        changed = true;
+      }
+    }
+
+    final dimensions = json['imageDimensions'];
+    if (dimensions is List) {
+      final remote = _parsePositionRows(dimensions);
+      final local = _cloudImageDimensions;
+      var added = 0;
+      for (final entry in remote.entries) {
+        if (local.containsKey(entry.key)) continue;
+        local[entry.key] = entry.value;
+        added++;
+      }
+      if (added > 0) {
+        _imageDimensionsDirty = true;
+        flushCloudImageDimensions();
+        changed = true;
+      }
+    }
+
+    final layouts = json['layouts'];
+    if (layouts is List) {
+      final remote = _parseLayoutRows(layouts);
+      final local = _cloudFolderLayouts;
+      var added = 0;
+      for (final entry in remote.entries) {
+        if (local.containsKey(entry.key)) continue;
+        local[entry.key] = entry.value;
+        added++;
+      }
+      if (added > 0) {
+        _setCloudFolderLayouts(local);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  static Map<String, double> _parseScrollRows(List rows) {
+    final map = <String, double>{};
+    for (final row in rows) {
+      if (row is! String) continue;
+      final index = row.lastIndexOf('\t');
+      if (index <= 0) continue;
+      final offset = double.tryParse(row.substring(index + 1));
+      if (offset == null || !offset.isFinite || offset < 0) continue;
+      map[cloudFolderKey(row.substring(0, index))] = offset;
+    }
+    return map;
+  }
+
+  static Map<String, int> _parseIndexRows(Object rows) {
+    final map = <String, int>{};
+    Iterable<Object?> source;
+    if (rows is Map) {
+      source = [for (final entry in rows.entries) '${entry.key}\t${entry.value}'];
+    } else if (rows is List) {
+      source = rows;
+    } else {
+      return map;
+    }
+    for (final row in source) {
+      if (row is! String) continue;
+      final index = row.lastIndexOf('\t');
+      if (index <= 0) continue;
+      final value = int.tryParse(row.substring(index + 1));
+      if (value == null || value < 0) continue;
+      map[cloudFolderKey(row.substring(0, index))] = value;
+    }
+    return map;
+  }
+
+  static Map<String, (int, int)> _parsePositionRows(List rows) {
+    final map = <String, (int, int)>{};
+    for (final row in rows) {
+      if (row is! String) continue;
+      final parts = row.split('\t');
+      if (parts.length < 3) continue;
+      final a = int.tryParse(parts[parts.length - 2]);
+      final b = int.tryParse(parts[parts.length - 1]);
+      if (a == null || b == null) continue;
+      map[parts.sublist(0, parts.length - 2).join('\t')] = (a, b);
+    }
+    return map;
+  }
+
+  static Map<String, String> _parseLayoutRows(List rows) {
+    final map = <String, String>{};
+    for (final row in rows) {
+      if (row is! String) continue;
+      final index = row.lastIndexOf('\t');
+      if (index <= 0) continue;
+      map[cloudFolderKey(row.substring(0, index))] = row.substring(index + 1);
+    }
+    return map;
   }
 
   static String _folderStatsRow(String key, CloudFolderStats stats) {
@@ -1031,6 +1344,7 @@ mixin CloudSettings on SettingsAccess {
     _videoPositionsFlushTimer = null;
     if (!_videoPositionsDirty) return;
     _videoPositionsDirty = false;
+    cloudProgressSyncPending = true;
     final map = _cloudVideoPositions;
     final entries = map.entries.toList();
     // keep the most recently watched entries, not the oldest
@@ -1077,6 +1391,7 @@ mixin CloudSettings on SettingsAccess {
     _imageDimensionsFlushTimer = null;
     if (!_imageDimensionsDirty) return;
     _imageDimensionsDirty = false;
+    cloudProgressSyncPending = true;
     final map = _cloudImageDimensions;
     final entries = map.entries.toList();
     final capped = entries.length > 4000 ? entries.sublist(entries.length - 4000) : entries;
@@ -1092,6 +1407,16 @@ mixin CloudSettings on SettingsAccess {
   void setCloudLastLocation(String? serverId, String? url) {
     set(SettingKeys.cloudLastServerIdKey, serverId);
     set(SettingKeys.cloudLastUrlKey, url);
+    cloudLastLocationChangedAt = DateTime.now().millisecondsSinceEpoch;
+  }
+
+  // Applies the last location read from the shared record without counting as
+  // a local change of its own: the record it came from already carries the
+  // time it was written.
+  void applyCloudLastLocation(String? serverId, String? url, {required int changedAt}) {
+    set(SettingKeys.cloudLastServerIdKey, serverId);
+    set(SettingKeys.cloudLastUrlKey, url);
+    cloudLastLocationChangedAt = changedAt;
   }
 
   bool get cloudSeamlessSwitch => getBool(SettingKeys.cloudSeamlessSwitchKey) ?? true;

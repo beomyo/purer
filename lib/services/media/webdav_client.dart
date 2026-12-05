@@ -29,6 +29,10 @@ class _TransportError implements Exception {
   const new(this.cause, {this.statusCode, this.retryAfter});
 }
 
+// Outcome of one OpenList API write: done, refused because the destination is
+// taken, or a failure worth reporting
+enum _ApiResult { ok, conflict, failed }
+
 class WebDavClient implements CloudClient {
   static const _propfindBody =
       '<?xml version="1.0" encoding="utf-8"?>'
@@ -370,48 +374,420 @@ class WebDavClient implements CloudClient {
         .whenComplete(() => cloudTraffic.finish(transfer));
   }
 
-  // Moves (or renames) a file or a whole collection. WebDAV performs the move
-  // server-side, so a folder and its thumbnail mirror stay in sync without
-  // downloading anything.
+  // Moves (or renames) a file or a whole collection.
+  //
+  // Some servers answer `MOVE` with a success status while the file is still at
+  // the old path (a driver that copies but cannot delete, or a rollback path
+  // that never finished), which used to surface as "moved 1 item" while nothing
+  // had moved. The result is therefore verified: when the source is still there
+  // the move is reported as failed, and for servers that expose OpenList's API
+  // (115 and other drivers whose native move is broken behind WebDAV) the move
+  // is retried through that API before giving up.
   @override
-  Future<void> move(String fromUrl, String toUrl, {bool overwrite = false}) {
+  Future<void> move(String fromUrl, String toUrl, {bool overwrite = false}) async {
     final sourceUrl = resolve(fromUrl);
     final destinationUrl = resolve(toUrl);
     final started = DateTime.now();
     final transfer = cloudTraffic.begin('MOVE', sourceUrl.toString());
+    try {
+      await _sendMove(sourceUrl, destinationUrl, overwrite: overwrite, started: started);
+    } on CloudException catch (error) {
+      // The answer may describe a move that partly happened: the drive copied
+      // the file and then failed to remove the source. The API can still
+      // finish that, so the recovery runs for every failure except the two
+      // that are about the paths themselves.
+      final status = error.statusCode;
+      final pathAnswer = status == 404 || status == 412;
+      // no WebDAV login, no API to ask
+      final recoverable = server.username.isNotEmpty && (status == null || status >= 500);
+      if (pathAnswer || !recoverable || !await _moveViaOpenListApi(sourceUrl, destinationUrl)) rethrow;
+      purerLog.info(PurerLogCategory.network, 'MOVE 经 WebDAV 失败，已通过 OpenList 接口完成 ${PurerLog.redactUrl(sourceUrl.toString())}');
+      return;
+    } finally {
+      cloudTraffic.finish(transfer);
+    }
+    await _verifyMove(sourceUrl, destinationUrl);
+  }
+
+  // A MOVE that answered success while leaving the source in place is the
+  // failure users see as "the folder moved, the file did not". The source path
+  // is checked instead of trusting the status; when it is still there the move
+  // is retried through OpenList's API, and reported as a failure if that cannot
+  // help either.
+  Future<void> _verifyMove(Uri sourceUrl, Uri destinationUrl) async {
+    if (!await _exists(sourceUrl)) return;
+    // a driver may publish the removal of the source a moment later
+    await Future<void>.delayed(const Duration(milliseconds: 400));
+    if (!await _exists(sourceUrl)) return;
+    if (await _moveViaOpenListApi(sourceUrl, destinationUrl)) {
+      purerLog.info(PurerLogCategory.network, 'MOVE 未生效，已通过 OpenList 接口完成 ${PurerLog.redactUrl(sourceUrl.toString())}');
+      return;
+    }
+    throw const CloudException(
+      '服务器没有真正移动该文件',
+      statusCode: 500,
+      detail: '服务器返回了成功，但原文件仍在原处，该 WebDAV 服务的移动功能可能不可用（例如 115 网盘）；可改为移动它所在的文件夹，或更新服务器端程序',
+    );
+  }
+
+  Future<void> _sendMove(Uri sourceUrl, Uri destinationUrl, {required bool overwrite, required DateTime started}) {
     return _withRetry(() async {
-          final request = http.Request('MOVE', sourceUrl)
-            ..headers.addAll({
-              ...requestHeaders,
-              'Destination': destinationUrl.toString(),
-              'Overwrite': overwrite ? 'T' : 'F',
-            });
-          final response = await _sendStreamed(request, _deleteTimeout);
-          await _drainStream(response, _deleteTimeout);
-          final status = response.statusCode;
-          _log('MOVE', sourceUrl.toString(), status: status, elapsed: DateTime.now().difference(started));
-          if (status >= 200 && status < 300) return;
-          if (status == 404) {
-            throw const CloudException('要移动的文件不存在', statusCode: 404);
-          }
-          if (status == 412) {
-            throw const CloudException('目标位置已存在同名文件', statusCode: 412);
-          }
-          // a transient server failure is worth the retry the wrapper provides
-          if (status == 429 || (status >= 500 && status <= 504)) {
-            throw _TransportError(
-              HttpException('server error $status', uri: sourceUrl),
-              statusCode: status,
-              retryAfter: _retryAfterOf(response),
-            );
-          }
-          throw CloudException('移动失败', statusCode: status);
+      final request = http.Request('MOVE', sourceUrl)
+        ..headers.addAll({
+          ...requestHeaders,
+          'Destination': destinationUrl.toString(),
+          'Overwrite': overwrite ? 'T' : 'F',
+        });
+      final response = await _sendStreamed(request, _deleteTimeout);
+      await _drainStream(response, _deleteTimeout);
+      final status = response.statusCode;
+      _log('MOVE', sourceUrl.toString(), status: status, elapsed: DateTime.now().difference(started));
+      if (status >= 200 && status < 300) return;
+      if (status == 404) {
+        throw const CloudException('要移动的文件不存在', statusCode: 404);
+      }
+      if (status == 412) {
+        throw const CloudException('目标位置已存在同名文件', statusCode: 412);
+      }
+      // a transient server failure is worth the retry the wrapper provides
+      if (status == 429 || (status >= 500 && status <= 504)) {
+        throw _TransportError(
+          HttpException('server error $status', uri: sourceUrl),
+          statusCode: status,
+          retryAfter: _retryAfterOf(response),
+        );
+      }
+      throw CloudException('移动失败', statusCode: status);
+    }).catchError((Object error) {
+      _log('MOVE', sourceUrl.toString(), elapsed: DateTime.now().difference(started), error: error);
+      throw error;
+    });
+  }
+
+  // Whether a file or collection is still at this URL, from a `Depth: 0`
+  // PROPFIND (the one request WebDAV defines for both). Any answer other than
+  // "not found" counts as present, so a flaky response never looks like a
+  // completed move.
+  Future<bool> _exists(Uri url) async {
+    try {
+      final request = http.Request('PROPFIND', url)
+        ..headers.addAll({
+          ...requestHeaders,
+          'Depth': '0',
+          'Content-Type': 'application/xml; charset=utf-8',
         })
-        .catchError((Object error) {
-          _log('MOVE', sourceUrl.toString(), elapsed: DateTime.now().difference(started), error: error);
-          throw error;
-        })
-        .whenComplete(() => cloudTraffic.finish(transfer));
+        ..bodyBytes = utf8.encode(_propfindBody);
+      final response = await _client.send(request).timeout(_listTimeout);
+      _discard(response);
+      return response.statusCode != 404;
+    } catch (_) {
+      // a timeout or a broken connection is not proof that the move happened
+      return true;
+    }
+  }
+
+  // ---- OpenList API fallback ----
+  //
+  // OpenList (a popular WebDAV front end for cloud drives) serves a JSON API
+  // next to the WebDAV mount. On 115 and a few other drivers its WebDAV `MOVE`
+  // fails while the API's own move works, so a failed MOVE is retried there.
+  // Everything is probed: a plain WebDAV server answers 404 for `api/auth/login`
+  // and the fallback simply reports that it could not help.
+
+  // Candidate roots: the service URL itself and the usual WebDAV mount names
+  // removed from its end (`.../dav/` and `.../webdav/` both host the API one
+  // level up on the common single-service installations).
+  static Iterable<String> _apiRootCandidates(Uri base) sync* {
+    var path = base.path;
+    while (path.length > 1 && path.endsWith('/')) {
+      path = path.substring(0, path.length - 1);
+    }
+    yield path.isEmpty ? '/' : path;
+    for (final mount in const ['/dav', '/webdav', '/dav2']) {
+      if (path.toLowerCase().endsWith(mount)) {
+        final trimmed = path.substring(0, path.length - mount.length);
+        yield trimmed.isEmpty ? '/' : trimmed;
+        break;
+      }
+    }
+  }
+
+  // Path of a URL as the API expects it: relative to the service root, with
+  // the WebDAV mount (`/dav`) removed. The API and the mount are two views of
+  // the same tree, so the mount segment is not part of an API path.
+  String _apiPathOf(Uri url) {
+    var path = url.path;
+    final basePath = baseUri.path;
+    if (basePath.isNotEmpty && basePath != '/') {
+      final base = basePath.endsWith('/') ? basePath : '$basePath/';
+      final trimmed = base.substring(0, base.length - 1);
+      if (path == trimmed) {
+        path = '/';
+      } else if (path.startsWith(base)) {
+        path = '/${path.substring(base.length)}';
+      }
+    }
+    return path.startsWith('/') ? path : '/$path';
+  }
+
+  Future<http.Response?> _apiRequest(Uri uri, {String method = 'GET', Object? body, String? token, Duration? timeout}) async {
+    final request = http.Request(method, uri)
+      ..headers.addAll({
+        'Authorization': ?token,
+        if (body != null) 'Content-Type': 'application/json; charset=utf-8',
+      });
+    if (body != null) request.body = jsonEncode(body);
+    try {
+      final response = await _client.send(request).timeout(timeout ?? _listTimeout);
+      final bytes = await _drainStream(response, timeout ?? _listTimeout);
+      return http.Response.bytes(bytes, response.statusCode, request: request, headers: response.headers);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Map<String, dynamic>? _apiAnswer(http.Response? response) {
+    if (response == null || response.statusCode != 200) return null;
+    try {
+      final decoded = jsonDecode(_decodeBody(response));
+      return decoded is Map<String, dynamic> ? decoded : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // One line per API call that failed to do what was asked, so a fallback that
+  // cannot help is diagnosable from the log instead of silently rethrowing.
+  static void _logApiFailure(String op, http.Response? response, Map<String, dynamic>? answer) {
+    if (response == null) {
+      purerLog.warn(PurerLogCategory.network, 'OpenList $op 接口没有响应');
+      return;
+    }
+    final message = _apiMessage(answer);
+    purerLog.warn(PurerLogCategory.network, 'OpenList $op 接口 status=${response.statusCode} ${message ?? _clipForLog(_decodeBody(response))}');
+  }
+
+  static String _clipForLog(String value) => value.length <= 200 ? value : '${value.substring(0, 200)}…';
+
+  static String? _apiMessage(Map<String, dynamic>? answer) {
+    final message = answer?['message'];
+    return message is String && message.isNotEmpty ? message : null;
+  }
+
+  // Logs in and returns the token with the API root it belongs to, or null when
+  // this server has no usable OpenList API.
+  //
+  // `_apiRoot` (found once, cached) and `_apiRootMissing` (the server was
+  // asked and answered that there is no API) are separate: a timeout must not
+  // read as "no API", or the fallback would stay disabled for the session.
+  String? _apiRoot;
+  bool _apiRootMissing = false;
+
+  Future<(String, String)?> _openListLogin() async {
+    if (server.username.isEmpty || _apiRootMissing) return null;
+    final known = _apiRoot;
+    if (known != null) {
+      final (token, absent) = await _loginAt(known);
+      if (token != null) return (token, known);
+      if (!absent) return null; // a transport failure: try again later
+      // the API moved (a service was reconfigured): probe the roots again
+      _apiRoot = null;
+    }
+    var probed = false;
+    for (final root in _apiRootCandidates(baseUri)) {
+      if (root == known) continue;
+      probed = true;
+      final (token, absent) = await _loginAt(root);
+      if (token != null) {
+        _apiRoot = root;
+        return (token, root);
+      }
+      if (!absent) return null;
+    }
+    if (probed) _apiRootMissing = true;
+    return null;
+  }
+
+  // `(token, absent)`: `absent` is true when the server answered in a way that
+  // proves there is no API to log in to at this root (as opposed to a timeout,
+  // which says nothing and must not disable the fallback).
+  Future<(String?, bool)> _loginAt(String root) async {
+    final response = await _apiRequest(_apiUri(root, 'api/auth/login'), method: 'POST', body: {'username': server.username, 'password': server.password});
+    // no answer at all (timeout, refused connection): says nothing about
+    // whether the server has an API, so another attempt may still succeed
+    if (response == null) return (null, false);
+    // a gateway failure is transient in the same way
+    if (response.statusCode >= 500) {
+      purerLog.warn(PurerLogCategory.network, 'OpenList 登录接口 status=${response.statusCode}（$root）');
+      return (null, false);
+    }
+    if (response.statusCode != 200) {
+      // 401/403/404/405 at a path that is not the API root: keep probing
+      purerLog.debug(PurerLogCategory.network, '该路径没有 OpenList 接口 status=${response.statusCode}（$root）');
+      return (null, true);
+    }
+    final answer = _apiAnswer(response);
+    final data = answer?['data'];
+    final token = data is Map ? data['token'] : null;
+    if (token is String && token.isNotEmpty) return (token, true);
+    // the API exists but refused the login (not an administrator, tokens off)
+    _logApiFailure('登录', response, answer);
+    return (null, true);
+  }
+
+  Uri _apiUri(String root, String endpoint) {
+    final normalized = root == '/' ? '' : root;
+    return baseUri.replace(path: '$normalized/$endpoint', query: null, fragment: null);
+  }
+
+  // Completes a move the WebDAV layer could not (or did not actually) perform.
+  // Returns whether the source is known to have left its old path.
+  //
+  // A WebDAV MOVE is not atomic: the drive it runs on copies the file first and
+  // removes the source afterwards, so a failed MOVE may leave the destination
+  // written with only the old copy behind. When that is what happened, the work
+  // left is deleting the old copy.
+  Future<bool> _moveViaOpenListApi(Uri sourceUrl, Uri destinationUrl) async {
+    final login = await _openListLogin();
+    if (login == null) return false;
+    final (token, root) = login;
+    final sourcePath = _apiPathOf(sourceUrl);
+    final destinationPath = _apiPathOf(destinationUrl);
+    final sourceDir = _apiDirOf(sourcePath);
+    final destinationDir = _apiDirOf(destinationPath);
+    final sourceName = _apiNameOf(sourcePath);
+    final destinationName = _apiNameOf(destinationPath);
+    if (sourceName.isEmpty || destinationName.isEmpty) return false;
+
+    var result = _ApiResult.failed;
+    if (sourceDir == destinationDir) {
+      // an in-place rename
+      result = await _apiRename(sourcePath, destinationName, token, root);
+    } else if (sourceName == destinationName) {
+      result = await _apiMove(sourceDir, destinationDir, sourceName, token, root);
+    } else {
+      // the API move keeps the file name: move first, then rename there
+      result = await _apiMove(sourceDir, destinationDir, sourceName, token, root);
+      if (result == _ApiResult.ok) result = await _apiRename('$destinationDir/$sourceName', destinationName, token, root);
+    }
+
+    // A destination that is already taken means the WebDAV MOVE copied the
+    // file and then failed to remove the source: the work left is deleting the
+    // old copy. It is only done when the destination really holds a file, and
+    // this path is never reached for a MOVE that was refused with "the name is
+    // taken" (412), so a user's file at the destination is never mistaken for
+    // the copy.
+    if (result == _ApiResult.conflict) {
+      final destinationExists = await _exists(destinationUrl);
+      if (!destinationExists) return false;
+      purerLog.info(PurerLogCategory.network, '目标已存在，删除移动后残留的源文件 ${PurerLog.redactUrl(sourceUrl.toString())}');
+      try {
+        await delete(sourceUrl.toString());
+      } catch (error) {
+        purerLog.warn(PurerLogCategory.network, '删除残留的源文件失败 error=$error');
+        return false;
+      }
+      result = _ApiResult.ok;
+    }
+    if (result != _ApiResult.ok) return false;
+
+    // The move may still run asynchronously on the server: give it a moment
+    // before deciding, then trust the source path itself.
+    var gone = false;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      if (!await _exists(sourceUrl)) {
+        gone = true;
+        break;
+      }
+      await Future<void>.delayed(Duration(milliseconds: 300 * (attempt + 1)));
+    }
+    if (!gone) return false;
+    unawaited(_removeOpenListBackups(sourceUrl, token, root));
+    return true;
+  }
+
+  // OpenList's WebDAV MOVE leaves `.openlist-backup-<uuid>` next to the source
+  // when its rollback ran on a drive whose rename failed. They are the
+  // server's own scratch folders (never user content), so a verified move
+  // tidies them away instead of leaving them in a media folder.
+  static final RegExp _openListBackupName = RegExp(r'^\.openlist-backup-[0-9a-fA-F-]{36}$');
+
+  Future<void> _removeOpenListBackups(Uri sourceUrl, String token, String root) async {
+    final folderPath = _apiDirOf(_apiPathOf(sourceUrl));
+    final answer = _apiAnswer(
+      await _apiRequest(_apiUri(root, 'api/fs/list'), method: 'POST', token: token, body: {
+        'path': folderPath,
+        'page': 1,
+        'per_page': 200,
+        'refresh': false,
+      }),
+    );
+    final data = answer?['data'];
+    final content = data is Map ? data['content'] : null;
+    if (content is! List) return;
+    for (final item in content) {
+      if (item is! Map) continue;
+      final name = item['name'];
+      if (name is! String || !_openListBackupName.hasMatch(name)) continue;
+      final deleted = _apiAnswer(
+        await _apiRequest(_apiUri(root, 'api/fs/remove'), method: 'POST', token: token, body: {
+          'dir': folderPath,
+          'names': [name],
+        }),
+      );
+      final code = deleted?['code'];
+      purerLog.info(PurerLogCategory.network, '清理服务器移动残留的备份目录 $name code=$code');
+    }
+  }
+
+  // parent of an API path, keeping the leading slash and dropping the last
+  // segment; a top-level path has the root as its parent
+  static String _apiDirOf(String path) {
+    var value = path;
+    while (value.length > 1 && value.endsWith('/')) {
+      value = value.substring(0, value.length - 1);
+    }
+    final index = value.lastIndexOf('/');
+    return index <= 0 ? '/' : value.substring(0, index);
+  }
+
+  static String _apiNameOf(String path) {
+    var value = path;
+    while (value.length > 1 && value.endsWith('/')) {
+      value = value.substring(0, value.length - 1);
+    }
+    final index = value.lastIndexOf('/');
+    return decodeCloudSegment(index < 0 ? value : value.substring(index + 1));
+  }
+
+  Future<_ApiResult> _apiMove(String sourceDir, String destinationDir, String name, String token, String root) async {
+    final response = await _apiRequest(
+      _apiUri(root, 'api/fs/move'),
+      method: 'POST',
+      token: token,
+      body: {'src_dir': sourceDir, 'dst_dir': destinationDir, 'names': [name]},
+    );
+    final answer = _apiAnswer(response);
+    if (answer?['code'] == 200) return _ApiResult.ok;
+    // the destination is already there: either the file was moved by someone
+    // else, or the failed MOVE copied it without removing the source
+    if (answer?['code'] == 403) return _ApiResult.conflict;
+    _logApiFailure('移动', response, answer);
+    return _ApiResult.failed;
+  }
+
+  Future<_ApiResult> _apiRename(String path, String newName, String token, String root) async {
+    final response = await _apiRequest(
+      _apiUri(root, 'api/fs/rename'),
+      method: 'POST',
+      token: token,
+      body: {'path': path, 'name': newName},
+    );
+    final answer = _apiAnswer(response);
+    if (answer?['code'] == 200) return _ApiResult.ok;
+    if (answer?['code'] == 403) return _ApiResult.conflict;
+    _logApiFailure('重命名', response, answer);
+    return _ApiResult.failed;
   }
 
   // uploads a whole file, used by the shared video thumbnail cache. A missing

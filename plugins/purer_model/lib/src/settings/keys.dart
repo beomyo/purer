@@ -235,9 +235,17 @@ class SettingKeys {
   static const cloudFolderStatsKey = 'cloud_folder_stats';
   // last scroll offset per folder, to resume where the user stopped
   static const cloudFolderScrollPositionsKey = 'cloud_folder_scroll_positions';
+  // last picture opened per folder (index in the folder's image list)
+  static const cloudImageIndicesKey = 'cloud_image_indices';
   static const cloudHideCompletedFoldersKey = 'cloud_hide_completed_folders';
   static const cloudLastServerIdKey = 'cloud_last_server_id';
   static const cloudLastUrlKey = 'cloud_last_url';
+  // when the last location was written, for merging the shared browsing record
+  static const cloudLastLocationChangedAtKey = 'cloud_last_location_changed_at';
+  // keep the browsing record in sync through the shared cache folder
+  static const cloudProgressSyncKey = 'cloud_progress_sync';
+  // local browsing changes the shared record has not received yet
+  static const cloudProgressSyncPendingKey = 'cloud_progress_sync_pending';
   static const cloudSeamlessSwitchKey = 'cloud_seamless_switch';
   // cloud image decode quality: `standard`, `high` or `original`
   static const cloudThumbnailQualityKey = 'cloud_thumbnail_quality';
