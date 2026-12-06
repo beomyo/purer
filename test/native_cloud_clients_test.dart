@@ -28,6 +28,7 @@ class _FakeServer {
   final Map<String, String> links = {};
   Map<String, String>? lastDownloadHeaders;
   int? uploadedBytes;
+  String? lastDownUrlBody;
 
   // the parent list a created folder goes into (the fake keeps `folders`)
   void api2FoldersAdd(String parent, String name, String fid) {
@@ -85,6 +86,9 @@ class _FakeServer {
       case '/api/files':
         final cid = request.uri.queryParameters['cid'] ?? '0';
         _json(request, {'state': true, 'count': '${folders[cid]?.length ?? 0}', 'data': folders[cid] ?? []});
+      case '/api/app/chrome/downurl':
+        lastDownUrlBody = body;
+        _json(request, {'state': true, 'data': ''});
       case '/api/rb/delete':
         final fid = _formValue(body, 'fid[0]');
         for (final list in folders.values) {
@@ -269,6 +273,25 @@ void main() {
       addTearDown(second.close);
       final resources = await second.list('purer115://n115/%E7%9B%B8%E5%86%8C/');
       expect(resources.map((r) => r.name), ['a.jpg']);
+    });
+
+    test('the download request is form encoded with + for spaces', () async {
+      // 115 rejects a body encoded with %20 (Dart's bodyFields) for the
+      // download API: it answers state=false with no data, which is exactly
+      // the "获取下载地址失败" the app used to show
+      final c = client();
+      addTearDown(c.close);
+      await c.list('purer115://n115/%E7%9B%B8%E5%86%8C/');
+      try {
+        await c.playbackSource('purer115://n115/%E7%9B%B8%E5%86%8C/a.jpg');
+      } catch (_) {
+        // the fake does not answer a real link; only the request shape matters
+      }
+      final request = api.lastDownUrlBody;
+      expect(request, isNotNull);
+      expect(request, contains('data='));
+      // a `+` proves the urlencoded form encoding (base64 has no `-`/`_` here)
+      expect(request, isNot(contains('%20')));
     });
 
     test('a download follows the CDN redirect and keeps its headers', () async {

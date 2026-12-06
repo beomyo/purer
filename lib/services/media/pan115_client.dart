@@ -220,7 +220,7 @@ class Pan115Client implements CloudClient {
 
   // ---- transport ----
 
-  Future<dynamic> _requestJson(String method, String url, {Map<String, String>? query, Map<String, String>? form, bool checkLogin = true}) async {
+  Future<dynamic> _requestJson(String method, String url, {Map<String, String>? query, Map<String, String>? form, bool checkLogin = true, String? accept}) async {
     // the probe is itself a request: it takes its pacing slot first, then the
     // caller's own slot follows, so the very first call of a session is spaced
     // from the probe like any other pair
@@ -237,9 +237,18 @@ class Pan115Client implements CloudClient {
         bytes = response.bodyBytes;
         _absorbCookies(response.statusCode, response.headers);
       } else {
+        // 115's download API rejects a form body encoded with `%20` for spaces
+        // (Dart's `bodyFields`), answering `state: false` with no data; the
+        // reference sends `application/x-www-form-urlencoded` with `+`, so the
+        // body is encoded the same way here.
         final request = http.Request('POST', uri)
-          ..headers.addAll({..._cookies, 'User-Agent': userAgent})
-          ..bodyFields = {...?form};
+          ..headers.addAll({
+            ..._cookies,
+            'User-Agent': userAgent,
+            'Content-Type': 'application/x-www-form-urlencoded',
+            if (accept != null) 'Accept': accept,
+          })
+          ..body = (form ?? const {}).entries.map((e) => '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}').join('&');
         final response = await _client.send(request).timeout(const Duration(seconds: 45));
         status = response.statusCode;
         bytes = await response.stream.toBytes();
@@ -453,6 +462,9 @@ class Pan115Client implements CloudClient {
       query: {'t': '${DateTime.now().millisecondsSinceEpoch ~/ 1000}'},
       form: {'data': encoded},
       checkLogin: false,
+      // the reference asks for a JSON answer; without it the API may answer
+      // with an empty body
+      accept: 'application/json',
     );
     final encodedData = body is Map ? '${body['data'] ?? ''}' : '';
     if (encodedData.isEmpty) {
