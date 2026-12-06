@@ -8,6 +8,7 @@ import 'package:purer/model/source/cloud/cloud_server.dart';
 import 'package:purer/services/log/purer_log.dart';
 import 'package:purer/services/media/cloud_client.dart';
 import 'package:purer/services/media/cloud_traffic.dart';
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 
@@ -51,10 +52,14 @@ class UcClient implements CloudClient {
   final Map<String, _UcLink> _links = {};
   // the API host, injectable so the tests can point the client at a local fake
   final String _endpoint;
+  // the OSS host builder, overridable so the tests can reach a local fake
+  // instead of Aliyun (the real one is `https://<bucket>.<upload host>`)
+  final String Function(String bucket, String uploadUrl)? _ossHost;
 
-  new(this.server, {this.onCookie, String? endpoint})
+  new(this.server, {this.onCookie, String? endpoint, String Function(String bucket, String uploadUrl)? ossHost})
     : _cookie = server.cookie,
-      _endpoint = endpoint ?? UcClient.apiBase {
+      _endpoint = endpoint ?? UcClient.apiBase,
+      _ossHost = ossHost {
     final httpClient = HttpClient()
       ..connectionTimeout = const Duration(seconds: 20)
       ..idleTimeout = const Duration(seconds: 8);
@@ -374,6 +379,239 @@ class UcClient implements CloudClient {
   }
 
   @override
+  // ---- writing (the shared thumbnail cache) ----
+
+  @override
+  bool get canWrite => true;
+
+  // Creates a folder and its missing parents. UC answers a "same name"
+  // conflict when the folder already exists, which is the desired state.
+  @override
+  Future<void> makeDirectory(String url) async {
+    final path = _pathOf(url);
+    if (path.isEmpty) return;
+    final parentPath = _parentOf(path);
+    final name = _nameOf(path);
+    final cached = _fids[path];
+    if (cached != null) return;
+    final parentFid = await _fidForPath(parentPath);
+    try {
+      final body = await _request(
+        '/file',
+        method: 'POST',
+        body: {'dir_init_lock': false, 'dir_path': '', 'file_name': name, 'pdir_fid': parentFid},
+      );
+      // the new folder's id, so the next upload does not have to list for it
+      final data = body is Map ? body['data'] : null;
+      final fid = data is Map ? '${data['fid'] ?? ''}' : '';
+      if (fid.isNotEmpty) _fids[path] = fid;
+    } on CloudException catch (error) {
+      // the folder already exists, which is the desired state (UC reports it
+      // as a same-name conflict). Any other failure is real.
+      if (error.message.contains('同名') || error.message.contains('already') || error.message.contains('已存在')) return;
+      rethrow;
+    }
+  }
+
+  // Uploads a whole file through UC's multipart flow, ported from the
+  // reference driver (`drivers/quark_uc` `Put`/`upPre`/`upPart`/`upCommit`):
+  // create an upload task, get a per-part signature, PUT to Aliyun OSS, then
+  // complete it with the callback the provider supplied. The cache only writes
+  // small files, so a single part covers them.
+  @override
+  Future<void> putBytes(String url, Uint8List bytes, {String contentType = 'application/octet-stream'}) async {
+    final path = _pathOf(url);
+    final parentPath = _parentOf(path);
+    final name = _nameOf(path);
+    final parentFid = await _fidForPath(parentPath);
+
+    // UC does not overwrite: drop a file of the same name first, so a rebuilt
+    // frame replaces the old one instead of being rejected
+    final existing = _entries[url];
+    final known = existing ?? (await _tryEntry(url));
+    if (known != null) {
+      await _request('/file/delete', method: 'POST', body: {
+        'action_type': 1,
+        'exclude_fids': <String>[],
+        'filelist': [known.id],
+      });
+      _entries.remove(url);
+    }
+
+    final now = DateTime.now();
+    final pre = await _request('/file/upload/pre', method: 'POST', body: {
+      'ccp_hash_update': true,
+      'dir_name': '',
+      'file_name': name,
+      'format_type': contentType,
+      'l_created_at': now.millisecondsSinceEpoch,
+      'l_updated_at': now.millisecondsSinceEpoch,
+      'pdir_fid': parentFid,
+      'size': bytes.length,
+    });
+    final preData = pre is Map ? pre['data'] : null;
+    final metadata = pre is Map ? pre['metadata'] : null;
+    if (preData is! Map || metadata is! Map) {
+      throw const CloudException('UC 上传初始化失败');
+    }
+    final taskId = '${preData['task_id'] ?? ''}';
+    final uploadId = '${preData['upload_id'] ?? ''}';
+    final objKey = '${preData['obj_key'] ?? ''}';
+    final bucket = '${preData['bucket'] ?? ''}';
+    final uploadUrl = '${preData['upload_url'] ?? ''}';
+    final authInfo = '${preData['auth_info'] ?? ''}';
+    final callback = preData['callback'];
+    final partSize = int.tryParse('${metadata['part_size'] ?? '0'}') ?? 0;
+    if (taskId.isEmpty || uploadId.isEmpty || objKey.isEmpty || bucket.isEmpty) {
+      throw const CloudException('UC 上传初始化失败');
+    }
+    // one part is enough unless the provider insists on a smaller part size
+    if (partSize > 0 && bytes.length > partSize) {
+      throw const CloudException('UC 上传分片过大', statusCode: 413);
+    }
+
+    // `upload_url` is the host root with a scheme; the driver slices its first
+    // seven characters ("https:/") and appends ".apiEndpoint"
+    final host = _ossHost?.call(bucket, uploadUrl) ?? _defaultOssHost(bucket, uploadUrl);
+    final etag = await _uploadPart(
+      host: host,
+      bucket: bucket,
+      objKey: objKey,
+      uploadId: uploadId,
+      partNumber: 1,
+      bytes: bytes,
+      contentType: contentType,
+      taskId: taskId,
+      authInfo: authInfo,
+    );
+    await _commitMultipart(
+      host: host,
+      bucket: bucket,
+      objKey: objKey,
+      uploadId: uploadId,
+      callback: callback,
+      etag: etag,
+      taskId: taskId,
+      authInfo: authInfo,
+    );
+    await _request('/file/upload/finish', method: 'POST', body: {'obj_key': objKey, 'task_id': taskId});
+    // a freshly uploaded file has no id in the listing yet; ask for it on the
+    // next use instead of guessing
+    _entries.remove(url);
+    purerLog.debug(PurerLogCategory.cache, 'UC 上传 ${PurerLog.redactUrl(url)} bytes=${bytes.length}');
+  }
+
+  Future<_UcEntry?> _tryEntry(String url) async {
+    try {
+      return await _entryFor(url);
+    } on CloudException {
+      return null;
+    }
+  }
+
+  static const String _ossUserAgent = 'aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit';
+
+  // The provider signs a canonical string per part; the signature is requested
+  // from `/file/upload/auth` rather than computed locally
+  Future<String> _uploadPart({
+    required String host,
+    required String bucket,
+    required String objKey,
+    required String uploadId,
+    required int partNumber,
+    required Uint8List bytes,
+    required String contentType,
+    required String taskId,
+    required String authInfo,
+  }) async {
+    final timeStr = HttpDate.format(DateTime.now().toUtc());
+    final authMeta =
+        'PUT\n\n$contentType\n$timeStr\n'
+        'x-oss-date:$timeStr\n'
+        'x-oss-user-agent:$_ossUserAgent\n'
+        '/$bucket/$objKey?partNumber=$partNumber&uploadId=$uploadId';
+    final auth = await _request('/file/upload/auth', method: 'POST', body: {
+      'auth_info': authInfo,
+      'auth_meta': authMeta,
+      'task_id': taskId,
+    });
+    final authKey = auth is Map && auth['data'] is Map ? '${(auth['data'] as Map)['auth_key'] ?? ''}' : '';
+    if (authKey.isEmpty) throw const CloudException('UC 上传签名失败');
+    final uri = Uri.parse('$host/$objKey').replace(queryParameters: {'partNumber': '$partNumber', 'uploadId': uploadId});
+    final request = http.Request('PUT', uri)
+      ..headers.addAll({
+        'Authorization': authKey,
+        'Content-Type': contentType,
+        'Referer': 'https://pan.quark.cn/',
+        'x-oss-date': timeStr,
+        'x-oss-user-agent': _ossUserAgent,
+      })
+      ..bodyBytes = bytes;
+    final response = await _client.send(request).timeout(const Duration(seconds: 120));
+    await response.stream.drain<void>();
+    if (response.statusCode != 200) {
+      throw CloudException('UC 上传失败', statusCode: response.statusCode);
+    }
+    return response.headers['etag'] ?? '';
+  }
+
+  // Completes the multipart upload with the provider's callback attached, so
+  // the file is committed into the account
+  Future<void> _commitMultipart({
+    required String host,
+    required String bucket,
+    required String objKey,
+    required String uploadId,
+    required Object? callback,
+    required String etag,
+    required String taskId,
+    required String authInfo,
+  }) async {
+    final timeStr = HttpDate.format(DateTime.now().toUtc());
+    final xml = '<?xml version="1.0" encoding="UTF-8"?>\n<CompleteMultipartUpload>\n'
+        '<Part>\n<PartNumber>1</PartNumber>\n<ETag>$etag</ETag>\n</Part>\n'
+        '</CompleteMultipartUpload>';
+    final contentMd5 = base64Encode(crypto.md5.convert(utf8.encode(xml)).bytes);
+    final callbackJson = jsonEncode(callback ?? const {});
+    final callbackBase64 = base64Encode(utf8.encode(callbackJson));
+    final authMeta =
+        'POST\n$contentMd5\napplication/xml\n$timeStr\n'
+        'x-oss-callback:$callbackBase64\n'
+        'x-oss-date:$timeStr\n'
+        'x-oss-user-agent:$_ossUserAgent\n'
+        '/$bucket/$objKey?uploadId=$uploadId';
+    final auth = await _request('/file/upload/auth', method: 'POST', body: {
+      'auth_info': authInfo,
+      'auth_meta': authMeta,
+      'task_id': taskId,
+    });
+    final authKey = auth is Map && auth['data'] is Map ? '${(auth['data'] as Map)['auth_key'] ?? ''}' : '';
+    if (authKey.isEmpty) throw const CloudException('UC 上传签名失败');
+    final uri = Uri.parse('$host/$objKey').replace(queryParameters: {'uploadId': uploadId});
+    final request = http.Request('POST', uri)
+      ..headers.addAll({
+        'Authorization': authKey,
+        'Content-MD5': contentMd5,
+        'Content-Type': 'application/xml',
+        'Referer': 'https://pan.quark.cn/',
+        'x-oss-callback': callbackBase64,
+        'x-oss-date': timeStr,
+        'x-oss-user-agent': _ossUserAgent,
+      })
+      ..body = xml;
+    final response = await _client.send(request).timeout(const Duration(seconds: 120));
+    final body = await response.stream.bytesToString();
+    if (response.statusCode != 200) {
+      throw CloudException('UC 上传提交失败：$body', statusCode: response.statusCode);
+    }
+  }
+
+  static String _defaultOssHost(String bucket, String uploadUrl) {
+    final rest = uploadUrl.replaceFirst(RegExp(r'^https?://'), '');
+    final trimmed = rest.endsWith('/') ? rest.substring(0, rest.length - 1) : rest;
+    return 'https://$bucket.$trimmed';
+  }
+
   // see `Pan115Client.primeFolder`: a folder id that was only in memory is
   // recovered by listing its parent
   @override
@@ -457,6 +695,19 @@ class UcClient implements CloudClient {
     final sameFolder = _parentOf(fromPath) == _parentOf(toPath);
     final entry = await _entryFor(fromUrl);
 
+    final conflicting = await _existingDestination(toPath, fromPath);
+    if (conflicting != null) {
+      if (!overwrite) throw const CloudException('目标位置已存在同名文件', statusCode: 412);
+      // UC never overwrites: the cache's move replaces a stale file, so the
+      // old one is deleted first
+      await _request('/file/delete', method: 'POST', body: {
+        'action_type': 1,
+        'exclude_fids': <String>[],
+        'filelist': [conflicting.id],
+      });
+      _entries.remove(_urlForPath(toPath));
+    }
+
     if (!sameFolder) {
       final targetFid = await _fidForPath(_parentOf(toPath));
       await _request('/file/move', method: 'POST', body: {
@@ -475,6 +726,37 @@ class UcClient implements CloudClient {
     _entries[movedUrl] = entry;
     if (entry.isFolder) _fids[toPath] = entry.id;
     purerLog.info(PurerLogCategory.network, 'UC MOVE ${PurerLog.redactUrl(fromUrl)} -> ${PurerLog.redactUrl(toUrl)}');
+  }
+
+  // whether another entry already has the destination name, and its id. The
+  // move's own source is not counted, so a pure rename never deletes itself.
+  Future<_UcEntry?> _existingDestination(String toPath, String fromPath) async {
+    final parentPath = _parentOf(toPath);
+    final name = _nameOf(toPath);
+    try {
+      final parentFid = await _fidForPath(parentPath);
+      final body = await _request(
+        '/file/sort',
+        query: {'pdir_fid': parentFid, '_page': '1', '_size': '100', '_fetch_total': '1', 'fetch_all_file': '1', 'fetch_risk_file_name': '1'},
+      );
+      final data = body is Map ? body['data'] : null;
+      final list = data is Map && data['list'] is List ? data['list'] as List : const [];
+      for (final raw in list) {
+        if (raw is! Map) continue;
+        if (htmlUnescape('${raw['file_name'] ?? ''}') != name) continue;
+        final id = '${raw['fid'] ?? raw['cid'] ?? ''}';
+        if (id.isEmpty) continue;
+        // the source itself (same entry, same folder or a move that keeps the
+        // name) is not a conflict
+        if (_parentOf(toPath) == _parentOf(fromPath) && _nameOf(fromPath) == name && _entries[_urlForPath(fromPath)]?.id == id) {
+          return null;
+        }
+        return _UcEntry(id: id, isFolder: _isFolder(raw));
+      }
+    } catch (_) {
+      // an unreadable destination is left to the move call itself
+    }
+    return null;
   }
 
   // UC escapes `&`, `<` and the like in names; the bytes are valid UTF-8

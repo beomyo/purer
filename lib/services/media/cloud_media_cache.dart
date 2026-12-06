@@ -7,7 +7,6 @@ import 'package:purer/model/source/cloud/cloud_resource.dart';
 import 'package:purer/services/common/cloud_registry.dart';
 import 'package:purer/services/log/purer_log.dart';
 import 'package:purer/services/media/cloud_client.dart';
-import 'package:purer/services/media/webdav_client.dart';
 import 'package:purer/utils/cloud_url.dart';
 import 'package:flutter/foundation.dart';
 
@@ -207,11 +206,13 @@ class CloudMediaCache {
     return true;
   }
 
-  WebDavClient? _client() {
+  // The cache server must be writable (it creates folders and uploads frames):
+  // WebDAV and UC can host it, 115 cannot (its upload is a separate protocol).
+  CloudClient? _client() {
     final server = settings.cloudThumbnailCacheServer;
     if (server == null) return null;
     final client = cloudRegistry.clientForServer(server);
-    return client is WebDavClient ? client : null;
+    return client != null && client.canWrite ? client : null;
   }
 
   // path of a source URL relative to its service root, still percent-encoded.
@@ -765,7 +766,7 @@ class CloudMediaCache {
     return newName;
   }
 
-  Future<bool> _moveCacheFile(WebDavClient client, String fromUrl, String targetDir, String fileName) async {
+  Future<bool> _moveCacheFile(CloudClient client, String fromUrl, String targetDir, String fileName) async {
     final targetUrl = '$targetDir${Uri.encodeComponent(fileName)}';
     if (targetUrl == fromUrl) return false;
     try {
@@ -895,7 +896,7 @@ class CloudMediaCache {
 
   // uploads into the mirror, creating the folders leading to it, and retries
   // once when the destination or a parent was removed on the server
-  Future<void> _putEnsured(WebDavClient client, String url, Uint8List bytes, {required String contentType}) async {
+  Future<void> _putEnsured(CloudClient client, String url, Uint8List bytes, {required String contentType}) async {
     await _ensureFolder(client, url);
     try {
       await client.putBytes(url, bytes, contentType: contentType);
@@ -912,7 +913,7 @@ class CloudMediaCache {
   }
 
   // creates the folders leading to a file
-  Future<void> _ensureFolder(WebDavClient client, String fileUrl) {
+  Future<void> _ensureFolder(CloudClient client, String fileUrl) {
     return _ensureDirectory(client, fileUrl.substring(0, fileUrl.lastIndexOf('/') + 1));
   }
 
@@ -920,7 +921,7 @@ class CloudMediaCache {
   // when the parent of a MKCOL target does not exist (MKCOL does not create
   // intermediate collections). Concurrent uploads into the same folder share
   // one creation instead of racing the same MKCOLs.
-  Future<void> _ensureDirectory(WebDavClient client, String folder) {
+  Future<void> _ensureDirectory(CloudClient client, String folder) {
     if (_ensured.contains(folder)) return Future.value();
     final pending = _ensuring[folder];
     if (pending != null) return pending;
@@ -932,7 +933,7 @@ class CloudMediaCache {
     return future;
   }
 
-  Future<void> _createDirectories(WebDavClient client, String folder) async {
+  Future<void> _createDirectories(CloudClient client, String folder) async {
     final root = _rootUrl();
     if (root == null) return;
     // recreate the chosen cache folder if it was removed on the server, but

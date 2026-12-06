@@ -264,6 +264,19 @@ class Pan115Client implements CloudClient {
 
   static int _errnoOf(Map body) => int.tryParse('${body['errno'] ?? body['errNo'] ?? ''}') ?? 0;
 
+  // 115's upload is a separate protocol (an encrypted init call, a signed
+  // Aliyun OSS upload and a commit), which this client does not implement: the
+  // shared cache cannot live on a 115 account.
+  @override
+  bool get canWrite => false;
+
+  @override
+  Future<void> makeDirectory(String url) async => throw const CloudException('115 暂不支持用作缩略图缓存', statusCode: 501);
+
+  @override
+  Future<void> putBytes(String url, Uint8List bytes, {String contentType = 'application/octet-stream'}) async =>
+      throw const CloudException('115 暂不支持用作缩略图缓存', statusCode: 501);
+
   // ---- contract ----
 
   @override

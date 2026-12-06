@@ -89,6 +89,19 @@ abstract class CloudClient {
   // inside the same parent.
   Future<void> move(String fromUrl, String toUrl, {bool overwrite = false});
 
+  // creates a folder and its missing parents. Already existing levels are not
+  // an error (the desired state is reached). A backend without write support
+  // reports 501 so the shared cache can tell "cannot host it" from "failed".
+  Future<void> makeDirectory(String url);
+
+  // uploads a whole file, replacing an existing one. Used by the shared
+  // thumbnail cache, whose files are small (a frame or a sprite sheet).
+  Future<void> putBytes(String url, Uint8List bytes, {String contentType = 'application/octet-stream'});
+
+  // whether this backend can host the shared thumbnail cache, which needs to
+  // create folders and upload files
+  bool get canWrite;
+
   // verifies that the server can be reached and browsed
   Future<void> testConnection();
 

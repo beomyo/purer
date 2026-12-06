@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'dart:typed_data';
+
 import 'package:purer/model/source/cloud/cloud_server.dart';
 import 'package:purer/services/media/cloud_client.dart';
 import 'package:purer/services/media/pan115_client.dart';
@@ -25,6 +27,13 @@ class _FakeServer {
   // answers returned by the direct link endpoint, by file id
   final Map<String, String> links = {};
   Map<String, String>? lastDownloadHeaders;
+  int? uploadedBytes;
+
+  // the parent list a created folder goes into (the fake keeps `folders`)
+  void api2FoldersAdd(String parent, String name, String fid) {
+    folders.putIfAbsent(parent, () => []).add({'fid': fid, 'file_name': name, 'file': false, 'size': 0, 'updated_at': 1700000000000});
+    folders[fid] = [];
+  }
 
   new(this.cookie, {this.pan115 = true});
 
@@ -38,6 +47,7 @@ class _FakeServer {
   Future<void> stop() => _server.close(force: true);
 
   String get base => 'http://127.0.0.1:${_server.port}/api';
+  int get port => _server.port;
 
   void addFolder(String parentCid, String name, String cid) {
     folders.putIfAbsent(parentCid, () => []).add(pan115
@@ -56,12 +66,12 @@ class _FakeServer {
     final path = request.uri.path;
     requests.add('${request.method} $path${request.uri.query}');
     // the CDN hosts do not inspect the account cookie
-    if (!path.startsWith('/cdn/') && !_cookieOk(request)) {
+    if (!path.startsWith('/cdn/') && path != '/obj/key.jpg' && !_cookieOk(request)) {
       request.response.statusCode = 401;
       await request.response.close();
       return;
     }
-    final body = request.method == 'POST' ? await utf8.decoder.bind(request).join() : '';
+    final body = request.method == 'POST' && path.startsWith('/api/') ? await utf8.decoder.bind(request).join() : '';
     switch (path) {
       case '/api/files/index_info':
         _json(request, {'state': true, 'data': {'user_id': 42}});
@@ -94,6 +104,46 @@ class _FakeServer {
         request.response.headers.contentType = ContentType('image', 'jpeg');
         request.response.add([1, 2, 3, 4]);
         await request.response.close();
+      case '/api/file':
+        final decoded = jsonDecode(body) as Map;
+        final name = '${decoded['file_name'] ?? ''}';
+        final parent = '${decoded['pdir_fid'] ?? '0'}';
+        final existing = (folders[parent] ?? []).any((item) => item['file_name'] == name);
+        if (existing) {
+          _json(request, {'code': 32008, 'message': 'file is doloading[同名冲突]'});
+          return;
+        }
+        api2FoldersAdd(parent, name, 'fid-$name');
+        _json(request, {'code': 0, 'data': {'fid': 'fid-$name'}});
+      case '/api/file/upload/pre':
+        _json(request, {
+          'code': 0,
+          'data': {
+            'task_id': 'task-1',
+            'upload_id': 'upload-1',
+            'obj_key': 'obj/key.jpg',
+            'bucket': 'bucket',
+            'upload_url': 'https://oss.example',
+            'auth_info': 'auth-info',
+            'callback': {'callbackUrl': 'https://callback', 'callbackBody': 'body'},
+            'fid': 'fid-new',
+          },
+          'metadata': {'part_size': 10485760},
+        });
+      case '/api/file/upload/auth':
+        _json(request, {'code': 0, 'data': {'auth_key': 'auth-key'}});
+      case '/api/file/upload/finish':
+        _json(request, {'code': 0, 'data': {}});
+      case '/obj/key.jpg':
+        // the part upload (PUT) and the multipart commit (POST) share a path
+        final part = await _readBytes(request);
+        if (request.method == 'PUT') {
+          uploadedBytes = part.length;
+          request.response.headers.set('etag', 'etag-1');
+        }
+        request.response.statusCode = 200;
+        request.response.write(request.method == 'PUT' ? '' : '<CompleteMultipartUploadResult/>');
+        await request.response.close();
       case '/api/file/sort':
         final fid = request.uri.queryParameters['pdir_fid'] ?? '0';
         _json(request, {
@@ -123,6 +173,14 @@ class _FakeServer {
     if (value == null) return false;
     // accept the configured cookie and any rotated one issued by this fake
     return value.contains('__puus=') || value == cookie;
+  }
+
+  static Future<List<int>> _readBytes(HttpRequest request) async {
+    final builder = BytesBuilder();
+    await for (final chunk in request) {
+      builder.add(chunk);
+    }
+    return builder.takeBytes();
   }
 
   static String _formValue(String body, String name) {
@@ -245,7 +303,12 @@ void main() {
     });
     tearDown(() => api.stop());
 
-    UcClient client() => UcClient(CloudServer(id: 'nuc', name: 'UC', type: CloudServerType.uc, cookie: cookie), endpoint: api.base);
+    UcClient client() => UcClient(
+      CloudServer(id: 'nuc', name: 'UC', type: CloudServerType.uc, cookie: cookie),
+      endpoint: api.base,
+      // the fake serves the OSS upload under its own origin
+      ossHost: (bucket, uploadUrl) => 'http://127.0.0.1:${api.port}',
+    );
 
     test('lists folders and files, unescaping names', () async {
       final c = client();
@@ -273,6 +336,46 @@ void main() {
       await c.list('pureruc://nuc/%E7%85%A7%E7%89%87/');
       await c.move('pureruc://nuc/%E7%85%A7%E7%89%87/b.mp4', 'pureruc://nuc/%E7%85%A7%E7%89%87/c.mp4');
       expect(api.requests.any((r) => r.startsWith('POST /api/file/rename')), isTrue);
+    });
+
+    test('a folder can be created and a file uploaded (the shared cache)', () async {
+      final c = client();
+      addTearDown(c.close);
+      await c.list('pureruc://nuc/');
+      await c.makeDirectory('pureruc://nuc/%E7%85%A7%E7%89%87/%E7%BC%93%E5%AD%98/');
+      expect(api.requests.where((r) => r.startsWith('POST /api/file')), isNotEmpty);
+
+      await c.putBytes('pureruc://nuc/%E7%85%A7%E7%89%87/%E7%BC%93%E5%AD%98/frame.jpg', Uint8List.fromList([1, 2, 3, 4]));
+      expect(api.uploadedBytes, 4);
+      expect(api.requests.any((r) => r.startsWith('POST /api/file/upload/finish')), isTrue);
+    });
+
+    test('creating an existing folder is not an error', () async {
+      final c = client();
+      addTearDown(c.close);
+      await c.list('pureruc://nuc/');
+      await c.makeDirectory('pureruc://nuc/%E6%96%B0%E6%96%87%E4%BB%B6%E5%A4%B9/');
+      // the second call hits the fake's same-name conflict
+      await c.makeDirectory('pureruc://nuc/%E6%96%B0%E6%96%87%E4%BB%B6%E5%A4%B9/');
+    });
+
+    test('a move replaces an existing destination when it may overwrite', () async {
+      final c = client();
+      addTearDown(c.close);
+      api.addFolder('0', '目标', '30');
+      api.registerPath('目标', '30');
+      api.addFile('30', 'c.mp4', '300', '');
+      await c.list('pureruc://nuc/%E7%85%A7%E7%89%87/');
+      await c.list('pureruc://nuc/%E7%9B%AE%E6%A0%87/');
+
+      // without overwrite the conflict is reported, not silently merged
+      await expectLater(
+        c.move('pureruc://nuc/%E7%85%A7%E7%89%87/b.mp4', 'pureruc://nuc/%E7%9B%AE%E6%A0%87/c.mp4'),
+        throwsA(isA<CloudException>().having((e) => e.statusCode, 'status', 412)),
+      );
+      await c.move('pureruc://nuc/%E7%85%A7%E7%89%87/b.mp4', 'pureruc://nuc/%E7%9B%AE%E6%A0%87/c.mp4', overwrite: true);
+      expect(api.requests.any((r) => r.startsWith('POST /api/file/delete')), isTrue);
+      expect(api.requests.any((r) => r.startsWith('POST /api/file/move')), isTrue);
     });
 
     test('html escaped names are restored', () {

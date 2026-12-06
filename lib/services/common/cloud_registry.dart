@@ -1,4 +1,5 @@
 import 'package:purer/model/settings/settings.dart';
+import 'package:flutter/foundation.dart';
 import 'package:purer/model/source/cloud/cloud_server.dart';
 import 'package:purer/services/log/purer_log.dart';
 import 'package:purer/services/media/cloud_client.dart';
@@ -124,6 +125,20 @@ class CloudRegistry {
     } finally {
       client.close();
     }
+  }
+
+  // registers a client built outside the registry (the tests point the native
+  // clients at a local fake)
+  @visibleForTesting
+  void setClientForTest(String serverId, CloudClient client) {
+    _clients.remove(serverId)?.$2.close();
+    final server = settings.cloudServers.firstWhere((s) => s.id == serverId);
+    _clients[serverId] = (server, client);
+  }
+
+  @visibleForTesting
+  void removeClientForTest(String serverId) {
+    _clients.remove(serverId)?.$2.close();
   }
 
   // forgets the cached metadata of one path (after a move, rename or delete),

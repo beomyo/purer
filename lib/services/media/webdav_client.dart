@@ -83,6 +83,9 @@ class WebDavClient implements CloudClient {
   Future<void> primeFolder(String url) async {}
 
   @override
+  bool get canWrite => true;
+
+  @override
   Future<CloudPlaybackSource> playbackSource(String url) async => CloudPlaybackSource(url, headers: requestHeaders);
 
   // one line per request, with what a diagnosis needs: operation, target,
@@ -436,6 +439,7 @@ class WebDavClient implements CloudClient {
   // uploads a whole file, used by the shared video thumbnail cache. A missing
   // parent collection is reported to the caller (404/409), which can create it
   // with `makeDirectory` and retry.
+  @override
   Future<void> putBytes(String url, Uint8List bytes, {String contentType = 'application/octet-stream'}) {
     final requestUrl = resolve(url);
     final started = DateTime.now();
@@ -474,6 +478,7 @@ class WebDavClient implements CloudClient {
 
   // creates a collection. WebDAV answers 405 when it already exists on many
   // servers, which is the desired state anyway.
+  @override
   Future<void> makeDirectory(String url) {
     final requestUrl = resolve(url);
     final transfer = cloudTraffic.begin('MKCOL', requestUrl.toString());

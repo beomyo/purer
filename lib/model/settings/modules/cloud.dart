@@ -488,18 +488,21 @@ mixin CloudSettings on SettingsAccess {
 
   set cloudThumbnailCacheFolderUrl(String? newValue) => set(SettingKeys.cloudThumbnailCacheFolderUrlKey, newValue);
 
-  // the shared cache is a WebDAV feature: it mirrors files into a folder and
-  // uploads frames there, which the native 115/UC backends do not support. A
-  // cache that points at one of those is treated as unconfigured instead of
-  // failing every upload.
+  // The shared cache creates folders and uploads frames, so it needs a
+  // write-capable service: WebDAV or UC. 115's upload is a separate protocol
+  // the app does not implement, so pointing the cache at a 115 account is
+  // treated as unconfigured instead of failing every upload.
   CloudServer? get cloudThumbnailCacheServer {
     final id = cloudThumbnailCacheServerId;
     if (id == null || id.isEmpty) return null;
     for (final server in cloudServers) {
-      if (server.id == id) return server.isWebDav ? server : null;
+      if (server.id == id) return server.type == CloudServerType.pan115 ? null : server;
     }
     return null;
   }
+
+  // whether a service can host the shared cache (the picker offers these)
+  static bool canHostSharedCache(CloudServer server) => server.type != CloudServerType.pan115;
 
   bool get cloudThumbnailCacheConfigured => cloudThumbnailCacheServer != null && (cloudThumbnailCacheFolderUrl?.isNotEmpty ?? false);
 

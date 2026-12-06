@@ -277,9 +277,9 @@ class CloudSettingsPage extends StatelessWidget {
           title: context.l10n.cloudThumbnailCachePickFolder,
           initialServerId: settings.cloudThumbnailCacheServerId,
           initialFolder: settings.cloudThumbnailCacheFolderUrl,
-          // the mirror is written through the cache server itself, which the
-          // native 115/UC backends do not support
-          webDavOnly: true,
+          // the mirror is written through the cache server itself: 115 cannot
+          // host it (its upload is a separate protocol), WebDAV and UC can
+          writableOnly: true,
         ),
       ),
     );
