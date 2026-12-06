@@ -36,7 +36,8 @@ class _FakeDav {
 
   // collection keys always end with a slash; file paths never do
   static String _key(String path) => path.endsWith('/') ? path : '$path/';
-  static String _href(String path) => path.split('/').map((s) => s.isEmpty ? s : Uri.encodeComponent(Uri.decodeComponent(s))).join('/');
+  // a real server answers with the path it was asked for, percent-encoded
+  static String _href(String path) => Uri(path: path).toString();
 
   Future<void> _handle(HttpRequest request) async {
     final path = Uri.decodeComponent(request.uri.path);
@@ -153,5 +154,66 @@ void main() {
 
     expect(dav.files, ['/dav/UC/cache/115/f1/00.10.00_vid.mp4.jpg']);
     expect(dav.received.where((line) => line.startsWith('MOVE')), isEmpty);
+  });
+
+  test('moving several videos mixes renames and folder moves', () async {
+    dav.addDir('/dav/115/f1/');
+    dav.addDir('/dav/115/f2/');
+    dav.addFile('/dav/UC/cache/115/f1/00.10.00_vid.mp4.jpg');
+    dav.addFile('/dav/UC/cache/115/f1/00.10.00_vid.mp4~5x5.jpg');
+    dav.addFile('/dav/UC/cache/115/f1/00.02.00_other.mp4.jpg');
+
+    await cloudMediaCache.moveEntries({
+      // a move that also renames
+      '${dav.root}115/f1/vid.mp4': '${dav.root}115/f2/renamed.mp4',
+      // a move into a nested folder that has no mirror yet
+      '${dav.root}115/f1/other.mp4': '${dav.root}115/f2/deep/er/other.mp4',
+    });
+
+    expect(dav.files, containsAll([
+      '/dav/UC/cache/115/f2/00.10.00_renamed.mp4.jpg',
+      '/dav/UC/cache/115/f2/00.10.00_renamed.mp4~5x5.jpg',
+      '/dav/UC/cache/115/f2/deep/er/00.02.00_other.mp4.jpg',
+    ]));
+    expect(dav.files.where((f) => f.startsWith('/dav/UC/cache/115/f1/')), isEmpty);
+  });
+
+  test('names with spaces and non-ascii characters survive the move', () async {
+    dav.addDir('/dav/115/獣会 子目录/');
+    dav.addDir('/dav/115/目标 文件夹/');
+    dav.addFile('/dav/UC/cache/115/獣会 子目录/00.10.00_视频 一.mp4.jpg');
+    dav.addFile('/dav/UC/cache/115/獣会 子目录/00.10.00_视频 一.mp4~4x4.jpg');
+
+    await cloudMediaCache.moveEntries({
+      '${dav.root}115/%E7%8D%A3%E4%BC%9A%20%E5%AD%90%E7%9B%AE%E5%BD%95/%E8%A7%86%E9%A2%91%20%E4%B8%80.mp4':
+          '${dav.root}115/%E7%9B%AE%E6%A0%87%20%E6%96%87%E4%BB%B6%E5%A4%B9/%E8%A7%86%E9%A2%91%20%E4%B8%80.mp4',
+    });
+
+    expect(dav.files, containsAll([
+      '/dav/UC/cache/115/目标 文件夹/00.10.00_视频 一.mp4.jpg',
+      '/dav/UC/cache/115/目标 文件夹/00.10.00_视频 一.mp4~4x4.jpg',
+    ]));
+    expect(dav.files.where((f) => f.contains('獣会')), isEmpty);
+  });
+
+  test('a video without a frame moves nothing and does not throw', () async {
+    dav.addDir('/dav/115/f1/');
+    dav.addDir('/dav/115/f2/');
+
+    await cloudMediaCache.moveEntries({'${dav.root}115/f1/none.mp4': '${dav.root}115/f2/none.mp4'});
+
+    expect(dav.files, isEmpty);
+  });
+
+  test('moving the same video again follows it instead of leaving a copy', () async {
+    dav.addDir('/dav/115/f1/');
+    dav.addDir('/dav/115/f2/');
+    dav.addDir('/dav/115/f3/');
+    dav.addFile('/dav/UC/cache/115/f1/00.10.00_vid.mp4.jpg');
+
+    await cloudMediaCache.moveEntries({'${dav.root}115/f1/vid.mp4': '${dav.root}115/f2/vid.mp4'});
+    await cloudMediaCache.moveEntries({'${dav.root}115/f2/vid.mp4': '${dav.root}115/f3/vid.mp4'});
+
+    expect(dav.files, ['/dav/UC/cache/115/f3/00.10.00_vid.mp4.jpg']);
   });
 }
