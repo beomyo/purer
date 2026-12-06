@@ -19,6 +19,11 @@ abstract class PurerVideoControllerFactory {
     // uses it to retry with software decoding when the device cannot start a
     // hardware decoded stream)
     VideoHardwareAcceleration? hardwareAccelerationOverride,
+    // HTTP headers the backend must send when it opens the stream itself (the
+    // native 115/UC backends hand out a CDN URL that is only valid together
+    // with a Referer/User-Agent; the player does not go through the app's own
+    // HTTP layer, so it has to be told these separately)
+    Map<String, String>? httpHeaders,
   });
 }
 

@@ -73,6 +73,18 @@ class WebDavClient implements CloudClient {
   @override
   void close() => _client.close();
 
+  // a WebDAV path is its own address: nothing is cached that a move could make
+  // stale
+  @override
+  void invalidate(String url) {}
+
+  // a URL needs no preparation: it is asked for as stored
+  @override
+  Future<void> primeFolder(String url) async {}
+
+  @override
+  Future<CloudPlaybackSource> playbackSource(String url) async => CloudPlaybackSource(url, headers: requestHeaders);
+
   // one line per request, with what a diagnosis needs: operation, target,
   // response status, size and duration (credentials are redacted)
   static void _log(String op, String url, {int? status, int? bytes, int? count, Duration? elapsed, Object? error}) {
@@ -251,6 +263,13 @@ class WebDavClient implements CloudClient {
       _log('PROPFIND', requestUrl.toString(), elapsed: DateTime.now().difference(started), error: error);
       rethrow;
     }
+  }
+
+  // fetches an absolute URL this client already resolved (the shared cache
+  // reads a frame by its stored URL); a WebDAV URL is fetched as it is
+  @override
+  Future<Uint8List> downloadUrl(String url, {Map<String, String> headers = const {}, CloudAbort? abort}) {
+    return getBytes(url, abort: abort);
   }
 
   @override

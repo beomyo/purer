@@ -1522,13 +1522,28 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   }
 
   // copies one absolute URL per line, ready to paste into a browser or another
-  // app. The URLs are the storage URLs, without embedded credentials.
+  // app. WebDAV URLs are the storage URLs (without embedded credentials); a
+  // native service's stored URL opens nothing outside the app, so its real
+  // provider links are resolved instead.
   Future<void> _copySelectedLinks() async {
-    final links = [
+    final urls = [
       ..._selectedEntries.map((entry) => entry.uri),
       ..._selectedFolders.map((folder) => folder.url),
     ];
-    if (links.isEmpty) return;
+    if (urls.isEmpty) return;
+    final links = <String>[];
+    for (final url in urls) {
+      if (url.startsWith('http://') || url.startsWith('https://')) {
+        links.add(url);
+        continue;
+      }
+      try {
+        links.add((await cloudRegistry.playbackSource(url)).url);
+      } catch (_) {
+        links.add(url);
+      }
+    }
+    if (!mounted) return;
     await Clipboard.setData(ClipboardData(text: links.join('\n')));
     if (!mounted) return;
     _showMessage(context.l10n.cloudLinksCopied(links.length));
@@ -2250,16 +2265,13 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     if (entry.isVideo) {
       // remember that this video was opened, and where we stopped watching
       setState(() => settings.markCloudVisited(entry.uri));
-      // the video backend streams the file itself, so hand it a URL it can
-      // consume: an authenticated URL carrying the credentials
-      final playableUrl = await cloudRegistry.playbackUrl(entry.uri);
-      if (!mounted) return;
-      final playableEntry = playableUrl == entry.uri ? entry : entry.copyWith(uri: playableUrl);
+      // the player resolves its own stream (a native 115/UC service has to ask
+      // for a direct link first, and the link only holds right before playback)
       await Navigator.push(
         context,
         MaterialPageRoute(
           settings: const RouteSettings(name: CloudVideoPage.routeName),
-          builder: (context) => CloudVideoPage(entry: playableEntry, storageUri: entry.uri),
+          builder: (context) => CloudVideoPage(entry: entry, storageUri: entry.uri),
         ),
       );
       if (mounted) setState(() {});

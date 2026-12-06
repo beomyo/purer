@@ -13,7 +13,10 @@ class CloudServerEditPage extends StatefulWidget {
 
   final CloudServer? server;
 
-  const new({super.key, this.server});
+  // kind preselected for a new service (the "add service" menu already asked)
+  final CloudServerType? initialType;
+
+  const new({super.key, this.server, this.initialType});
 
   @override
   State<CloudServerEditPage> createState() => _CloudServerEditPageState();
@@ -25,8 +28,11 @@ class _CloudServerEditPageState extends State<CloudServerEditPage> with Feedback
   late final TextEditingController _urlController;
   late final TextEditingController _usernameController;
   late final TextEditingController _passwordController;
+  late final TextEditingController _cookieController;
+  late CloudServerType _type;
   late bool _ignoreTlsErrors;
   bool _obscurePassword = true;
+  bool _obscureCookie = true;
   // the test opens a connection and can take seconds: a second tap used to
   // start another one
   bool _testing = false;
@@ -52,10 +58,13 @@ class _CloudServerEditPageState extends State<CloudServerEditPage> with Feedback
   void initState() {
     super.initState();
     final server = widget.server;
+    _type = server?.type ?? widget.initialType ?? CloudServerType.webDav;
     _nameController = TextEditingController(text: server?.name ?? '');
-    _urlController = TextEditingController(text: server?.url ?? '');
+    // a native service has no user typed URL: it addresses its account root
+    _urlController = TextEditingController(text: server == null || server.isWebDav ? (server?.url ?? '') : '');
     _usernameController = TextEditingController(text: server?.username ?? '');
     _passwordController = TextEditingController(text: server?.password ?? '');
+    _cookieController = TextEditingController(text: server?.cookie ?? '');
     _ignoreTlsErrors = server?.ignoreTlsErrors ?? false;
   }
 
@@ -65,6 +74,7 @@ class _CloudServerEditPageState extends State<CloudServerEditPage> with Feedback
     _urlController.dispose();
     _usernameController.dispose();
     _passwordController.dispose();
+    _cookieController.dispose();
     super.dispose();
   }
 
@@ -73,20 +83,40 @@ class _CloudServerEditPageState extends State<CloudServerEditPage> with Feedback
     return CloudServer(
       id: server?.id ?? DateTime.now().microsecondsSinceEpoch.toString(),
       name: _nameController.text.trim(),
-      url: _urlController.text.trim(),
-      username: _usernameController.text,
-      password: _passwordController.text,
+      type: _type,
+      url: _type == CloudServerType.webDav ? _urlController.text.trim() : '',
+      username: _type == CloudServerType.webDav ? _usernameController.text : '',
+      password: _type == CloudServerType.webDav ? _passwordController.text : '',
+      cookie: _type == CloudServerType.webDav ? '' : _cookieController.text.trim(),
       ignoreTlsErrors: _ignoreTlsErrors,
     );
+  }
+
+  String _title(BuildContext context) {
+    final l10n = context.l10n;
+    if (_isEditing) return l10n.webdavEditServer;
+    // the kind was already picked in the "add service" menu
+    if (widget.initialType != null) {
+      return switch (_type) {
+        CloudServerType.webDav => l10n.cloudAddWebDav,
+        CloudServerType.pan115 => l10n.cloudAdd115,
+        CloudServerType.uc => l10n.cloudAddUc,
+      };
+    }
+    return switch (_type) {
+      CloudServerType.webDav => l10n.cloudAddWebDav,
+      CloudServerType.pan115 => l10n.cloudAdd115,
+      CloudServerType.uc => l10n.cloudAddUc,
+    };
   }
 
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
-    final title = _isEditing ? l10n.webdavEditServer : l10n.cloudAddWebDav;
+    final isWebDav = _type == CloudServerType.webDav;
     return PurerScaffold(
       appBar: AppBar(
-        title: Text(title),
+        title: Text(_title(context)),
         actions: [
           TextButton(
             onPressed: _save,
@@ -99,6 +129,21 @@ class _CloudServerEditPageState extends State<CloudServerEditPage> with Feedback
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
+            // a new service can be any of the supported kinds; editing one
+            // keeps its kind, because the fields below describe it. When the
+            // kind was picked in the add menu it is still switchable here.
+            if (!_isEditing) ...[
+              SegmentedButton<CloudServerType>(
+                segments: [
+                  ButtonSegment(value: CloudServerType.webDav, label: Text(CloudServerType.webDav.label)),
+                  ButtonSegment(value: CloudServerType.pan115, label: Text(CloudServerType.pan115.label)),
+                  ButtonSegment(value: CloudServerType.uc, label: Text(CloudServerType.uc.label)),
+                ],
+                selected: {_type},
+                onSelectionChanged: (selection) => setState(() => _type = selection.first),
+              ),
+              const SizedBox(height: 16),
+            ],
             TextFormField(
               controller: _nameController,
               decoration: InputDecoration(
@@ -107,50 +152,83 @@ class _CloudServerEditPageState extends State<CloudServerEditPage> with Feedback
               ),
             ),
             const SizedBox(height: 16),
-            TextFormField(
-              controller: _urlController,
-              keyboardType: TextInputType.url,
-              autocorrect: false,
-              decoration: InputDecoration(
-                labelText: l10n.cloudServerAddress,
-                hintText: 'https://host:port/dav/',
-                border: const OutlineInputBorder(),
+            if (isWebDav) ...[
+              TextFormField(
+                controller: _urlController,
+                keyboardType: TextInputType.url,
+                autocorrect: false,
+                decoration: InputDecoration(
+                  labelText: l10n.cloudServerAddress,
+                  hintText: 'https://host:port/dav/',
+                  border: const OutlineInputBorder(),
+                ),
+                validator: (value) {
+                  final text = value?.trim() ?? '';
+                  if (text.isEmpty) return l10n.cloudServerAddressInvalid;
+                  final uri = Uri.tryParse(text);
+                  if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https') || uri.host.isEmpty) {
+                    return l10n.cloudServerAddressInvalid;
+                  }
+                  return null;
+                },
               ),
-              validator: (value) {
-                final text = value?.trim() ?? '';
-                if (text.isEmpty) return l10n.cloudServerAddressInvalid;
-                final uri = Uri.tryParse(text);
-                if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https') || uri.host.isEmpty) {
-                  return l10n.cloudServerAddressInvalid;
-                }
-                return null;
-              },
-            ),
-            const SizedBox(height: 16),
-            TextFormField(
-              controller: _usernameController,
-              autocorrect: false,
-              decoration: InputDecoration(
-                labelText: l10n.webdavUsername,
-                border: const OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 16),
-            TextFormField(
-              controller: _passwordController,
-              obscureText: _obscurePassword,
-              autocorrect: false,
-              enableSuggestions: false,
-              decoration: InputDecoration(
-                labelText: l10n.webdavPassword,
-                border: const OutlineInputBorder(),
-                suffixIcon: IconButton(
-                  tooltip: _obscurePassword ? l10n.cloudShowPassword : l10n.cloudHidePassword,
-                  icon: Icon(_obscurePassword ? Icons.visibility_outlined : Icons.visibility_off_outlined),
-                  onPressed: () => setState(() => _obscurePassword = !_obscurePassword),
+              const SizedBox(height: 16),
+              TextFormField(
+                controller: _usernameController,
+                autocorrect: false,
+                decoration: InputDecoration(
+                  labelText: l10n.webdavUsername,
+                  border: const OutlineInputBorder(),
                 ),
               ),
-            ),
+              const SizedBox(height: 16),
+              TextFormField(
+                controller: _passwordController,
+                obscureText: _obscurePassword,
+                autocorrect: false,
+                enableSuggestions: false,
+                decoration: InputDecoration(
+                  labelText: l10n.webdavPassword,
+                  border: const OutlineInputBorder(),
+                  suffixIcon: IconButton(
+                    tooltip: _obscurePassword ? l10n.cloudShowPassword : l10n.cloudHidePassword,
+                    icon: Icon(_obscurePassword ? Icons.visibility_outlined : Icons.visibility_off_outlined),
+                    onPressed: () => setState(() => _obscurePassword = !_obscurePassword),
+                  ),
+                ),
+              ),
+            ] else ...[
+              TextFormField(
+                controller: _cookieController,
+                obscureText: _obscureCookie,
+                autocorrect: false,
+                enableSuggestions: false,
+                minLines: 3,
+                maxLines: 6,
+                keyboardType: TextInputType.multiline,
+                decoration: InputDecoration(
+                  labelText: l10n.cloudCookie,
+                  helperText: l10n.cloudCookieHint,
+                  border: const OutlineInputBorder(),
+                  suffixIcon: IconButton(
+                    tooltip: _obscureCookie ? l10n.cloudShowPassword : l10n.cloudHidePassword,
+                    icon: Icon(_obscureCookie ? Icons.visibility_outlined : Icons.visibility_off_outlined),
+                    onPressed: () => setState(() => _obscureCookie = !_obscureCookie),
+                  ),
+                ),
+                validator: (value) {
+                  final text = value?.trim() ?? '';
+                  if (_type == CloudServerType.webDav) return null;
+                  if (text.isEmpty || !text.contains('=')) return l10n.cloudCookieRequired;
+                  return null;
+                },
+              ),
+              const SizedBox(height: 8),
+              Text(
+                l10n.cloudNativeSignInHint,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
+              ),
+            ],
             const SizedBox(height: 8),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
@@ -185,7 +263,7 @@ class _CloudServerEditPageState extends State<CloudServerEditPage> with Feedback
 
   Future<void> _testConnection() async {
     if (_testing) return;
-    _normalizedUrl();
+    if (_type == CloudServerType.webDav) _normalizedUrl();
     if (!(_formKey.currentState?.validate() ?? false)) return;
     final l10n = context.l10n;
     final messenger = ScaffoldMessenger.of(context);
@@ -207,7 +285,7 @@ class _CloudServerEditPageState extends State<CloudServerEditPage> with Feedback
   void _save() {
     // fill the defaults before validating: saving an empty WebDAV form is a
     // normal action, not a validation error
-    _fillWebDavDefaults();
+    if (_type == CloudServerType.webDav) _fillWebDavDefaults();
     if (!(_formKey.currentState?.validate() ?? false)) return;
     final server = _buildServer();
     if (_isEditing) {

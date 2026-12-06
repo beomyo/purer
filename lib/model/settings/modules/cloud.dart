@@ -488,13 +488,15 @@ mixin CloudSettings on SettingsAccess {
 
   set cloudThumbnailCacheFolderUrl(String? newValue) => set(SettingKeys.cloudThumbnailCacheFolderUrlKey, newValue);
 
-  // the cache is fully configured when enabled, the server still exists and is
-  // a WebDAV service, and a destination folder was picked
+  // the shared cache is a WebDAV feature: it mirrors files into a folder and
+  // uploads frames there, which the native 115/UC backends do not support. A
+  // cache that points at one of those is treated as unconfigured instead of
+  // failing every upload.
   CloudServer? get cloudThumbnailCacheServer {
     final id = cloudThumbnailCacheServerId;
     if (id == null || id.isEmpty) return null;
     for (final server in cloudServers) {
-      if (server.id == id) return server;
+      if (server.id == id) return server.isWebDav ? server : null;
     }
     return null;
   }

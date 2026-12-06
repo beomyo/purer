@@ -55,11 +55,20 @@ String cloudErrorText(Object error) {
   return '$error';
 }
 
-// common contract implemented by every remote service backend (WebDAV)
+// common contract implemented by every remote service backend (WebDAV, 115,
+// UC). URLs are the ones the backend itself lists or the app built from them,
+// so callers never need to know which protocol is behind a service.
 abstract class CloudClient {
   // headers a consumer must send to fetch a resource directly from this
-  // backend (e.g. WebDAV Basic auth)
+  // backend (e.g. WebDAV Basic auth). A backend whose files live behind a
+  // temporary signed link returns none: consumers must ask for a playback
+  // source instead (`CloudRegistry.playbackSource`).
   Map<String, String> get requestHeaders;
+
+  // URL a consumer we do not control (the video backend, the system downloader)
+  // must open for `url`, plus the headers it has to send. WebDAV just returns
+  // the URL; a native backend resolves the provider's temporary direct link.
+  Future<CloudPlaybackSource> playbackSource(String url);
 
   // lists the entries of a folder
   Future<List<CloudResource>> list(String url);
@@ -67,6 +76,11 @@ abstract class CloudClient {
   // reads a whole file. `abort` lets the caller drop the transfer when the
   // entry is no longer on screen
   Future<Uint8List> getBytes(String url, {CloudAbort? abort});
+
+  // reads an absolute URL this backends serves, without asking it for the
+  // entry again: the shared thumbnail cache stores plain URLs and fetches them
+  // back, and on a native service the account may be the cache's own host
+  Future<Uint8List> downloadUrl(String url, {Map<String, String> headers = const {}, CloudAbort? abort});
 
   // deletes a file, or a folder and everything it contains
   Future<void> delete(String url);
@@ -78,5 +92,22 @@ abstract class CloudClient {
   // verifies that the server can be reached and browsed
   Future<void> testConnection();
 
+  // forgets anything cached about a path that was moved/renamed/deleted
+  // outside this client (e.g. a resolved direct link)
+  void invalidate(String url);
+
+  // makes a folder URL addressable right away. WebDAV needs nothing; a native
+  // backend maps the path to an account id, and after a restart that id is
+  // recovered from the parent's listing before the first call.
+  Future<void> primeFolder(String url);
+
   void close();
+}
+
+// A direct link resolved at call time, together with the headers it needs.
+class CloudPlaybackSource {
+  final String url;
+  final Map<String, String> headers;
+
+  const new(this.url, {this.headers = const {}});
 }

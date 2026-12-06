@@ -668,6 +668,8 @@ class CloudThumbnailScraper {
       }
       List<CloudResource> resources;
       try {
+        // the folder may be remembered from a previous session
+        await client.primeFolder(folder);
         resources = await client.list(folder);
       } catch (error) {
         purerLog.error(PurerLogCategory.scrape, '列目录失败 ${PurerLog.redactUrl(folder)} error=$error');

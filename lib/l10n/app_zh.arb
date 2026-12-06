@@ -214,7 +214,7 @@
   "cloudThumbnailRate": "抽帧速率（次/秒）",
   "cloudThumbnailRatePerFolder": "仅对当前文件夹生效",
   "cloudThumbnailCacheEnable": "启用 WebDAV 缩略图缓存",
-  "cloudThumbnailCacheEnableDescription": "缩略图按原目录结构保存到所选文件夹，文件名包含视频时长；换设备或清理本地缓存后可直接复用",
+  "cloudThumbnailCacheEnableDescription": "缩略图按原目录结构保存到所选 WebDAV 文件夹，文件名包含视频时长；换设备或清理本地缓存后可直接复用。115 与 UC 账号只用于浏览，缓存本身仍放在一个 WebDAV 服务上；没有该缓存时，手机只在需要时现场抽帧",
   "cloudThumbnailCacheFolder": "缓存文件夹",
   "cloudThumbnailCacheFolderUnset": "未选择",
   "cloudThumbnailCachePickFolder": "选择缓存文件夹",
@@ -492,5 +492,16 @@
   "cloudShowPassword": "显示密码",
   "cloudHidePassword": "隐藏密码",
   "cloudFramesPerSecond": "帧/秒",
-  "cloudServiceNotFound": "找不到该服务"
+  "cloudServiceNotFound": "找不到该服务",
+  "cloudAdd115": "添加 115",
+  "cloudAddUc": "添加 UC",
+  "cloudType115": "115",
+  "cloudTypeUc": "UC",
+  "cloudCookie": "登录 Cookie",
+  "cloudCookieHint": "从浏览器登录后的请求 Cookie 中复制（115 需要 UID、CID、SEID、KID）",
+  "cloudCookieRequired": "请填写登录 Cookie",
+  "cloudNativeBrowseOnly": "115 与 UC 账号仅用于浏览，不承载共用缩略图缓存",
+  "cloudNativeSignInHint": "登录 115 / UC 网页版，从开发者工具或其他地方复制请求里的完整 Cookie 粘贴到这里",
+  "cloudTestConnectionNeedsCookie": "请先填写 Cookie",
+  "cloudNativeThumbnailSource": "使用 115 / UC 时，缩略图与雪碧图来自上方的 WebDAV 共用缓存（已在桌面生成的无需再跑）；只有缓存中缺失的视频才会由手机现场抽帧"
 }

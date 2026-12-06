@@ -6,12 +6,19 @@
 
 <p align="center">只保留云服务浏览的 Android 相册应用</p>
 
-Purer 是一款用于浏览 **WebDAV** 网络相册的独立 Android 应用。应用启动后
+Purer 是一款用于浏览 **WebDAV / 115 / UC** 网络相册的独立 Android 应用。应用启动后
 直接进入云服务列表，不扫描本地媒体库。
 
 ## 功能
 
-- 管理 WebDAV 服务（名称、地址、账号、TLS 选项）
+- 管理三种云服务：
+  - **WebDAV**（名称、地址、账号、TLS 选项）
+  - **115**：直接在应用内登录账号（Cookie），浏览、缩略图、播放都走 115 自己的接口，
+    不再需要 OpenList 中转；请求按 115 驱动同样的限速（每秒 2 次）发出，避免触发风控
+  - **UC**：同样直连 UC 网盘接口（`pc-api.uc.cn`），浏览、缩略图、播放、删除、移动/重命名
+- 115 与 UC 账号仅用于浏览：共用缩略图缓存（需要写入文件）仍放在一个 WebDAV 服务上；
+  该缓存按原目录结构镜像，115/UC 的文件夹以服务名作为顶层目录，桌面刮削器生成的
+  缩略图/雪碧图可直接复用
 - 网格 / 列表 / 马赛克三种浏览布局，可双指缩放调整列数
 - 远端图片缩略图，远端视频由系统媒体栈抽帧（libmpv 作为后备）
 - 抽帧速率限制（默认 2 次/秒，可按文件夹覆盖）与后台缩略图刮削（带详情页：
@@ -68,7 +75,7 @@ lib/
   main_cloud.dart                 入口
   widgets/cloud_app.dart          应用外壳（主题、本地化、Provider）
   widgets/cloud/                  云服务浏览、查看器、视频与设置界面
-  services/media/                 WebDAV 客户端、取图管线、缓存
+  services/media/                 WebDAV/115/UC 客户端、取图管线、缓存
   model/settings/modules/cloud.dart  云服务相关偏好
   l10n/app_zh.arb                 界面文案（仅简体中文）
 plugins/                          Purer 的内部 Dart 包（模型、视频、工具）

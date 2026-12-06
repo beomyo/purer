@@ -1183,7 +1183,7 @@ class CloudAwareMediaFetchService implements MediaFetchService {
   }
 
   @override
-  Future<int?> getVideoDuration(String uri) => _delegate.getVideoDuration(uri);
+  Future<int?> getVideoDuration(String uri, {Map<String, String>? httpHeaders}) => _delegate.getVideoDuration(uri, httpHeaders: httpHeaders);
 
   // remote videos are extracted as a frame by the platform, which needs the
   // playable URL and the auth headers of the owning server. The extracted frame
@@ -1826,7 +1826,7 @@ class CloudAwareMediaFetchService implements MediaFetchService {
       // the libmpv fallback opens the stream itself, so it needs the service's
       // Authorization header (a protected WebDAV stream answers 401 without it)
       final headers = source.headers.isEmpty ? null : source.headers;
-      final fromPlatform = await _delegate.getVideoDuration(source.url);
+      final fromPlatform = await _delegate.getVideoDuration(source.url, httpHeaders: headers);
       if (fromPlatform != null && fromPlatform > 0) {
         purerLog.debug(PurerLogCategory.video, '读取时长 ${PurerLog.redactUrl(uri)} ${fromPlatform}ms');
         return fromPlatform;

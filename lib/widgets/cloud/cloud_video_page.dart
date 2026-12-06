@@ -91,6 +91,11 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
   // (see `_playEntry`), so they are state rather than `widget` fields
   late PurerEntry _entry;
   late String _storageUri;
+  // headers the stream needs (a native 115/UC direct link is only valid with
+  // the provider's Referer/User-Agent and cookie). WebDAV has none: its
+  // credentials already travel in the URL the player parses.
+  Map<String, String> _playbackHeaders = const {};
+
   // while a resume seek is in flight, do not save the (still near-start) position
   bool _resumePending = false;
   // guards against a second back press while the exit frame is being captured
@@ -111,7 +116,25 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     // the next launch (see `_CloudAppState._setup`)
     settings.videoPlaybackActive = true;
     _transformationController.addListener(_onTransformChanged);
-    _createController();
+    // a native service needs its direct link before the player can open the
+    // stream; WebDAV answers at once (its URL already carries the credentials)
+    unawaited(_resolveThenCreate());
+  }
+
+  Future<void> _resolveThenCreate() async {
+    try {
+      final resolved = await _resolvePlayback(_storageUri);
+      if (!mounted) return;
+      setState(() => _entry = resolved);
+      _createController();
+    } catch (error) {
+      // the provider refused a link (an expired session, a restricted file):
+      // show the player's error state with its retry instead of leaving the
+      // page on a spinner
+      purerLog.error(PurerLogCategory.video, '获取播放地址失败 ${PurerLog.redactUrl(_storageUri)} error=$error');
+      if (!mounted) return;
+      setState(() => _failed = true);
+    }
   }
 
   @override
@@ -225,7 +248,10 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     final decode = _decodeOverride ?? settings.videoHardwareAcceleration;
     // logged before the player is built, so a device that cannot create it at
     // all still leaves a trace
-    purerLog.info(PurerLogCategory.video, '打开视频 $url resume=${resume}ms decode=${decode.name}');
+    purerLog.info(
+      PurerLogCategory.video,
+      '打开视频 $url resume=${resume}ms decode=${decode.name}${_playbackHeaders.isEmpty ? '' : ' headers=${_playbackHeaders.keys.join(',')}'}',
+    );
     _loggedReady = false;
     _loggedPlaying = false;
 
@@ -242,6 +268,7 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
         settings: settings,
         startMillis: resume,
         hardwareAccelerationOverride: _decodeOverride,
+        httpHeaders: _playbackHeaders.isEmpty ? null : _playbackHeaders,
       );
     } catch (error, stack) {
       purerLog.error(PurerLogCategory.video, '创建播放器失败: $error\n$stack');
@@ -392,19 +419,25 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     }
 
     settings.markCloudVisited(storageUri);
-    // the video backend streams the file itself, so hand it a URL it can
-    // consume: an authenticated URL carrying the credentials
-    final playableUrl = await cloudRegistry.playbackUrl(storageUri);
+    final resolved = await _resolvePlayback(storageUri);
     if (!mounted) return;
-    final playableEntry = playableUrl == storageUri ? entry : entry.copyWith(uri: playableUrl);
-
     setState(() {
-      _entry = playableEntry;
+      _entry = resolved;
       _storageUri = storageUri;
       _showControls = true;
       _transformationController.value = _transformationController.value.clone()..setIdentity();
     });
     _createController();
+  }
+
+  // The video backend streams the file itself, so it needs a URL (and maybe
+  // headers) it can consume. A WebDAV service embeds its credentials in the
+  // URL; a native service resolves its provider's direct link, which must
+  // travel together with the headers that link was issued for.
+  Future<PurerEntry> _resolvePlayback(String storageUri) async {
+    final source = await cloudRegistry.playbackSource(storageUri);
+    _playbackHeaders = source.headers;
+    return source.url == storageUri ? _entry : _entry.copyWith(uri: source.url);
   }
 
   String get _fileName => _entry.sourceTitle ?? _entry.bestTitle ?? 'video';
@@ -478,7 +511,11 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
 
   Future<void> _retry() async {
     final old = _controller;
-    setState(_createController);
+    // a retry starts from the original entry: a link resolved earlier may have
+    // expired, and asking the provider again is what makes the retry work
+    // (WebDAV answers at once with its own URL, so this is cheap for it too)
+    setState(() => _failed = false);
+    unawaited(_resolveThenCreate());
     await old?.dispose();
   }
 

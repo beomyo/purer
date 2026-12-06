@@ -117,7 +117,47 @@ class CloudServerListPage extends StatelessWidget {
     return null;
   }
 
-  Future<void> _addServer(BuildContext context) => _editServer(context, null);
+  Future<void> _addServer(BuildContext context) async {
+    // "add service" picks the kind first: the editor of a new service starts
+    // with the kind selector, but a menu here saves a tap for the common case
+    final l10n = context.l10n;
+    final sheetLabel = l10n.cloudAddService;
+    final type = await showModalBottomSheet<CloudServerType>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Align(alignment: AlignmentDirectional.centerStart, child: Text(sheetLabel, style: Theme.of(context).textTheme.titleMedium)),
+            ),
+            ListTile(
+              leading: const Icon(AIcons.cloud),
+              title: Text(l10n.cloudAddWebDav),
+              onTap: () => Navigator.pop(context, CloudServerType.webDav),
+            ),
+            ListTile(
+              leading: const Icon(AIcons.cloud),
+              title: Text(l10n.cloudAdd115),
+              onTap: () => Navigator.pop(context, CloudServerType.pan115),
+            ),
+            ListTile(
+              leading: const Icon(AIcons.cloud),
+              title: Text(l10n.cloudAddUc),
+              onTap: () => Navigator.pop(context, CloudServerType.uc),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (type == null || !context.mounted) return;
+    // a new service is created by the editor itself (it owns the id and the
+    // fields), so it gets `null` plus the kind that was picked here
+    await _editServer(context, null, creating: true, initialType: type);
+  }
 
   void _browse(BuildContext context, CloudServer server, {String? initialUrl}) {
     Navigator.push(
@@ -129,12 +169,14 @@ class CloudServerListPage extends StatelessWidget {
     );
   }
 
-  Future<void> _editServer(BuildContext context, CloudServer? server) async {
+  Future<void> _editServer(BuildContext context, CloudServer? server, {bool creating = false, CloudServerType? initialType}) async {
     await Navigator.push(
       context,
       MaterialPageRoute(
         settings: const RouteSettings(name: CloudServerEditPage.routeName),
-        builder: (context) => CloudServerEditPage(server: server),
+        // a new service keeps the editor's kind selector; an existing one is
+        // edited as its own kind
+        builder: (context) => CloudServerEditPage(server: server, initialType: creating ? initialType : null),
       ),
     );
   }
@@ -259,8 +301,7 @@ class _ServerTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final l10n = context.l10n;
-    final typeLabel = l10n.cloudTypeWebDav;
+    final typeLabel = server.type.label;
     return ListTile(
       // the same row as a folder inside the browser: leading column with the
       // icon and a small label, title only (no subtitle, no URL)

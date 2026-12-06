@@ -21,12 +21,17 @@ class CloudFolderPickerPage extends StatefulWidget {
   final String title;
   final String? initialServerId;
   final String? initialFolder;
+  // only offer WebDAV services: the shared thumbnail cache needs one (it
+  // mirrors and uploads), and picking a browse-only native account there would
+  // leave a cache that can never be written
+  final bool webDavOnly;
 
   const new({
     super.key,
     required this.title,
     this.initialServerId,
     this.initialFolder,
+    this.webDavOnly = false,
   });
 
   @override
@@ -45,7 +50,7 @@ class _CloudFolderPickerPageState extends State<CloudFolderPickerPage> {
   @override
   void initState() {
     super.initState();
-    _servers = settings.cloudServers;
+    _servers = widget.webDavOnly ? settings.cloudServers.where((server) => server.isWebDav).toList() : settings.cloudServers;
     if (_servers.isNotEmpty) {
       CloudServer? initial;
       for (final server in _servers) {
@@ -81,6 +86,9 @@ class _CloudFolderPickerPageState extends State<CloudFolderPickerPage> {
     try {
       final client = cloudRegistry.clientForServer(server);
       if (client == null) throw StateError(context.l10n.cloudServiceNotFound);
+      // a remembered folder (the scrape target, the shared cache) must resolve
+      // in a fresh session too
+      await client.primeFolder(_folder);
       final resources = await client.list(_folder);
       if (!mounted || requestId != _requestId) return;
       setState(() {

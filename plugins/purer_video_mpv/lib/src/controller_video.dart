@@ -23,6 +23,10 @@ class MpvVideoController(
   // overrides the configured hardware acceleration (the page retries with
   // software decoding when a device cannot start a hardware decoded stream)
   final VideoHardwareAcceleration? hardwareAccelerationOverride,
+  // HTTP headers the stream needs beyond the ones derived from the URL. The
+  // native 115/UC backends resolve a temporary CDN link that only answers with
+  // the matching Referer and User-Agent.
+  final Map<String, String>? extraHttpHeaders,
 }) extends PurerVideoController {
   late Player _mkPlayer;
   late PlaybackStatus _status;
@@ -257,7 +261,7 @@ class MpvVideoController(
     // hand them to the player as an Authorization header, which mpv forwards,
     // instead of relying on the URL userinfo (not supported by every protocol)
     var mediaUri = entry.uri;
-    final httpHeaders = <String, String>{};
+    final httpHeaders = <String, String>{...?extraHttpHeaders};
     final parsedUri = Uri.tryParse(mediaUri);
     if (parsedUri != null && parsedUri.userInfo.isNotEmpty) {
       final parts = parsedUri.userInfo.split(':');

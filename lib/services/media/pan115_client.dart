@@ -1,0 +1,637 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:purer/model/source/cloud/cloud_resource.dart';
+import 'package:purer/model/source/cloud/cloud_server.dart';
+import 'package:purer/services/log/purer_log.dart';
+import 'package:purer/services/media/cloud_client.dart';
+import 'package:purer/services/media/cloud_traffic.dart';
+import 'package:purer/services/media/pan115_crypto.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
+
+// Native 115 backend.
+//
+// The app used to reach 115 through OpenList's WebDAV; this talks to 115's own
+// web API instead, so browsing, thumbnails and playback work without a middle
+// layer. It is a Dart port of the driver OpenList uses (`drivers/115` plus the
+// `115driver` SDK), including the request rate limit that driver configures
+// (`limit_rate: 2`, at most two API calls per second with a burst of one): 115
+// blocks accounts whose API traffic gets too bursty, so this client keeps the
+// same budget and never fires a folder's calls in parallel.
+//
+// Only what the app needs is implemented: listing, direct links (through 115's
+// obfuscated download API), delete and move/rename. No upload: the optional
+// shared thumbnail cache is a WebDAV feature (see `CloudMediaCache`), so a 115
+// account is browse-only.
+class Pan115Client implements CloudClient {
+  // the account "root" every URL below this service is relative to
+  static const String _rootId = '0';
+  static const String userAgent = 'Mozilla/5.0 115Browser/35.6.0.3';
+
+  static const String apiWeb = 'https://webapi.115.com';
+  static const String apiPro = 'https://proapi.115.com';
+
+  // same budget as OpenList's `drivers/115`: [limit] requests per second
+  static const double _limitRatePerSecond = 2;
+  // process-wide pacing queue per account, because the budget is per account
+  // and not per client instance
+  static final Map<String, Future<void>> _pacing = {};
+  static final Map<String, DateTime> _nextAllowed = {};
+
+  // a resolved direct link is reused briefly; 115's links are short lived, and
+  // asking again for the same file is exactly what its WAF reacts to
+  static const Duration _linkLifetime = Duration(minutes: 3);
+  final Map<String, _ResolvedLink> _links = {};
+
+  final CloudServer server;
+  late final http.Client _client;
+  // the cookie can be rotated by the server; the registry persists the new one
+  late String _cookie;
+  // called whenever the provider rotates the session cookie, so the registry
+  // can store the newest value
+  final void Function(String cookie)? onCookie;
+  // the API hosts, injectable so the tests can point the client at a local
+  // fake and so a blocked host can be swapped without a rebuild
+  final String _web;
+  final String _pro;
+
+  // identity (file id, pick code, is folder) of listed entries, so playback,
+  // delete and move do not have to look a file up again
+  final Map<String, _Entry> _entries = {};
+  // folder path (relative to the account root) -> category id
+  final Map<String, String> _cids = {};
+
+  Future<void>? _login;
+
+  new(this.server, {this.onCookie, String? apiWeb, String? apiPro})
+    : _cookie = server.cookie,
+      _web = apiWeb ?? Pan115Client.apiWeb,
+      _pro = apiPro ?? Pan115Client.apiPro {
+    final httpClient = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 20)
+      ..idleTimeout = const Duration(seconds: 8);
+    if (server.ignoreTlsErrors) {
+      httpClient.badCertificateCallback = ((cert, host, port) => true);
+    }
+    _client = IOClient(httpClient);
+  }
+
+  @override
+  void close() => _client.close();
+
+  // a direct link is tied to the path it was resolved for: a move or rename
+  // makes it stale, and so does deleting the file
+  @override
+  void invalidate(String url) {
+    final folder = url.endsWith('/') ? url : '$url/';
+    _links.removeWhere((key, _) => key == url || key.startsWith(folder));
+    _entries.removeWhere((key, _) => key == url || key.startsWith(folder));
+    final path = _pathOf(url);
+    _cids.removeWhere((key, _) => key == path || key.startsWith(path.endsWith('/') ? path : '$path/'));
+  }
+
+  @override
+  Map<String, String> get requestHeaders => const {};
+
+  // ---- pacing ----
+
+  // every API call goes through this: the next one is released a fixed step
+  // after the previous, so a folder listing that pages ten times does not turn
+  // into a burst
+  Future<void> _waitLimit() async {
+    final key = server.id;
+    final previous = _pacing[key] ?? Future<void>.value();
+    late final Future<void> next;
+    next = previous.then((_) async {
+      final now = DateTime.now();
+      final allowed = _nextAllowed[key];
+      if (allowed != null) {
+        final wait = allowed.difference(now);
+        if (wait > Duration.zero) await Future<void>.delayed(wait);
+      }
+      _nextAllowed[key] = DateTime.now().add(Duration(microseconds: (1000000 / _limitRatePerSecond).round()));
+    });
+    _pacing[key] = next;
+    await next;
+  }
+
+  // ---- paths ----
+
+  String get _base => server.url.endsWith('/') ? server.url : '${server.url}/';
+
+  // decoded path below the account root; the empty string is the root
+  String _pathOf(String url) {
+    if (url == server.url || url == _base) return '';
+    if (!url.startsWith(_base)) throw const CloudException('该地址不属于此 115 账号', statusCode: 400);
+    var path = url.substring(_base.length).split('/').map(Uri.decodeComponent).join('/');
+    while (path.endsWith('/')) {
+      path = path.substring(0, path.length - 1);
+    }
+    return path;
+  }
+
+  // a folder path becomes a URL with one percent-encoded segment per level,
+  // exactly the shape the browser itself builds for a child entry
+  String _urlForPath(String path) => path.isEmpty ? _base : '$_base${path.split('/').map(Uri.encodeComponent).join('/')}';
+
+  static String _parentOf(String path) {
+    final slash = path.lastIndexOf('/');
+    return slash < 0 ? '' : path.substring(0, slash);
+  }
+
+  static String _nameOf(String path) {
+    final slash = path.lastIndexOf('/');
+    return slash < 0 ? path : path.substring(slash + 1);
+  }
+
+  // ---- session ----
+
+  Map<String, String> get _cookies => _cookie.isEmpty ? const {} : {'Cookie': _cookie};
+
+  // The web API answers `state: false` for a call without a valid login
+  // cookie, so one cheap probe tells whether the session still works. (The
+  // reference driver's `/files/index_info` carries space and device info, not
+  // the account id, so nothing else is read from it.)
+  Future<void> _ensureLogin() {
+    return _login ??= () async {
+      final info = await _requestJson('GET', '$_web/files/index_info', query: {'aid': '1'}, checkLogin: false);
+      if (info is! Map || info['state'] != true) {
+        throw const CloudException('115 登录状态无效，请重新登录', statusCode: 401);
+      }
+    }().catchError((Object error) {
+      // a failed probe must not poison the client: a later call may succeed
+      _login = null;
+      throw error;
+    });
+  }
+
+  // ---- transport ----
+
+  Future<dynamic> _requestJson(String method, String url, {Map<String, String>? query, Map<String, String>? form, bool checkLogin = true}) async {
+    if (checkLogin) await _ensureLogin();
+    await _waitLimit();
+    final transfer = cloudTraffic.begin('115', PurerLog.redactUrl(url));
+    try {
+      final uri = Uri.parse(url).replace(queryParameters: {...Uri.parse(url).queryParameters, ...?query});
+      int status;
+      Uint8List bytes;
+      if (method == 'GET') {
+        final response = await _client.get(uri, headers: {..._cookies, 'User-Agent': userAgent}).timeout(const Duration(seconds: 45));
+        status = response.statusCode;
+        bytes = response.bodyBytes;
+        _absorbCookies(response.statusCode, response.headers);
+      } else {
+        final request = http.Request('POST', uri)
+          ..headers.addAll({..._cookies, 'User-Agent': userAgent})
+          ..bodyFields = {...?form};
+        final response = await _client.send(request).timeout(const Duration(seconds: 45));
+        status = response.statusCode;
+        bytes = await response.stream.toBytes();
+        _absorbCookies(response.statusCode, response.headers);
+      }
+      return _decode(status, bytes);
+    } on SocketException catch (error) {
+      throw CloudException('连接失败：${error.message}');
+    } on TimeoutException {
+      throw const CloudException('服务器响应超时', statusCode: 408);
+    } finally {
+      cloudTraffic.finish(transfer);
+    }
+  }
+
+  // 115 rotates the session cookie occasionally; keeping the newest one means a
+  // long session does not suddenly start answering 401
+  void _absorbCookies(int status, Map<String, String> headers) {
+    final values = headers['set-cookie'];
+    if (values == null || values.isEmpty) return;
+    final jar = <String, String>{
+      for (final part in _cookie.split(';'))
+        if (part.contains('=')) part.substring(0, part.indexOf('=')).trim(): part.substring(part.indexOf('=') + 1).trim(),
+    };
+    var changed = false;
+    for (final header in values.split(RegExp(r',(?=[^;]+=)'))) {
+      final first = header.split(';').first;
+      final index = first.indexOf('=');
+      if (index <= 0) continue;
+      final name = first.substring(0, index).trim();
+      final value = first.substring(index + 1).trim();
+      if (name.isEmpty || value.isEmpty) continue;
+      if (jar[name] != value) {
+        jar[name] = value;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    _cookie = jar.entries.map((e) => '${e.key}=${e.value}').join('; ');
+    onCookie?.call(_cookie);
+  }
+
+  dynamic _decode(int status, Uint8List bytes) {
+    if (status == 401 || status == 403) throw CloudException('115 登录失效，请重新登录', statusCode: status);
+    if (status >= 400) throw CloudException('115 请求失败', statusCode: status);
+    final text = utf8.decode(bytes, allowMalformed: true);
+    if (text.isEmpty) return null;
+    dynamic decoded;
+    try {
+      decoded = jsonDecode(text);
+    } catch (_) {
+      throw const CloudException('115 返回了无法解析的数据');
+    }
+    if (decoded is Map) {
+      // 115's own client decides success on `state` alone: some successful
+      // answers still carry a non-zero `errno` on a sub-resource, and a check
+      // on both would turn a working listing into an error. `state` is a
+      // boolean on most endpoints and 1/0 on a few older ones.
+      final state = decoded['state'];
+      final failed = state == false || state == 0 || _errnoOf(decoded) != 0 && state == null;
+      if (failed) {
+        final errno = _errnoOf(decoded);
+        final message = '${decoded['error'] ?? decoded['msg'] ?? decoded['message'] ?? ''}';
+        if (message.contains('登录') || message.contains('验证')) {
+          throw CloudException('115 需要重新登录或验证账号：$message', statusCode: 401);
+        }
+        if (errno == 990001 || errno == 99) {
+          throw const CloudException('115 登录已失效，请重新登录', statusCode: 401);
+        }
+        throw CloudException(message.isEmpty ? '115 返回了错误（$errno）' : message);
+      }
+    }
+    return decoded;
+  }
+
+  static int _errnoOf(Map body) => int.tryParse('${body['errno'] ?? body['errNo'] ?? ''}') ?? 0;
+
+  // ---- contract ----
+
+  @override
+  Future<void> testConnection() async {
+    purerLog.info(PurerLogCategory.network, '测试连接 ${PurerLog.redactUrl(server.url)} (115)');
+    await _ensureLogin();
+    await _cidForPath('');
+    purerLog.info(PurerLogCategory.network, '115 连接成功');
+  }
+
+  @override
+  Future<List<CloudResource>> list(String url) async {
+    final path = _pathOf(url);
+    final cid = await _cidForPath(path);
+    final resources = <CloudResource>[];
+    var offset = 0;
+    const limit = 1000;
+    final started = DateTime.now();
+    while (true) {
+      final body = await _requestJson(
+        'GET',
+        '$_web/files',
+        query: {
+          'aid': '1',
+          'cid': cid,
+          'o': 'user_ptime',
+          'asc': '1',
+          'offset': '$offset',
+          'show_dir': '1',
+          'limit': '$limit',
+          'snap': '0',
+          'natsort': '0',
+          'record_open_time': '1',
+          'format': 'json',
+          'fc_mix': '0',
+        },
+      );
+      if (body is! Map) throw const CloudException('115 读取文件夹失败');
+      final data = body['data'];
+      final list = data is List ? data : const [];
+      for (final raw in list) {
+        if (raw is! Map) continue;
+        final name = '${raw['n'] ?? ''}';
+        if (name.isEmpty) continue;
+        final fid = '${raw['fid'] ?? ''}';
+        final isFolder = fid.isEmpty || fid == '0';
+        final id = isFolder ? '${raw['cid'] ?? ''}' : fid;
+        if (id.isEmpty) continue;
+        final childPath = path.isEmpty ? name : '$path/$name';
+        final childUrl = isFolder ? '${_urlForPath(childPath)}/' : _urlForPath(childPath);
+        _entries[childUrl] = _Entry(id: id, pickCode: isFolder ? '' : '${raw['pc'] ?? ''}', isFolder: isFolder);
+        if (isFolder) _cids[childPath] = id;
+        resources.add(
+          CloudResource(
+            url: childUrl,
+            name: name,
+            isCollection: isFolder,
+            sizeBytes: isFolder ? null : int.tryParse('${raw['s'] ?? ''}'),
+            dateModifiedMillis: _modifiedOf(raw),
+          ),
+        );
+      }
+      final total = int.tryParse('${body['count'] ?? ''}') ?? 0;
+      offset += limit;
+      if (list.isEmpty || offset >= total) break;
+    }
+    _cids[path] = cid;
+    purerLog.info(PurerLogCategory.network, '115 LIST ${PurerLog.redactUrl(url)} count=${resources.length} ${DateTime.now().difference(started).inMilliseconds}ms');
+    // folders first, then by name: the browser's own sort overrides this, but
+    // a folder must never be mixed into the files
+    resources.sort((a, b) {
+      if (a.isCollection != b.isCollection) return a.isCollection ? -1 : 1;
+      return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+    return resources;
+  }
+
+  // files carry a display time (`t` = "yyyy-MM-dd HH:mm"), folders a unix
+  // timestamp (both as strings)
+  static int? _modifiedOf(Map raw) {
+    final value = '${raw['t'] ?? ''}';
+    if (value.isEmpty) return null;
+    final unix = int.tryParse(value);
+    if (unix != null) return unix > 0 ? unix * 1000 : null;
+    final parsed = DateTime.tryParse(value);
+    return parsed?.millisecondsSinceEpoch;
+  }
+
+  // category id of a folder path (the empty path is the account root)
+  Future<String> _cidForPath(String path) async {
+    if (path.isEmpty) {
+      _cids[path] = _rootId;
+      return _rootId;
+    }
+    final cached = _cids[path];
+    if (cached != null) return cached;
+    final body = await _requestJson('GET', '$_web/files/getid', query: {'path': path});
+    final id = body is Map ? '${body['id'] ?? ''}' : '';
+    if (id.isEmpty || id == 'null') throw const CloudException('115 路径不存在', statusCode: 404);
+    _cids[path] = id;
+    return id;
+  }
+
+  // ---- direct links ----
+
+  @override
+  Future<CloudPlaybackSource> playbackSource(String url) async {
+    final cached = _links[url];
+    if (cached != null && DateTime.now().isBefore(cached.expiresAt)) {
+      return CloudPlaybackSource(cached.url, headers: cached.headers);
+    }
+    await _ensureLogin();
+    final entry = await _entryFor(url);
+    if (entry.isFolder) throw const CloudException('不能下载文件夹', statusCode: 400);
+    if (entry.pickCode.isEmpty) throw const CloudException('115 未返回该文件的 pickcode', statusCode: 404);
+    final payload = jsonEncode({'pickcode': entry.pickCode});
+    final (encoded, key) = Pan115Crypto.encode(payload);
+    final body = await _requestJson(
+      'POST',
+      '$_pro/app/chrome/downurl',
+      query: {'t': '${DateTime.now().millisecondsSinceEpoch ~/ 1000}'},
+      form: {'data': encoded},
+      checkLogin: false,
+    );
+    final encodedData = body is Map ? '${body['data'] ?? ''}' : '';
+    if (encodedData.isEmpty) throw const CloudException('115 获取下载地址失败');
+    final decoded = utf8.decode(Pan115Crypto.decode(encodedData, key), allowMalformed: true);
+    Map<String, dynamic> info;
+    try {
+      final parsed = jsonDecode(decoded);
+      if (parsed is! Map) throw const FormatException();
+      info = parsed.cast<String, dynamic>();
+    } catch (_) {
+      throw const CloudException('115 下载地址解析失败');
+    }
+    final raw = info[entry.id] ?? (info.isEmpty ? null : info.values.first);
+    if (raw is! Map) throw const CloudException('115 下载地址解析失败');
+    final size = raw['file_size'];
+    final linkUrl = raw['url'] is Map ? '${(raw['url'] as Map)['url'] ?? ''}' : '';
+    if (linkUrl.isEmpty || linkUrl == 'null') {
+      if (size is num && size < 0) throw const CloudException('115 拒绝提供下载地址', statusCode: 403);
+      throw const CloudException('115 未返回下载地址');
+    }
+    // the CDN link is valid only together with the UA the API call used and
+    // the account cookie
+    final headers = <String, String>{'User-Agent': userAgent, 'Referer': 'https://115.com/', ..._cookies};
+    _links[url] = _ResolvedLink(linkUrl, headers, DateTime.now().add(_linkLifetime));
+    purerLog.debug(PurerLogCategory.network, '115 直链 ${PurerLog.redactUrl(url)}');
+    return CloudPlaybackSource(linkUrl, headers: headers);
+  }
+
+  // identity of a file/folder URL. A listing supplies it; otherwise the parent
+  // folder is listed (which also fills the entry cache for its neighbors).
+  Future<_Entry> _entryFor(String url) async {
+    final known = _entries[url];
+    if (known != null) return known;
+    final path = _pathOf(url);
+    final parent = _parentOf(path);
+    final name = _nameOf(path);
+    final cid = await _cidForPath(parent);
+    var offset = 0;
+    const limit = 1000;
+    while (true) {
+      final body = await _requestJson(
+        'GET',
+        '$_web/files',
+        query: {'aid': '1', 'cid': cid, 'offset': '$offset', 'show_dir': '1', 'limit': '$limit', 'format': 'json'},
+      );
+      final list = body is Map && body['data'] is List ? body['data'] as List : const [];
+      for (final raw in list) {
+        if (raw is! Map || '${raw['n'] ?? ''}' != name) continue;
+        final fid = '${raw['fid'] ?? ''}';
+        final isFolder = fid.isEmpty || fid == '0';
+        final id = isFolder ? '${raw['cid'] ?? ''}' : fid;
+        if (id.isEmpty) continue;
+        final entry = _Entry(id: id, pickCode: isFolder ? '' : '${raw['pc'] ?? ''}', isFolder: isFolder);
+        final childPath = parent.isEmpty ? name : '$parent/$name';
+        _entries[isFolder ? '${_urlForPath(childPath)}/' : _urlForPath(childPath)] = entry;
+        return entry;
+      }
+      final total = int.tryParse('${body is Map ? body['count'] : ''}') ?? 0;
+      offset += limit;
+      if (list.isEmpty || offset >= total) break;
+    }
+    throw const CloudException('115 中找不到该文件', statusCode: 404);
+  }
+
+  // Rebuilds the path of a folder from its parent's id, for a client that was
+  // rebuilt after a cookie rotation or an app restart: a remembered folder
+  // path then still resolves (the parent's listing reveals the folder's own
+  // name), instead of failing because the id map was in memory only.
+  @override
+  Future<void> primeFolder(String url) async {
+    final path = _pathOf(url);
+    if (path.isEmpty || _cids.containsKey(path)) return;
+    final parentPath = _parentOf(path);
+    final name = _nameOf(path);
+    final parentCid = await _cidForPath(parentPath);
+    var offset = 0;
+    const limit = 1000;
+    while (true) {
+      final body = await _requestJson(
+        'GET',
+        '$_web/files',
+        query: {'aid': '1', 'cid': parentCid, 'offset': '$offset', 'show_dir': '1', 'limit': '$limit', 'format': 'json'},
+      );
+      final list = body is Map && body['data'] is List ? body['data'] as List : const [];
+      for (final raw in list) {
+        if (raw is! Map || '${raw['n'] ?? ''}' != name) continue;
+        final cid = '${raw['cid'] ?? ''}';
+        if (cid.isNotEmpty && cid != 'null') {
+          _cids[path] = cid;
+          return;
+        }
+      }
+      final total = int.tryParse('${body is Map ? body['count'] : ''}') ?? 0;
+      offset += limit;
+      if (list.isEmpty || offset >= total) break;
+    }
+  }
+
+  @override
+  Future<Uint8List> getBytes(String url, {CloudAbort? abort}) async {
+    final source = await playbackSource(url);
+    return downloadUrl(source.url, headers: source.headers, abort: abort);
+  }
+
+  // downloads an already resolved link (the shared cache fetches a stored frame
+  // by its URL through this)
+  @override
+  Future<Uint8List> downloadUrl(String url, {Map<String, String> headers = const {}, CloudAbort? abort}) async {
+    final source = CloudPlaybackSource(url, headers: headers);
+    final transfer = cloudTraffic.begin('GET', PurerLog.redactUrl(url));
+    try {
+      final response = await _followRedirects(source);
+      if (response.statusCode >= 400) {
+        unawaited(response.stream.drain<void>().catchError((Object _) {}));
+        throw CloudException('115 下载失败', statusCode: response.statusCode);
+      }
+      final builder = BytesBuilder(copy: false);
+      await for (final chunk in response.stream.timeout(const Duration(seconds: 30))) {
+        if (abort?.aborted ?? false) throw const CloudAbortException();
+        builder.add(chunk);
+        cloudTraffic.addBytes(transfer, chunk.length);
+      }
+      return builder.takeBytes();
+    } on TimeoutException {
+      throw const CloudException('服务器响应超时', statusCode: 408);
+    } on SocketException catch (error) {
+      throw CloudException('连接失败：${error.message}');
+    } finally {
+      cloudTraffic.finish(transfer);
+    }
+  }
+
+  // The link 115 hands out is a redirect to its CDN. The `http` client follows
+  // a GET's redirects without our Cookie/Referer headers (the CDN does not
+  // need the account cookie, but it does want the same user agent), so the
+  // hop is followed here with the headers carried over, like the reference
+  // client's own HTTP stack does.
+  Future<http.StreamedResponse> _followRedirects(CloudPlaybackSource source) async {
+    var uri = Uri.parse(source.url);
+    final headers = Map<String, String>.from(source.headers);
+    for (var hop = 0; hop < 5; hop++) {
+      // follow the hop explicitly, carrying the headers: `package:http`'s own
+      // follow-up request does not keep them, and the CDN link needs them
+      final request = http.Request('GET', uri)..headers.addAll(headers);
+      final response = await _client.send(request).timeout(const Duration(seconds: 120));
+      final location = response.headers['location'];
+      if (!const {301, 302, 303, 307, 308}.contains(response.statusCode) || location == null || location.isEmpty) {
+        return response;
+      }
+      unawaited(response.stream.drain<void>().catchError((Object _) {}));
+      uri = uri.resolve(location);
+    }
+    throw const CloudException('115 下载地址重定向次数过多');
+  }
+
+  @override
+  Future<void> delete(String url) async {
+    final entry = await _entryFor(url);
+    final body = await _requestJson('POST', '$_web/rb/delete', form: {'fid[0]': entry.id});
+    _checkState(body, '删除失败');
+    invalidate(url);
+    purerLog.info(PurerLogCategory.network, '115 DELETE ${PurerLog.redactUrl(url)}');
+  }
+
+  // Moves (or renames) a file or a whole folder. 115 moves server-side with the
+  // entry id, so a folder and its thumbnail mirror can never fall out of sync
+  // by downloading anything.
+  @override
+  Future<void> move(String fromUrl, String toUrl, {bool overwrite = false}) async {
+    final fromPath = _pathOf(fromUrl);
+    final toPath = _pathOf(toUrl);
+    if (fromPath == toPath) return;
+    final fromName = _nameOf(fromPath);
+    final toName = _nameOf(toPath);
+    final sameFolder = _parentOf(fromPath) == _parentOf(toPath);
+    final entry = await _entryFor(fromUrl);
+
+    if (!sameFolder) {
+      final targetCid = await _cidForPath(_parentOf(toPath));
+      await _retryWhilePending(() async {
+        final body = await _requestJson('POST', '$_web/files/move', form: {'pid': targetCid, 'fid[0]': entry.id});
+        _checkState(body, '移动失败');
+      });
+    }
+    if (fromName != toName) {
+      // a same-folder rename is only a rename; a move to another folder keeps
+      // the name unless the caller also changed it
+      await _retryWhilePending(() async {
+        final body = await _requestJson(
+          'POST',
+          '$_web/files/batch_rename',
+          form: {'fid': entry.id, 'file_name': toName, 'files_new_name[${entry.id}]': toName},
+        );
+        _checkState(body, '重命名失败');
+      });
+    }
+
+    // the moved subtree now answers at the new path
+    final movedPrefix = toUrl.endsWith('/') ? toUrl.substring(0, toUrl.length - 1) : toUrl;
+    invalidate(fromUrl);
+    _entries[movedPrefix] = entry;
+    if (entry.isFolder) _cids[toPath] = entry.id;
+    purerLog.info(PurerLogCategory.network, '115 MOVE ${PurerLog.redactUrl(fromUrl)} -> ${PurerLog.redactUrl(toUrl)}');
+  }
+
+  // 115 runs file operations asynchronously and answers errno 990009 while one
+  // on the same directory is still finishing; a delete right after a move used
+  // to fail with exactly that
+  static final RegExp _operationPending = RegExp(r'990009|操作尚未执行完成');
+
+  Future<void> _retryWhilePending(Future<void> Function() action) async {
+    Object? last;
+    for (var attempt = 0; attempt < 5; attempt++) {
+      try {
+        await action();
+        return;
+      } catch (error) {
+        last = error;
+        if (!_operationPending.hasMatch('$error')) rethrow;
+        await Future<void>.delayed(Duration(milliseconds: (attempt + 1) * 300));
+      }
+    }
+    throw last ?? const CloudException('115 操作失败');
+  }
+
+  void _checkState(dynamic body, String failure) {
+    if (body is Map && body['state'] == false) {
+      final message = '${body['error'] ?? body['msg'] ?? ''}';
+      throw CloudException(message.isEmpty ? failure : message);
+    }
+  }
+}
+
+class _Entry {
+  final String id;
+  final String pickCode;
+  final bool isFolder;
+
+  const new({required this.id, required this.pickCode, required this.isFolder});
+}
+
+class _ResolvedLink {
+  final String url;
+  final Map<String, String> headers;
+  final DateTime expiresAt;
+
+  const new(this.url, this.headers, this.expiresAt);
+}

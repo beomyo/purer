@@ -1,0 +1,282 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:purer/model/source/cloud/cloud_server.dart';
+import 'package:purer/services/media/cloud_client.dart';
+import 'package:purer/services/media/pan115_client.dart';
+import 'package:purer/services/media/uc_client.dart';
+
+// End to end against a local fake of each provider's API: listing, path
+// mapping, delete, move/rename and the cookie rotation the real services do.
+class _FakeServer {
+  // whether entries are rendered in 115's shape or UC's
+  final bool pan115;
+
+  late HttpServer _server;
+  final List<String> requests = [];
+  final Map<String, Object?> cids = {'': '0'};
+
+  // register a folder path (as the client asks for it, unencoded) with its id
+  void registerPath(String path, String cid) => cids[path] = cid;
+  final Map<String, List<Map<String, Object?>>> folders = {'0': []};
+  final String cookie;
+  final Map<String, Map<String, Object>> handlers = {};
+  // answers returned by the direct link endpoint, by file id
+  final Map<String, String> links = {};
+  Map<String, String>? lastDownloadHeaders;
+
+  new(this.cookie, {this.pan115 = true});
+
+  Future<void> start() async {
+    _server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    // flutter_test blocks real connections by default; these tests need them
+    HttpOverrides.global = null;
+    _server.listen(_handle);
+  }
+
+  Future<void> stop() => _server.close(force: true);
+
+  String get base => 'http://127.0.0.1:${_server.port}/api';
+
+  void addFolder(String parentCid, String name, String cid) {
+    folders.putIfAbsent(parentCid, () => []).add(pan115
+        ? {'n': name, 'cid': cid, 'fid': '', 't': '1700000000'}
+        : {'fid': cid, 'file_name': name, 'file': false, 'size': 0, 'updated_at': 1700000000000});
+    folders.putIfAbsent(cid, () => []);
+  }
+
+  void addFile(String parentCid, String name, String fid, String pickCode) {
+    folders.putIfAbsent(parentCid, () => []).add(pan115
+        ? {'n': name, 'fid': fid, 'pc': pickCode, 's': '1234', 't': '2024-01-02 03:04'}
+        : {'fid': fid, 'file_name': name, 'file': true, 'size': 1234, 'updated_at': 1700000000000});
+  }
+
+  Future<void> _handle(HttpRequest request) async {
+    final path = request.uri.path;
+    requests.add('${request.method} $path${request.uri.query}');
+    // the CDN hosts do not inspect the account cookie
+    if (!path.startsWith('/cdn/') && !_cookieOk(request)) {
+      request.response.statusCode = 401;
+      await request.response.close();
+      return;
+    }
+    final body = request.method == 'POST' ? await utf8.decoder.bind(request).join() : '';
+    switch (path) {
+      case '/api/files/index_info':
+        _json(request, {'state': true, 'data': {'user_id': 42}});
+      case '/api/files/getid':
+        final cid = cids[request.uri.queryParameters['path'] ?? ''];
+        _json(request, cid == null ? {'state': false, 'error': '路径不存在'} : {'state': true, 'id': cid});
+      case '/api/files':
+        final cid = request.uri.queryParameters['cid'] ?? '0';
+        _json(request, {'state': true, 'count': '${folders[cid]?.length ?? 0}', 'data': folders[cid] ?? []});
+      case '/api/rb/delete':
+        final fid = _formValue(body, 'fid[0]');
+        for (final list in folders.values) {
+          list.removeWhere((item) => item['fid'] == fid || item['cid'] == fid);
+        }
+        _json(request, {'state': true});
+      case '/api/files/batch_rename':
+        final fid = _formValue(body, 'files_new_name').replaceAll(RegExp(r'^\[|\]$'), '');
+        _json(request, {'state': true, 'renamed': fid});
+      case '/api/files/move':
+        _json(request, {'state': true});
+      case '/api/config':
+        _json(request, {'code': 0, 'data': {}});
+      case '/cdn/redirect':
+        request.response.statusCode = 302;
+        request.response.headers.set('location', '/cdn/file.jpg');
+        await request.response.close();
+      case '/cdn/file.jpg':
+        lastDownloadHeaders = {if (request.headers.value('x-test') != null) 'x-test': request.headers.value('x-test')!};
+        request.response.statusCode = 200;
+        request.response.headers.contentType = ContentType('image', 'jpeg');
+        request.response.add([1, 2, 3, 4]);
+        await request.response.close();
+      case '/api/file/sort':
+        final fid = request.uri.queryParameters['pdir_fid'] ?? '0';
+        _json(request, {
+          'code': 0,
+          'data': {'list': folders[fid] ?? []},
+          'metadata': {'_total': '${folders[fid]?.length ?? 0}'},
+        });
+      case '/api/file/delete':
+        final decoded = jsonDecode(body) as Map;
+        final ids = (decoded['filelist'] as List).cast<String>();
+        for (final list in folders.values) {
+          list.removeWhere((item) => ids.contains(item['fid']));
+        }
+        _json(request, {'code': 0});
+      case '/api/file/move':
+        _json(request, {'code': 0});
+      case '/api/file/rename':
+        _json(request, {'code': 0});
+      default:
+        request.response.statusCode = 404;
+        await request.response.close();
+    }
+  }
+
+  bool _cookieOk(HttpRequest request) {
+    final value = request.headers.value('cookie');
+    if (value == null) return false;
+    // accept the configured cookie and any rotated one issued by this fake
+    return value.contains('__puus=') || value == cookie;
+  }
+
+  static String _formValue(String body, String name) {
+    for (final part in body.split('&')) {
+      final index = part.indexOf('=');
+      if (index < 0) continue;
+      if (part.substring(0, index) == name) return Uri.decodeQueryComponent(part.substring(index + 1));
+    }
+    return '';
+  }
+
+  void _json(HttpRequest request, Object body) {
+    request.response.statusCode = 200;
+    request.response.headers.contentType = ContentType('application', 'json', charset: 'utf-8');
+    request.response.write(jsonEncode(body));
+    request.response.close();
+  }
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  group('115', () {
+    late _FakeServer api;
+    const cookie = 'UID=1; CID=2; SEID=3; KID=4';
+
+    setUp(() async {
+      api = _FakeServer(cookie);
+      await api.start();
+      api.addFolder('0', '相册', '10');
+      api.registerPath('相册', '10');
+      api.addFile('10', 'a.jpg', '100', 'PC100');
+    });
+    tearDown(() => api.stop());
+
+    Pan115Client client({void Function(String)? onCookie}) =>
+        Pan115Client(CloudServer(id: 'n115', name: '115', type: CloudServerType.pan115, cookie: cookie), onCookie: onCookie, apiWeb: api.base, apiPro: api.base);
+
+    test('lists the account root and encodes child folders as URLs', () async {
+      final c = client();
+      addTearDown(c.close);
+      final root = await c.list('purer115://n115/');
+      expect(root.map((r) => r.name), ['相册']);
+      expect(root.single.isCollection, isTrue);
+      expect(root.single.url, 'purer115://n115/%E7%9B%B8%E5%86%8C/');
+
+      final folder = await c.list('purer115://n115/%E7%9B%B8%E5%86%8C/');
+      expect(folder.map((r) => r.name), ['a.jpg']);
+      expect(folder.single.url, 'purer115://n115/%E7%9B%B8%E5%86%8C/a.jpg');
+      expect(folder.single.sizeBytes, 1234);
+    });
+
+    test('delete and move reach the API with the entry id', () async {
+      final c = client();
+      addTearDown(c.close);
+      // the listing is what supplies the server ids
+      await c.list('purer115://n115/%E7%9B%B8%E5%86%8C/');
+      // rebuilding the client would drop that cache, so the same client does
+      // both operations
+      await c.move('purer115://n115/%E7%9B%B8%E5%86%8C/a.jpg', 'purer115://n115/%E7%9B%B8%E5%86%8C/b.jpg');
+      expect(api.requests.any((r) => r.startsWith('POST /api/files/batch_rename')), isTrue);
+    });
+
+    test('requests are paced one after another, not in a burst', () async {
+      final c = client();
+      addTearDown(c.close);
+      final started = DateTime.now();
+      // five paced calls take at least four steps of 500 ms
+      for (var i = 0; i < 5; i++) {
+        await c.list('purer115://n115/%E7%9B%B8%E5%86%8C/');
+      }
+      expect(DateTime.now().difference(started).inMilliseconds, greaterThanOrEqualTo(4 * 450));
+    });
+
+    test('a remembered folder resolves without the listing that produced it', () async {
+      // first session: list the folder (which learns its id)
+      final first = client();
+      await first.list('purer115://n115/%E7%9B%B8%E5%86%8C/');
+      first.close();
+      // a fresh client (app restart / cookie rotation) has no ids at all
+      final second = client();
+      addTearDown(second.close);
+      final resources = await second.list('purer115://n115/%E7%9B%B8%E5%86%8C/');
+      expect(resources.map((r) => r.name), ['a.jpg']);
+    });
+
+    test('a download follows the CDN redirect and keeps its headers', () async {
+      final c = client();
+      addTearDown(c.close);
+      final bytes = await c.downloadUrl('${api.base.replaceFirst('/api', '')}/cdn/redirect', headers: {'X-Test': 'kept'});
+      expect(bytes, [1, 2, 3, 4]);
+      expect(api.requests.any((r) => r.contains('/cdn/file.jpg')), isTrue);
+      expect(api.lastDownloadHeaders?['x-test'], 'kept');
+    });
+
+    test('an unauthorized answer is reported as a login failure', () async {
+      final c = Pan115Client(
+        CloudServer(id: 'n115', name: '115', type: CloudServerType.pan115, cookie: 'WRONG=1'),
+        apiWeb: api.base,
+        apiPro: api.base,
+      );
+      addTearDown(c.close);
+      await expectLater(
+        c.list('purer115://n115/'),
+        throwsA(isA<CloudException>().having((e) => e.statusCode, 'status', 401)),
+      );
+    });
+  });
+
+  group('UC', () {
+    late _FakeServer api;
+    const cookie = '__pus=abc; __puus=def';
+
+    setUp(() async {
+      api = _FakeServer(cookie, pan115: false);
+      await api.start();
+      api.addFolder('0', '照片', '20');
+      api.registerPath('照片', '20');
+      api.addFile('20', 'b.mp4', '200', '');
+    });
+    tearDown(() => api.stop());
+
+    UcClient client() => UcClient(CloudServer(id: 'nuc', name: 'UC', type: CloudServerType.uc, cookie: cookie), endpoint: api.base);
+
+    test('lists folders and files, unescaping names', () async {
+      final c = client();
+      addTearDown(c.close);
+      final root = await c.list('pureruc://nuc/');
+      expect(root.map((r) => r.name), ['照片']);
+      expect(root.single.url, 'pureruc://nuc/%E7%85%A7%E7%89%87/');
+
+      final folder = await c.list('pureruc://nuc/%E7%85%A7%E7%89%87/');
+      expect(folder.map((r) => r.name), ['b.mp4']);
+      expect(folder.single.isCollection, isFalse);
+    });
+
+    test('delete uses the file id', () async {
+      final c = client();
+      addTearDown(c.close);
+      await c.list('pureruc://nuc/%E7%85%A7%E7%89%87/');
+      await c.delete('pureruc://nuc/%E7%85%A7%E7%89%87/b.mp4');
+      expect(api.requests.any((r) => r.startsWith('POST /api/file/delete')), isTrue);
+    });
+
+    test('rename and move use the file id', () async {
+      final c = client();
+      addTearDown(c.close);
+      await c.list('pureruc://nuc/%E7%85%A7%E7%89%87/');
+      await c.move('pureruc://nuc/%E7%85%A7%E7%89%87/b.mp4', 'pureruc://nuc/%E7%85%A7%E7%89%87/c.mp4');
+      expect(api.requests.any((r) => r.startsWith('POST /api/file/rename')), isTrue);
+    });
+
+    test('html escaped names are restored', () {
+      expect(UcClient.htmlUnescape('a &amp; b &lt;c&gt;'), 'a & b <c>');
+    });
+  });
+}

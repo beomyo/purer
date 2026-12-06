@@ -145,6 +145,16 @@ class CloudSettingsPage extends StatelessWidget {
                   subtitle: Text(_cacheFolderText(context)),
                   onTap: () => _pickCacheFolder(context),
                 ),
+              // 115/UC browsing shows what the shared cache already holds; only
+              // videos missing from it are extracted on the phone
+              if (settings.cloudServers.any((server) => !server.isWebDav))
+                Padding(
+                  padding: const EdgeInsetsDirectional.fromSTEB(16, 0, 16, 8),
+                  child: Text(
+                    l10n.cloudNativeThumbnailSource,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
+                  ),
+                ),
               ValueListenableBuilder<CloudScrapeProgress>(
                 valueListenable: cloudThumbnailScraper.progress,
                 builder: (context, progress, child) {
@@ -258,26 +268,20 @@ class CloudSettingsPage extends StatelessWidget {
     return cloudFolderDisplay(folder, showRootSlash: false);
   }
 
-  Future<(CloudServer, String)?> _pickFolder(BuildContext context, {required String title, String? initialServerId, String? initialFolder}) {
-    return Navigator.push<(CloudServer, String)>(
+  Future<void> _pickCacheFolder(BuildContext context) async {
+    final picked = await Navigator.push<(CloudServer, String)>(
       context,
       MaterialPageRoute(
         settings: const RouteSettings(name: CloudFolderPickerPage.routeName),
         builder: (context) => CloudFolderPickerPage(
-          title: title,
-          initialServerId: initialServerId,
-          initialFolder: initialFolder,
+          title: context.l10n.cloudThumbnailCachePickFolder,
+          initialServerId: settings.cloudThumbnailCacheServerId,
+          initialFolder: settings.cloudThumbnailCacheFolderUrl,
+          // the mirror is written through the cache server itself, which the
+          // native 115/UC backends do not support
+          webDavOnly: true,
         ),
       ),
-    );
-  }
-
-  Future<void> _pickCacheFolder(BuildContext context) async {
-    final picked = await _pickFolder(
-      context,
-      title: context.l10n.cloudThumbnailCachePickFolder,
-      initialServerId: settings.cloudThumbnailCacheServerId,
-      initialFolder: settings.cloudThumbnailCacheFolderUrl,
     );
     if (picked == null) return;
     final (server, folder) = picked;

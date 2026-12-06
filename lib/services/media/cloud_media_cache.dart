@@ -217,10 +217,20 @@ class CloudMediaCache {
   // path of a source URL relative to its service root, still percent-encoded.
   // `https://host/dav/115/f1/` on a server rooted at `https://host/dav/` gives
   // `115/f1/`, which is what the cache folder mirrors.
+  //
+  // A native service (115/UC) has no WebDAV path of its own, so its folders are
+  // mirrored under the service name: the account "115" shows the same tree at
+  // `<cache>/115/f1/` as the OpenList mount of that account does, which keeps
+  // the cache built by the desktop scraper reusable.
   static String _relativePathOf(String url) {
     final path = Uri.tryParse(url)?.path ?? url;
     final server = cloudRegistry.serverForUrl(url);
     if (server != null) {
+      if (!server.isWebDav) {
+        final name = Uri.encodeComponent(server.displayName);
+        final rest = path.replaceFirst(RegExp(r'^/+'), '');
+        return rest.isEmpty ? '$name/' : '$name/$rest';
+      }
       final basePath = Uri.tryParse(server.url)?.path ?? '';
       if (basePath.isNotEmpty) {
         final base = basePath.endsWith('/') ? basePath : '$basePath/';

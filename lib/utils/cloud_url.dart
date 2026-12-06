@@ -15,8 +15,9 @@ String decodeCloudSegment(String segment) {
 
 String decodeCloudPath(String path) => path.split('/').map(decodeCloudSegment).join('/');
 
-// schemes a remote (cloud) entry can use: WebDAV over HTTP(S)
-const _cloudUriSchemes = ['http://', 'https://'];
+// schemes a remote (cloud) entry can use: WebDAV over HTTP(S), plus the
+// synthetic schemes the native 115/UC backends address their accounts with
+const _cloudUriSchemes = ['http://', 'https://', 'purer115://', 'pureruc://'];
 
 bool isCloudUri(String uri) {
   for (final scheme in _cloudUriSchemes) {

@@ -740,7 +740,18 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
   }
 
   Future<void> _copyEntryLink(PurerEntry entry) async {
-    await Clipboard.setData(ClipboardData(text: entry.uri));
+    // a native service's stored URL (`purer115://…`) identifies the file in the
+    // app but opens nothing elsewhere: copy the provider's real link instead
+    String text = entry.uri;
+    if (!entry.uri.startsWith('http://') && !entry.uri.startsWith('https://')) {
+      try {
+        text = (await cloudRegistry.playbackSource(entry.uri)).url;
+      } catch (_) {
+        // keep the storage URL when no link can be resolved
+      }
+    }
+    if (!mounted) return;
+    await Clipboard.setData(ClipboardData(text: text));
     if (!mounted) return;
     showFeedback(context, FeedbackType.info, context.l10n.cloudLinkCopied);
   }

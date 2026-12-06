@@ -78,6 +78,7 @@ class _CloudVideoBrowserSheetState extends State<CloudVideoBrowserSheet> {
       return;
     }
     try {
+      await client.primeFolder(_folderUrl);
       final resources = await client.list(_folderUrl);
       if (!mounted || token != _fetchToken) return;
       final descending = settings.cloudSort == 'nameDesc';

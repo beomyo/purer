@@ -74,8 +74,10 @@ abstract class MediaFetchService {
     int? priority,
   });
 
-  // duration in milliseconds of a video the platform already probed, if known
-  Future<int?> getVideoDuration(String uri);
+  // duration in milliseconds of a video the platform already probed, if known.
+  // A remote source is fetched by the platform itself, so it needs the
+  // service's headers (a native 115/UC CDN link only answers with them).
+  Future<int?> getVideoDuration(String uri, {Map<String, String>? httpHeaders});
 
   Future<void> clearDecoders();
 
@@ -392,9 +394,9 @@ class PlatformMediaFetchService implements MediaFetchService {
   }
 
   @override
-  Future<int?> getVideoDuration(String uri) async {
+  Future<int?> getVideoDuration(String uri, {Map<String, String>? httpHeaders}) async {
     try {
-      return await _platformObject.invokeMethod<int>('getVideoDuration', {'uri': uri});
+      return await _platformObject.invokeMethod<int>('getVideoDuration', {'uri': uri, 'httpHeaders': ?httpHeaders});
     } on PlatformException catch (e, stack) {
       await reportService.recordError(e, stack);
     }
