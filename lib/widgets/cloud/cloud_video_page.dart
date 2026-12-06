@@ -9,7 +9,9 @@ import 'package:purer/services/common/cloud_registry.dart';
 import 'package:purer/services/common/services.dart';
 import 'package:purer/services/log/purer_log.dart';
 import 'package:purer/services/media/cloud_fetch_service.dart';
+import 'package:purer/services/media/cloud_client.dart';
 import 'package:purer/services/media/cloud_mime.dart';
+import 'package:purer/services/media/cloud_stream_proxy.dart';
 import 'package:purer/theme/format.dart';
 import 'package:purer/theme/icons.dart';
 import 'package:purer/widgets/cloud/cloud_transfer_dialog.dart';
@@ -59,6 +61,9 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
   // playback (retried with software decoding)
   VideoHardwareAcceleration? _decodeOverride;
   bool _failed = false;
+  // why playback failed, shown under the error line (a cryptic provider error
+  // is better than "cannot play this video" alone)
+  String? _failureDetail;
   final ValueNotifier<int> _position = ValueNotifier(0);
   final TransformationController _transformationController = TransformationController();
   PlaybackStatus _status = PlaybackStatus.idle;
@@ -130,12 +135,17 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     } catch (error) {
       // the provider refused a link (an expired session, a restricted file):
       // show the player's error state with its retry instead of leaving the
-      // page on a spinner
+      // page on a spinner. The reason goes to the log page: the on-screen text
+      // is one generic line and cannot say which step failed.
       purerLog.error(PurerLogCategory.video, '获取播放地址失败 ${PurerLog.redactUrl(_storageUri)} error=$error');
       if (!mounted) return;
-      setState(() => _failed = true);
+      setState(() {
+        _failed = true;
+        _failureDetail = cloudErrorText(error);
+      });
     }
   }
+
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -419,7 +429,7 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     }
 
     settings.markCloudVisited(storageUri);
-    final resolved = await _resolvePlayback(storageUri);
+    final resolved = await _resolvePlayback(storageUri, entry: entry);
     if (!mounted) return;
     setState(() {
       _entry = resolved;
@@ -430,14 +440,29 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     _createController();
   }
 
-  // The video backend streams the file itself, so it needs a URL (and maybe
-  // headers) it can consume. A WebDAV service embeds its credentials in the
-  // URL; a native service resolves its provider's direct link, which must
-  // travel together with the headers that link was issued for.
-  Future<PurerEntry> _resolvePlayback(String storageUri) async {
-    final source = await cloudRegistry.playbackSource(storageUri);
-    _playbackHeaders = source.headers;
-    return source.url == storageUri ? _entry : _entry.copyWith(uri: source.url);
+  // The video backend streams the file itself, so it needs a URL it can open.
+  //
+  // A WebDAV service embeds its credentials in the URL, which the player parses
+  // itself. A native service's CDN link only answers with the exact headers the
+  // link was issued for (a User-Agent the player cannot reliably override, the
+  // provider's Referer and cookie), so the player is pointed at the app's own
+  // loopback proxy instead: it resolves the link, forwards Range and adds the
+  // headers. That also keeps seeking and the player's reconnects working when
+  // the provider's link expires mid-playback.
+  Future<PurerEntry> _resolvePlayback(String storageUri, {PurerEntry? entry}) async {
+    final base = entry ?? _entry;
+    final server = cloudRegistry.serverForUrl(storageUri);
+    if (server != null && !server.isWebDav) {
+      final source = await cloudRegistry.playbackSource(storageUri);
+      final localUrl = await cloudStreamProxy.urlFor(source.url, source.headers, key: storageUri);
+      _playbackHeaders = const {};
+      return base.copyWith(uri: localUrl);
+    }
+    // WebDAV: the URL embeds the credentials (the player parses them), so no
+    // extra header is sent; that is exactly the pre-1.3 behaviour
+    _playbackHeaders = const {};
+    final playable = await cloudRegistry.playbackUrl(storageUri);
+    return playable == storageUri ? base : base.copyWith(uri: playable);
   }
 
   String get _fileName => _entry.sourceTitle ?? _entry.bestTitle ?? 'video';
@@ -806,6 +831,14 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
                       textAlign: TextAlign.center,
                       style: const TextStyle(color: Colors.white),
                     ),
+                    if (_failureDetail != null) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        _failureDetail!,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: Colors.white70, fontSize: 12),
+                      ),
+                    ],
                     const SizedBox(height: 16),
                     OutlinedButton(onPressed: _retry, child: Text(context.l10n.webdavRefresh)),
                   ],

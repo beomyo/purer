@@ -75,6 +75,8 @@ class _FakeServer {
     switch (path) {
       case '/api/files/index_info':
         _json(request, {'state': true, 'data': {'user_id': 42}});
+      case '/guide/':
+        _json(request, {'state': true});
       case '/api/files/getid':
         final cid = cids[request.uri.queryParameters['path'] ?? ''];
         _json(request, cid == null ? {'state': false, 'error': '路径不存在'} : {'state': true, 'id': cid});
@@ -217,7 +219,7 @@ void main() {
     tearDown(() => api.stop());
 
     Pan115Client client({void Function(String)? onCookie}) =>
-        Pan115Client(CloudServer(id: 'n115', name: '115', type: CloudServerType.pan115, cookie: cookie), onCookie: onCookie, apiWeb: api.base, apiPro: api.base);
+        Pan115Client(CloudServer(id: 'n115', name: '115', type: CloudServerType.pan115, cookie: cookie), onCookie: onCookie, apiWeb: api.base, apiPro: api.base, apiGuide: '${api.base.replaceFirst('/api', '')}/guide');
 
     test('lists the account root and encodes child folders as URLs', () async {
       final c = client();
@@ -281,6 +283,7 @@ void main() {
         CloudServer(id: 'n115', name: '115', type: CloudServerType.pan115, cookie: 'WRONG=1'),
         apiWeb: api.base,
         apiPro: api.base,
+        apiGuide: '${api.base.replaceFirst('/api', '')}/guide',
       );
       addTearDown(c.close);
       await expectLater(

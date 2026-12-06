@@ -32,7 +32,14 @@ class CloudRegistry {
   // the file itself): for WebDAV the credentials are embedded in the URL, for a
   // native service the provider's temporary direct link is resolved.
   Future<String> playbackUrl(String url) async {
-    return (await playbackSource(url)).url;
+    final server = serverForUrl(url);
+    if (server == null) return url;
+    if (!server.isWebDav) return (await playbackSource(url)).url;
+    // WebDAV: the credentials travel in the URL, which the player parses itself
+    if (server.username.isEmpty) return url;
+    final uri = Uri.parse(url);
+    if (uri.userInfo.isNotEmpty) return url;
+    return uri.replace(userInfo: '${Uri.encodeComponent(server.username)}:${Uri.encodeComponent(server.password)}').toString();
   }
 
   // like `playbackUrl`, but also returns the HTTP headers the consumer must

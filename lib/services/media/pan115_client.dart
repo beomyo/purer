@@ -33,6 +33,8 @@ class Pan115Client implements CloudClient {
 
   static const String apiWeb = 'https://webapi.115.com';
   static const String apiPro = 'https://proapi.115.com';
+  // the passport/guide host, used only by the session probe
+  static const String apiGuide = 'https://my.115.com';
 
   // same budget as OpenList's `drivers/115`: [limit] requests per second
   static const double _limitRatePerSecond = 2;
@@ -57,6 +59,7 @@ class Pan115Client implements CloudClient {
   // fake and so a blocked host can be swapped without a rebuild
   final String _web;
   final String _pro;
+  final String _guide;
 
   // identity (file id, pick code, is folder) of listed entries, so playback,
   // delete and move do not have to look a file up again
@@ -66,10 +69,11 @@ class Pan115Client implements CloudClient {
 
   Future<void>? _login;
 
-  new(this.server, {this.onCookie, String? apiWeb, String? apiPro})
+  new(this.server, {this.onCookie, String? apiWeb, String? apiPro, String? apiGuide})
     : _cookie = server.cookie,
       _web = apiWeb ?? Pan115Client.apiWeb,
-      _pro = apiPro ?? Pan115Client.apiPro {
+      _pro = apiPro ?? Pan115Client.apiPro,
+      _guide = apiGuide ?? Pan115Client.apiGuide {
     final httpClient = HttpClient()
       ..connectionTimeout = const Duration(seconds: 20)
       ..idleTimeout = const Duration(seconds: 8);
@@ -151,14 +155,15 @@ class Pan115Client implements CloudClient {
 
   Map<String, String> get _cookies => _cookie.isEmpty ? const {} : {'Cookie': _cookie};
 
-  // The web API answers `state: false` for a call without a valid login
-  // cookie, so one cheap probe tells whether the session still works. (The
-  // reference driver's `/files/index_info` carries space and device info, not
-  // the account id, so nothing else is read from it.)
+  // A cheap probe of the session. `/files/index_info` carries space and device
+  // info, not a login flag: the reference client validates its cookie with
+  // `my.115.com/?ct=guide&ac=status` (`CookieCheck`), which answers
+  // `state: true` for a valid session. The download API itself needs nothing
+  // beyond the cookie, so a missing/expired cookie is reported by that call.
   Future<void> _ensureLogin() {
     return _login ??= () async {
-      final info = await _requestJson('GET', '$_web/files/index_info', query: {'aid': '1'}, checkLogin: false);
-      if (info is! Map || info['state'] != true) {
+      final status = await _requestJson('GET', '$_guide/', query: {'ct': 'guide', 'ac': 'status'}, checkLogin: false);
+      if (status is! Map || status['state'] != true) {
         throw const CloudException('115 登录状态无效，请重新登录', statusCode: 401);
       }
     }().catchError((Object error) {
