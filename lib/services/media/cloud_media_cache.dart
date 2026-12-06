@@ -678,10 +678,13 @@ class CloudMediaCache {
       for (final move in item.value.entries) {
         final oldName = nameFor(move.key);
         final newName = nameFor(move.value);
-        if (oldName.isEmpty || newName.isEmpty || oldName == newName) continue;
         final targetFolder = CloudSettings.cloudParentUrl(move.value);
         final targetDir = _dirUrlFor(targetFolder);
         if (targetDir == null) continue;
+        // moving into another folder keeps the file name: only a same-name
+        // rename inside one folder is the no-op this skips
+        final sameFolder = CloudSettings.cloudFolderKey(sourceFolder) == CloudSettings.cloudFolderKey(targetFolder);
+        if (oldName.isEmpty || newName.isEmpty || (oldName == newName && sameFolder)) continue;
 
         final frame = listing.frames[oldName];
         if (frame != null) {
