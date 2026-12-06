@@ -95,13 +95,19 @@ class Pan115Crypto {
   }
 
   // the same exponentiation again, then everything after the first zero byte
+  //
+  // The result must NOT be left-padded to the key length: the block is
+  // `0x00 0x02 pad 0x00 message`, and when the exponentiation yields fewer
+  // than 128 bytes (roughly half the time) a padded copy starts with that
+  // first `0x00`, which the scan would take for the separator and drop the
+  // whole message. The reference reads the raw big-endian bytes.
   static Uint8List _rsaDecrypt(Uint8List input) {
     final output = BytesBuilder(copy: false);
     var offset = 0;
     while (offset < input.length) {
       final sliceSize = min(_keyLength, input.length - offset);
       final slice = input.sublist(offset, offset + sliceSize);
-      final bytes = _bytesOf(_bigIntOf(slice).modPow(_e, _n), _keyLength);
+      final bytes = _unpaddedBytes(_bigIntOf(slice).modPow(_e, _n).toRadixString(16));
       for (var i = 1; i < bytes.length; i++) {
         if (bytes[i] == 0) {
           output.add(bytes.sublist(i + 1));
@@ -111,6 +117,12 @@ class Pan115Crypto {
       offset += sliceSize;
     }
     return output.takeBytes();
+  }
+
+  // big-endian bytes of a hex string, without left padding
+  static Uint8List _unpaddedBytes(String hex) {
+    final normalized = hex.length.isOdd ? '0$hex' : hex;
+    return Uint8List.fromList([for (var i = 0; i < normalized.length; i += 2) int.parse(normalized.substring(i, i + 2), radix: 16)]);
   }
 
   static BigInt _bigIntOf(Uint8List bytes) => bytes.isEmpty ? BigInt.zero : BigInt.parse(_toHex(bytes), radix: 16);
@@ -174,7 +186,9 @@ class Pan115Crypto {
   @visibleForTesting
   static Uint8List deriveKeyForTest(List<int> seed, int size) => _deriveKey(seed, size);
 
-  // Decodes an answer produced for the request whose key is `key`.
+  // Decodes an answer produced for the request whose key is `key`, exactly as
+  // the reference does: the first 16 plaintext bytes are the server's key, the
+  // rest is the scrambled payload.
   static Uint8List decode(String encoded, Uint8List key) {
     final data = _rsaDecrypt(base64Decode(encoded.replaceAll(RegExp(r'\s'), '')));
     if (data.length < 16) return Uint8List(0);
@@ -184,4 +198,5 @@ class Pan115Crypto {
     _xorInPlace(output, _deriveKey(key, 4));
     return output;
   }
+
 }

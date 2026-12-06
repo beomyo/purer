@@ -77,6 +77,8 @@ class _FakeServer {
         _json(request, {'state': true, 'data': {'user_id': 42}});
       case '/guide/':
         _json(request, {'state': true});
+      case '/appversion/':
+        _json(request, {'data': {'win': {'version_code': '36.0.0.1'}}});
       case '/api/files/getid':
         final cid = cids[request.uri.queryParameters['path'] ?? ''];
         _json(request, cid == null ? {'state': false, 'error': '路径不存在'} : {'state': true, 'id': cid});
@@ -284,6 +286,7 @@ void main() {
         apiWeb: api.base,
         apiPro: api.base,
         apiGuide: '${api.base.replaceFirst('/api', '')}/guide',
+        apiVersion: '${api.base.replaceFirst('/api', '')}/appversion/',
       );
       addTearDown(c.close);
       await expectLater(

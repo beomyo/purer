@@ -29,7 +29,18 @@ import 'package:http/io_client.dart';
 class Pan115Client implements CloudClient {
   // the account "root" every URL below this service is relative to
   static const String _rootId = '0';
-  static const String userAgent = 'Mozilla/5.0 115Browser/35.6.0.3';
+  // fallback browser version. The reference client asks `appversion.115.com`
+  // for the current 115Browser version on startup and falls back to a pinned
+  // one; a stale version in the UA is one of the things 115 answers with a
+  // download error, so the live value is used when it can be read.
+  static const String fallbackVersion = '35.6.0.3';
+  static const String apiAppVersion = 'https://appversion.115.com/1/web/1.0/api/chrome';
+  // resolved once per process (like the reference's `sync.Once`)
+  static String? _resolvedVersion;
+  static Future<void>? _resolvingVersion;
+
+  // the UA used for every 115 API call and handed to the CDN
+  static String get userAgent => 'Mozilla/5.0 115Browser/${_resolvedVersion ?? fallbackVersion}';
 
   static const String apiWeb = 'https://webapi.115.com';
   static const String apiPro = 'https://proapi.115.com';
@@ -60,6 +71,7 @@ class Pan115Client implements CloudClient {
   final String _web;
   final String _pro;
   final String _guide;
+  final String _versionUrl;
 
   // identity (file id, pick code, is folder) of listed entries, so playback,
   // delete and move do not have to look a file up again
@@ -69,11 +81,12 @@ class Pan115Client implements CloudClient {
 
   Future<void>? _login;
 
-  new(this.server, {this.onCookie, String? apiWeb, String? apiPro, String? apiGuide})
+  new(this.server, {this.onCookie, String? apiWeb, String? apiPro, String? apiGuide, String? apiVersion})
     : _cookie = server.cookie,
       _web = apiWeb ?? Pan115Client.apiWeb,
       _pro = apiPro ?? Pan115Client.apiPro,
-      _guide = apiGuide ?? Pan115Client.apiGuide {
+      _guide = apiGuide ?? Pan115Client.apiGuide,
+      _versionUrl = apiVersion ?? Pan115Client.apiAppVersion {
     final httpClient = HttpClient()
       ..connectionTimeout = const Duration(seconds: 20)
       ..idleTimeout = const Duration(seconds: 8);
@@ -151,6 +164,37 @@ class Pan115Client implements CloudClient {
     return slash < 0 ? path : path.substring(slash + 1);
   }
 
+  // Reads the current 115Browser version, once per process. A failure keeps
+  // the pinned fallback: an unreachable version endpoint must not block login.
+  Future<void> _ensureVersion() async {
+    if (_resolvedVersion != null) {
+      _resolvingVersion = null;
+      return;
+    }
+    _resolvingVersion ??= () async {
+      try {
+        // the version endpoint is not an account API call: it is fetched once,
+        // before the first request, so it must not take a pacing slot (that
+        // would add half a second to every first screen)
+        final response = await _client.get(Uri.parse(_versionUrl), headers: {'User-Agent': userAgent}).timeout(const Duration(seconds: 15));
+        final decoded = jsonDecode(utf8.decode(response.bodyBytes, allowMalformed: true));
+        final data = decoded is Map ? decoded['data'] : null;
+        final win = data is Map ? data['win'] : null;
+        final code = win is Map ? '${win['version_code'] ?? ''}' : '';
+        if (code.isNotEmpty) {
+          _resolvedVersion = code;
+          purerLog.debug(PurerLogCategory.network, '115 客户端版本 $code');
+        }
+      } catch (error) {
+        purerLog.debug(PurerLogCategory.network, '读取 115 版本失败，使用 $fallbackVersion error=$error');
+      } finally {
+        _resolvedVersion ??= fallbackVersion;
+        _resolvingVersion = null;
+      }
+    }();
+    await _resolvingVersion;
+  }
+
   // ---- session ----
 
   Map<String, String> get _cookies => _cookie.isEmpty ? const {} : {'Cookie': _cookie};
@@ -162,6 +206,7 @@ class Pan115Client implements CloudClient {
   // beyond the cookie, so a missing/expired cookie is reported by that call.
   Future<void> _ensureLogin() {
     return _login ??= () async {
+      await _ensureVersion();
       final status = await _requestJson('GET', '$_guide/', query: {'ct': 'guide', 'ac': 'status'}, checkLogin: false);
       if (status is! Map || status['state'] != true) {
         throw const CloudException('115 登录状态无效，请重新登录', statusCode: 401);
@@ -176,6 +221,9 @@ class Pan115Client implements CloudClient {
   // ---- transport ----
 
   Future<dynamic> _requestJson(String method, String url, {Map<String, String>? query, Map<String, String>? form, bool checkLogin = true}) async {
+    // the probe is itself a request: it takes its pacing slot first, then the
+    // caller's own slot follows, so the very first call of a session is spaced
+    // from the probe like any other pair
     if (checkLogin) await _ensureLogin();
     await _waitLimit();
     final transfer = cloudTraffic.begin('115', PurerLog.redactUrl(url));
@@ -407,14 +455,27 @@ class Pan115Client implements CloudClient {
       checkLogin: false,
     );
     final encodedData = body is Map ? '${body['data'] ?? ''}' : '';
-    if (encodedData.isEmpty) throw const CloudException('115 获取下载地址失败');
-    final decoded = utf8.decode(Pan115Crypto.decode(encodedData, key), allowMalformed: true);
+    if (encodedData.isEmpty) {
+      // the API's own reason matters here (an expired session, a stale client
+      // version, a restricted file): without it the UI can only say "failed"
+      final state = body is Map ? body['state'] : null;
+      final errno = body is Map ? body['errno'] : null;
+      final message = body is Map ? '${body['error'] ?? body['msg'] ?? ''}' : '';
+      purerLog.warn(PurerLogCategory.network, '115 下载接口未返回数据 pickcode=${entry.pickCode} state=$state errno=$errno message=$message');
+      throw CloudException(message.isEmpty ? '115 获取下载地址失败（state=$state errno=$errno）' : '115 获取下载地址失败：$message');
+    }
+    final decodedBytes = Pan115Crypto.decode(encodedData, key);
+    final decoded = utf8.decode(decodedBytes, allowMalformed: true);
     Map<String, dynamic> info;
     try {
       final parsed = jsonDecode(decoded);
       if (parsed is! Map) throw const FormatException();
       info = parsed.cast<String, dynamic>();
     } catch (_) {
+      purerLog.warn(
+        PurerLogCategory.network,
+        '115 下载地址解密失败 pickcode=${entry.pickCode} cipher=${encodedData.length} plain=${decodedBytes.length} head=${decodedBytes.take(8).map((b) => b.toRadixString(16)).join()}',
+      );
       throw const CloudException('115 下载地址解析失败');
     }
     final raw = info[entry.id] ?? (info.isEmpty ? null : info.values.first);
@@ -425,9 +486,25 @@ class Pan115Client implements CloudClient {
       if (size is num && size < 0) throw const CloudException('115 拒绝提供下载地址', statusCode: 403);
       throw const CloudException('115 未返回下载地址');
     }
-    // the CDN link is valid only together with the UA the API call used and
-    // the account cookie
-    final headers = <String, String>{'User-Agent': userAgent, 'Referer': 'https://115.com/', ..._cookies};
+    // The decoded answer carries the headers the CDN request needs
+    // (`download_token` among them); the reference client hands them to the
+    // downloader as they are. They are used first, with our UA/Referer/cookie
+    // as the fallback for an answer that omits them.
+    final headers = <String, String>{};
+    final returned = raw['header'];
+    if (returned is Map) {
+      for (final item in returned.entries) {
+        final value = item.value;
+        if (value is String && value.isNotEmpty) headers['${item.key}'] = value;
+        if (value is List) {
+          final joined = value.whereType<String>().where((v) => v.isNotEmpty).join(', ');
+          if (joined.isNotEmpty) headers['${item.key}'] = joined;
+        }
+      }
+    }
+    headers.putIfAbsent('User-Agent', () => userAgent);
+    headers.putIfAbsent('Referer', () => 'https://115.com/');
+    if (!headers.containsKey('Cookie') && _cookie.isNotEmpty) headers['Cookie'] = _cookie;
     _links[url] = _ResolvedLink(linkUrl, headers, DateTime.now().add(_linkLifetime));
     purerLog.debug(PurerLogCategory.network, '115 直链 ${PurerLog.redactUrl(url)}');
     return CloudPlaybackSource(linkUrl, headers: headers);

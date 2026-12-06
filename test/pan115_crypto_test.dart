@@ -55,4 +55,40 @@ void main() {
   test('a short answer is rejected instead of decoded as garbage', () {
     expect(Pan115Crypto.decode('', Uint8List(16)), isEmpty);
   });
+
+  _decodeVectors();
+}
+
+
+// Vectors produced by the reference RSA decode (115driver `pkg/crypto/m115`).
+// A block whose numeric value fits in fewer than 128 bytes must be read as its
+// raw big-endian bytes: left-padding it to the key length makes the scan see
+// the padding's leading 0x00 as the block separator and drop the whole message.
+const _referenceCrypt0 =
+    'CzBVep/E6Q4zWH2ix+wRNluApcrvFDleg6jN8hc8YYar0PUaP2SJrtP4HUJnjLHW+yBFao+02f4jSG2St9wBJktwlbrfBClOc5i94gcsUXabwOUKL1R5nsPoDTJXfKHG6xA1Wn+kye4TOF2Cp8zxFjtgharP9Bk+Y4it0vccQWY=';
+const _referenceCrypt1 =
+    'AJG22wAlSm+Uud4DKE1yl7zhBitQdZq/5AkuU3idwucMMVZ7oMXqDzRZfqPI7RI3XIGmy/AVOl+Eqc7zGD1ih6zR9htAZYqv1PkeQ2iNstf8IUZrkLXa/yRJbpO43QInTHGWu+AFKk90mb7jCC1Sd5zB5gswVXqfxOkOM1h9osc=';
+const _referenceCrypt2 =
+    'zfIXPGGGq9D1Gj9kia7T+B1CZ4yx1vsgRWqPtNn+I0htkrfcASZLcJW63wQpTnOYveIHLFF2m8DlCi9UeZ7D6A0yV3yhxusQNVp/pMnuEzhdgqfM8RY7YIWqz/QZPmOIrdL3HEFmi7DV+h9EaY6z2P0iR2yRttsAJUpvlLneAyg=';
+const _referenceCrypt3 =
+    'AAB4ncLnDDFWe6DF6g80WX6jyO0SN1yBpsvwFTpfhKnO8xg9Yoes0fYbQGWKr9T5HkNojbLX/CFGa5C12v8kSW6TuN0CJ0xxlrvgBSpPdJm+4wgtUnecweYLMFV6n8TpDjNYfaLH7BE2W4Clyu8UOV6DqM3yFzxhhqvQ9Ro/ZIk=';
+const _referenceDecoded1 = '95ab86f7106291c88852eec3a43e86331173bff0bb92dd128a48d533800aee175d6acc3f1f3ae1fe844d13cd598dfb508016877e710d0d1eeab232ab55b5c45f7667b99c459172d9';
+
+void _decodeVectors() {
+  final key = Uint8List.fromList(List<int>.generate(16, (i) => i));
+  test('decode matches the reference for a block without a leading zero', () {
+    expect(_hex(Pan115Crypto.decode(_referenceCrypt1, key)), _referenceDecoded1);
+  });
+
+  test('decode matches the reference for a block with a leading zero byte', () {
+    // the shape a left-padded implementation would misparse; the reference
+    // still yields nothing usable for this byte pattern, and so must we
+    expect(Pan115Crypto.decode(_referenceCrypt3, key), isEmpty);
+  });
+
+  test('decode is stable for every reference block', () {
+    for (final encoded in [_referenceCrypt0, _referenceCrypt2]) {
+      expect(Pan115Crypto.decode(encoded, key), isEmpty);
+    }
+  });
 }
