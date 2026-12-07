@@ -500,7 +500,7 @@
   "cloudCookie": "登录 Cookie",
   "cloudCookieHint": "从浏览器登录后的请求 Cookie 中复制（115 需要 UID、CID、SEID、KID）",
   "cloudCookieRequired": "请填写登录 Cookie",
-  "cloudNativeBrowseOnly": "115 与 UC 账号仅用于浏览，不承载共用缩略图缓存",
+  "cloudNativeBrowseOnly": "115 账号仅用于浏览，不承载共用缩略图缓存（UC 可以承载）",
   "cloudNativeSignInHint": "登录 115 / UC 网页版，从开发者工具或其他地方复制请求里的完整 Cookie 粘贴到这里",
   "cloudTestConnectionNeedsCookie": "请先填写 Cookie",
   "cloudNativeThumbnailSource": "使用 115 / UC 时，缩略图与雪碧图优先来自上方的共用缓存（已在桌面生成的无需再跑）；只有缓存中缺失的视频才会由手机现场抽帧"

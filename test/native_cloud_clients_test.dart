@@ -180,17 +180,16 @@ class _FakeServer {
           'metadata': {'_total': '${folders[fid]?.length ?? 0}'},
         });
       case '/api/file/delete':
-        final decoded = jsonDecode(body) as Map;
-        deletedFids.addAll((decoded['filelist'] as List).cast<String>());
-        _json(request, {'code': 0});
-        return;
-      case '/api/file/delete-unused':
+        // the fake keeps its in-memory tree in step, so a later listing (or a
+        // re-upload that looks the old file up) sees the truth
         final decoded = jsonDecode(body) as Map;
         final ids = (decoded['filelist'] as List).cast<String>();
+        deletedFids.addAll(ids);
         for (final list in folders.values) {
           list.removeWhere((item) => ids.contains(item['fid']));
         }
         _json(request, {'code': 0});
+        return;
       case '/api/file/move':
         _json(request, {'code': 0});
       case '/api/file/rename':

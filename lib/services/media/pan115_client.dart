@@ -49,10 +49,12 @@ class Pan115Client implements CloudClient {
 
   // same budget as OpenList's `drivers/115`: [limit] requests per second
   static const double _limitRatePerSecond = 2;
-  // process-wide pacing queue per account, because the budget is per account
-  // and not per client instance
-  static final Map<String, Future<void>> _pacing = {};
+  // Process-wide pacing per account, because the budget is per account and not
+  // per client instance. A plain "last slot" timestamp plus a lock is enough:
+  // chaining futures (`previous.then`) instead made every request extend a
+  // chain that only ever grew.
   static final Map<String, DateTime> _nextAllowed = {};
+  static final Map<String, Future<void>> _tail = {};
 
   // a resolved direct link is reused briefly; 115's links are short lived, and
   // asking again for the same file is exactly what its WAF reacts to
@@ -124,19 +126,24 @@ class Pan115Client implements CloudClient {
   // into a burst
   Future<void> _waitLimit() async {
     final key = server.id;
-    final previous = _pacing[key] ?? Future<void>.value();
-    late final Future<void> next;
-    next = previous.then((_) async {
-      final now = DateTime.now();
+    final previous = _tail[key];
+    final completer = Completer<void>();
+    // the last caller releases the next one: one request at a time per account,
+    // with the fixed step measured from when this slot actually started
+    final slot = completer.future;
+    _tail[key] = slot;
+    try {
+      if (previous != null) await previous;
       final allowed = _nextAllowed[key];
       if (allowed != null) {
-        final wait = allowed.difference(now);
+        final wait = allowed.difference(DateTime.now());
         if (wait > Duration.zero) await Future<void>.delayed(wait);
       }
       _nextAllowed[key] = DateTime.now().add(Duration(microseconds: (1000000 / _limitRatePerSecond).round()));
-    });
-    _pacing[key] = next;
-    await next;
+    } finally {
+      if (identical(_tail[key], slot)) _tail.remove(key)?.ignore();
+      if (!completer.isCompleted) completer.complete();
+    }
   }
 
   // ---- paths ----

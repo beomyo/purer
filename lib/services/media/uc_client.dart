@@ -320,6 +320,7 @@ class UcClient implements CloudClient {
 
   // lists a parent enough to find one child (folders hold up to hundreds of
   // entries; the first page usually answers)
+  // Resolves a child's folder id by name, one page at a time.
   Future<String> _findEntry(String parentFid, String name) async {
     var page = 1;
     const size = 100;

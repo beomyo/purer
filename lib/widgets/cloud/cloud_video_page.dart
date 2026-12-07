@@ -470,8 +470,18 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
   Future<void> _onMenuAction(_VideoMenuAction action) async {
     switch (action) {
       case _VideoMenuAction.copyLink:
-        // the storage URL (not the playable one, which may carry credentials)
-        await Clipboard.setData(ClipboardData(text: _storageUri));
+        // A WebDAV storage URL is usable outside the app (it carries no
+        // credentials); a native service's `purer115://` only means something
+        // inside the app, so its provider link is copied instead.
+        var text = _storageUri;
+        if (!text.startsWith('http://') && !text.startsWith('https://')) {
+          try {
+            text = (await cloudRegistry.playbackSource(_storageUri)).url;
+          } catch (_) {
+            // keep the storage URL when no link can be resolved
+          }
+        }
+        await Clipboard.setData(ClipboardData(text: text));
         if (mounted) showFeedback(context, FeedbackType.info, context.l10n.cloudLinkCopied);
       case _VideoMenuAction.save:
         final source = await cloudRegistry.playbackSource(_storageUri);

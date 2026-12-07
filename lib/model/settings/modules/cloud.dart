@@ -582,6 +582,12 @@ mixin CloudSettings on SettingsAccess {
   // parent of a file or of a folder. Collection URLs already end with a slash,
   // which must be removed before looking for the previous separator, otherwise
   // a folder would be reported as its own parent.
+  // Parent of a file or folder URL. A folder URL ends with `/`, which is
+  // dropped before looking for the previous separator. The scheme separator is
+  // skipped (`purer115://<id>/` and `https://host/` are not "children"), and a
+  // URL with no further separator is returned as the (slashed-stripped) root —
+  // callers that walk up stop when the result stops being under the service
+  // root (see `CloudFolderPickerPage._goUp`).
   static String cloudParentUrl(String url) {
     var value = url;
     while (value.length > 1 && value.endsWith('/')) {

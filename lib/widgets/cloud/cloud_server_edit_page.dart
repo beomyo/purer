@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:purer/model/settings/settings.dart';
 import 'package:purer/model/source/cloud/cloud_server.dart';
 import 'package:purer/services/common/cloud_registry.dart';
@@ -119,7 +121,7 @@ class _CloudServerEditPageState extends State<CloudServerEditPage> with Feedback
         title: Text(_title(context)),
         actions: [
           TextButton(
-            onPressed: _save,
+            onPressed: () => unawaited(_save()),
             child: Text(l10n.webdavActionSave),
           ),
         ],
@@ -282,13 +284,20 @@ class _CloudServerEditPageState extends State<CloudServerEditPage> with Feedback
     }
   }
 
-  void _save() {
+  Future<void> _save() async {
     // fill the defaults before validating: saving an empty WebDAV form is a
     // normal action, not a validation error
     if (_type == CloudServerType.webDav) _fillWebDavDefaults();
     if (!(_formKey.currentState?.validate() ?? false)) return;
     final server = _buildServer();
     if (_isEditing) {
+      final previous = widget.server;
+      // The shared cache mirrors a native account under its display name, so a
+      // rename would orphan every cached frame. Move the mirror first (while
+      // the old name still resolves), then store the new configuration.
+      if (previous != null && !previous.isWebDav && !server.isWebDav && previous.displayName != server.displayName) {
+        await cloudMediaCache.renameAccountMirror(previous.displayName, server.displayName);
+      }
       // drop the pooled connections and mirror listings of the old
       // configuration, so the new URL/credentials apply immediately
       cloudRegistry.closeServer(server.id);
@@ -297,6 +306,7 @@ class _CloudServerEditPageState extends State<CloudServerEditPage> with Feedback
     } else {
       settings.addCloudServer(server);
     }
+    if (!mounted) return;
     Navigator.pop(context);
   }
 }

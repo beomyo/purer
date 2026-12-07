@@ -228,7 +228,12 @@ class CloudMediaCache {
     final server = cloudRegistry.serverForUrl(url);
     if (server != null) {
       if (!server.isWebDav) {
-        final name = Uri.encodeComponent(server.displayName);
+        // Two unnamed accounts of the same kind would both mirror to
+        // `<cache>/115/` and overwrite each other, so the account id keeps
+        // them apart. (A named account uses its name so a cache written by the
+        // desktop scraper, which mounts it under that name, stays reusable.)
+        final base = server.displayName;
+        final name = Uri.encodeComponent(server.name.isNotEmpty ? base : '$base-${server.id}');
         final rest = path.replaceFirst(RegExp(r'^/+'), '');
         return rest.isEmpty ? '$name/' : '$name/$rest';
       }
@@ -725,6 +730,34 @@ class CloudMediaCache {
     if (moved > 0) {
       purerLog.info(PurerLogCategory.cache, '已移动共用缩略图 count=$moved');
     }
+  }
+
+  // The mirror of a native account is rooted at the account's display name
+  // (chosen so a cache written by the desktop scraper, which mounts the same
+  // account under its name, stays reusable). Renaming the service would move
+  // that root out from under the cache, so the existing folder is renamed to
+  // match before the new name is used anywhere.
+  Future<void> renameAccountMirror(String fromName, String toName) async {
+    if (!isReady || fromName.isEmpty || toName.isEmpty || fromName == toName) return;
+    final root = _rootUrl();
+    final client = _client();
+    if (root == null || client == null) return;
+    final fromDir = '$root${Uri.encodeComponent(fromName)}/';
+    final toDir = '$root${Uri.encodeComponent(toName)}/';
+    try {
+      await client.move(fromDir, toDir, overwrite: true);
+      purerLog.info(PurerLogCategory.cache, '已重命名账号缓存目录 ${PurerLog.redactUrl(fromDir)} -> ${PurerLog.redactUrl(toDir)}');
+      _ensured.removeWhere((url) => url.startsWith(fromDir) || url.startsWith(toDir));
+    } on CloudException catch (error) {
+      // nothing was ever written under the old name: the desired state is
+      // already there
+      if (error.statusCode != 404) {
+        purerLog.warn(PurerLogCategory.cache, '重命名账号缓存目录失败 ${PurerLog.redactUrl(fromDir)} error=$error');
+      }
+    } catch (error) {
+      purerLog.warn(PurerLogCategory.cache, '重命名账号缓存目录失败 ${PurerLog.redactUrl(fromDir)} error=$error');
+    }
+    reset();
   }
 
   // Moves (renames) the whole mirrored subtree of a folder, so a folder move

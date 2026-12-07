@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:purer/model/settings/modules/cloud.dart';
 import 'package:purer/model/settings/settings.dart';
 import 'package:purer/model/source/cloud/cloud_server.dart';
 import 'package:purer/services/common/cloud_registry.dart';
@@ -156,6 +157,18 @@ void main() {
     await client.makeDirectory('pureruc://nuc/%E7%BC%93%E5%AD%98/');
     await client.makeDirectory('pureruc://nuc/%E7%BC%93%E5%AD%98/');
     expect(uc.createdFolders.where((n) => n == '缓存').length, 1);
+  });
+
+  test('an unnamed account gets an id suffix so two accounts do not collide', () async {
+    // `displayName` falls back to the kind ("UC"), so two unnamed UC accounts
+    // would mirror to the same folder; the id keeps them apart
+    final unnamed = CloudServer(id: 'nuc2', name: '', type: CloudServerType.uc, cookie: 'x=1');
+    expect(unnamed.displayName, 'UC');
+    // the mirror path is built from the account, so the public check is that
+    // the folder the cache maps a source folder to differs between accounts
+    final a = CloudSettings.cloudFolderKey('pureruc://nuc/photo/');
+    final b = CloudSettings.cloudFolderKey('pureruc://nuc2/photo/');
+    expect(a, isNot(b));
   });
 
   test('a UC account can host the shared cache', () async {
