@@ -64,7 +64,9 @@ class _FakeUc {
         final name = '${decoded['file_name'] ?? ''}';
         final parent = '${decoded['pdir_fid'] ?? '0'}';
         if ((folders[parent] ?? []).any((item) => item['file_name'] == name)) {
-          _json(request, {'code': 32008, 'message': 'file is doloading[同名冲突]'});
+          // the real service answers a bare 400 for an existing folder
+          request.response.statusCode = 400;
+          await request.response.close();
           return;
         }
         final fid = 'fid-$name';
@@ -146,6 +148,14 @@ void main() {
   tearDown(() async {
     cloudRegistry.removeClientForTest('nuc');
     await uc.stop();
+  });
+
+  test('creating an already existing folder is not an error', () async {
+    // the cache calls makeDirectory on every write; UC answers 400 for an
+    // existing name, which must be treated as the desired state
+    await client.makeDirectory('pureruc://nuc/%E7%BC%93%E5%AD%98/');
+    await client.makeDirectory('pureruc://nuc/%E7%BC%93%E5%AD%98/');
+    expect(uc.createdFolders.where((n) => n == '缓存').length, 1);
   });
 
   test('a UC account can host the shared cache', () async {

@@ -407,6 +407,15 @@ class UcClient implements CloudClient {
       final fid = data is Map ? '${data['fid'] ?? ''}' : '';
       if (fid.isNotEmpty) _fids[path] = fid;
     } on CloudException catch (error) {
+      if (error.statusCode == 400 && (error.message.isEmpty || error.message == 'UC 请求失败')) {
+        // UC answers 400 for a great many things, including "already exists":
+        // only "exists" is fine, so verify by looking the folder up
+        final existing = await _findFolderId(parentFid, name);
+        if (existing != null) {
+          _fids[path] = existing;
+          return;
+        }
+      }
       // the folder already exists, which is the desired state (UC reports it
       // as a same-name conflict). Any other failure is real.
       if (error.message.contains('同名') || error.message.contains('already') || error.message.contains('已存在')) return;
@@ -432,9 +441,11 @@ class UcClient implements CloudClient {
     // it, so an existing file of that name is located by listing the folder —
     // then removed *after* the new bytes are committed, never before: a
     // failed upload must not leave the folder without a frame.
-    // the file to replace is whichever copy currently answers to this name:
-    // `name` or, after an earlier interrupted replace, `name(1)`
-    final existing = _entries[url] ?? await _findFile(parentFid, name) ?? await _findFileLike(parentFid, name);
+    // The file to replace is whichever copy currently answers to this name:
+    // `name` or, after an earlier interrupted replace, `name(1)`. UC's listing
+    // lags a write by a moment, so the lookup is retried briefly; a miss is
+    // not an error (the upload then simply adds the file).
+    final existing = _entries[url] ?? await _findExistingFile(parentFid, name);
 
     final md5Hex = crypto.md5.convert(bytes).toString();
     final sha1Hex = crypto.sha1.convert(bytes).toString();
@@ -577,6 +588,39 @@ class UcClient implements CloudClient {
     } catch (_) {
       return null;
     }
+  }
+
+  // Finds a file of `name` (or a `name(n)` copy) in a folder, retrying for a
+  // moment: the provider's listing is eventually consistent with writes.
+  Future<_UcEntry?> _findExistingFile(String parentFid, String name) async {
+    for (var attempt = 0; attempt < 4; attempt++) {
+      final found = await _findFile(parentFid, name) ?? await _findFileLike(parentFid, name);
+      if (found != null) return found;
+      if (attempt < 3) await Future<void>.delayed(Duration(milliseconds: 300 * (attempt + 1)));
+    }
+    return null;
+  }
+
+  // looks a folder up by name in a parent, for a create that failed because it
+  // already existed
+  Future<String?> _findFolderId(String parentFid, String name) async {
+    try {
+      final body = await _request(
+        '/file/sort',
+        query: {'pdir_fid': parentFid, '_page': '1', '_size': '200', '_fetch_total': '1', 'fetch_all_file': '1', 'fetch_risk_file_name': '1'},
+      );
+      final data = body is Map ? body['data'] : null;
+      final list = data is Map && data['list'] is List ? data['list'] as List : const [];
+      for (final raw in list) {
+        if (raw is! Map || !_isFolder(raw)) continue;
+        if (htmlUnescape('${raw['file_name'] ?? ''}') != name) continue;
+        final id = '${raw['fid'] ?? raw['cid'] ?? ''}';
+        if (id.isNotEmpty) return id;
+      }
+    } catch (_) {
+      // fall through: the caller reports the original failure
+    }
+    return null;
   }
 
   // finds a `name(n)` copy left behind by an earlier replace
