@@ -23,8 +23,8 @@ class CloudAbortException implements Exception {
 }
 
 // lets the caller drop a transfer that is no longer useful, so its connection
-// and bandwidth are freed for the next listing instead of being held for up to
-// two minutes
+// and bandwidth are freed for the next listing instead of being held for as
+// long as the transfer keeps receiving data
 class CloudAbort {
   bool _aborted = false;
 
@@ -39,9 +39,18 @@ class CloudAbort {
 String cloudErrorText(Object error) {
   if (error is CloudException) {
     final status = error.statusCode;
+    // An auth failure is the one case where the backend knows more than the
+    // status code: it knows which service answered and what its own answer
+    // means. 115 and UC have no username/password fields at all, so advising
+    // the user to check them would be actively wrong for those accounts; their
+    // messages ("115 登录失效，请重新登录") are already localized and specific.
+    // WebDAV fills both codes with the same wording used as the fallback here,
+    // so preferring the message costs it nothing.
+    if (status == 401 || status == 403) {
+      if (error.message.isNotEmpty) return error.message;
+      return status == 401 ? '认证失败，请检查用户名和密码' : '没有访问权限';
+    }
     return switch (status) {
-      401 => '认证失败，请检查用户名和密码',
-      403 => '没有访问权限',
       404 => '路径不存在，请检查地址',
       405 => '该地址不是 WebDAV 服务，请检查地址',
       408 => '服务器响应超时',
@@ -74,8 +83,15 @@ abstract class CloudClient {
   Future<List<CloudResource>> list(String url);
 
   // reads a whole file. `abort` lets the caller drop the transfer when the
-  // entry is no longer on screen
-  Future<Uint8List> getBytes(String url, {CloudAbort? abort});
+  // entry is no longer on screen. `onProgress` receives the bytes received so
+  // far and the expected total when the server announces one, which is what
+  // lets the viewer show a real progress ring instead of an endless spinner on
+  // a large original.
+  Future<Uint8List> getBytes(
+    String url, {
+    CloudAbort? abort,
+    void Function(int cumulativeBytes, int? totalBytes)? onProgress,
+  });
 
   // reads an absolute URL this backends serves, without asking it for the
   // entry again: the shared thumbnail cache stores plain URLs and fetches them

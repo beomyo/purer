@@ -10,6 +10,10 @@ import 'package:material_ui/material_ui.dart';
 Future<void> showCloudViewOptions(
   BuildContext context, {
   required String url,
+  // the folder the sheet acts on *now*. A value copy goes stale while the sheet
+  // is open (the auto motion used to switch folders behind it), and a change
+  // then landed on a folder the user was no longer looking at.
+  String Function()? currentUrl,
   required bool video,
   Future<void> Function()? onRebuildThumbnails,
   Future<void> Function()? onExportProgress,
@@ -39,6 +43,7 @@ Future<void> showCloudViewOptions(
       // collapsed panel is a short card instead of a tall empty one
       child: CloudViewOptionsSheet(
         url: url,
+        currentUrl: currentUrl,
         video: video,
         onRebuildThumbnails: onRebuildThumbnails,
         onExportProgress: onExportProgress,
@@ -61,6 +66,8 @@ class CloudViewOptionsSheet extends StatelessWidget {
   static const List<String> mediaValues = ['all', 'image', 'video'];
 
   final String url;
+  // when set, every write goes to the folder this returns instead of `url`
+  final String Function()? currentUrl;
   final bool video;
   final Future<void> Function()? onRebuildThumbnails;
   final Future<void> Function()? onExportProgress;
@@ -71,6 +78,7 @@ class CloudViewOptionsSheet extends StatelessWidget {
   const new({
     super.key,
     required this.url,
+    this.currentUrl,
     required this.video,
     this.onRebuildThumbnails,
     this.onExportProgress,
@@ -78,6 +86,9 @@ class CloudViewOptionsSheet extends StatelessWidget {
     this.onClearProgress,
     this.onLoadSprites,
   });
+
+  // the folder every option of the sheet belongs to
+  String get _url => currentUrl?.call() ?? url;
 
   static IconData layoutIcon(String layout) => switch (layout) {
     'mosaic' => AIcons.layoutMosaic,
@@ -139,7 +150,7 @@ class CloudViewOptionsSheet extends StatelessWidget {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     // the mosaic groups only make sense for that layout
-    final isMosaic = settings.cloudLayoutFor(url, video: video) == 'mosaic';
+    final isMosaic = settings.cloudLayoutFor(_url, video: video) == 'mosaic';
     // the layout switcher stays at the top (the most used option); every other
     // group is a collapsible section, so the sheet stays short and no option
     // requires a long scroll to reach
@@ -156,12 +167,16 @@ class CloudViewOptionsSheet extends StatelessWidget {
             summary: '${mediaName(context, settings.cloudMediaFilter)} · ${sortName(context, settings.cloudSort)}',
             children: _displaySection(context, isMosaic: isMosaic),
           ),
-          CloudOptionSection(
-            icon: Icons.dashboard_customize_outlined,
-            title: l10n.cloudDefaultViews,
-            summary: '${layoutName(context, settings.cloudImageLayout)} · ${layoutName(context, settings.cloudVideoLayout)}',
-            children: _defaultViewsSection(context),
-          ),
+          // only with per-folder layouts: otherwise these two controls write
+          // the same keys as the switcher above and the two overwrite each
+          // other (the switcher then names the kind it applies to)
+          if (settings.cloudLayoutPerFolder)
+            CloudOptionSection(
+              icon: Icons.dashboard_customize_outlined,
+              title: l10n.cloudDefaultViews,
+              summary: '${layoutName(context, settings.cloudImageLayout)} · ${layoutName(context, settings.cloudVideoLayout)}',
+              children: _defaultViewsSection(context),
+            ),
           if (isMosaic)
             CloudOptionSection(
               icon: Icons.play_circle_outline,
@@ -210,7 +225,14 @@ class CloudViewOptionsSheet extends StatelessWidget {
   // layout choice and column count, kept visible above the collapsible groups
   Widget _layoutQuickBlock(BuildContext context) {
     final l10n = context.l10n;
-    final currentLayout = settings.cloudLayoutFor(url, video: video);
+    final theme = Theme.of(context);
+    final currentLayout = settings.cloudLayoutFor(_url, video: video);
+    // with per-folder layouts off the switcher does not change this folder: it
+    // writes the global default of the current media kind, so it also changes
+    // every other folder showing that kind
+    final affectsAll = settings.cloudLayoutPerFolder
+        ? null
+        : l10n.cloudLayoutAffectsAllFolders(video ? l10n.cloudLayoutAffectsAllVideos : l10n.cloudLayoutAffectsAllImages);
     final columns = settings.cloudColumns;
     final layoutRow = SegmentedButton<String>(
       showSelectedIcon: false,
@@ -223,7 +245,7 @@ class CloudViewOptionsSheet extends StatelessWidget {
           ),
       ],
       selected: {currentLayout},
-      onSelectionChanged: (selection) => settings.setCloudLayoutFor(url, selection.first, video: video),
+      onSelectionChanged: (selection) => settings.setCloudLayoutFor(_url, selection.first, video: video),
     );
     final columnsRow = currentLayout == 'list'
         ? null
@@ -239,37 +261,58 @@ class CloudViewOptionsSheet extends StatelessWidget {
           );
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          // in landscape the sheet is wide and short: the layout switcher and
-          // the columns slider sit on one line instead of stacking vertically.
-          // Needs more room than the switch columns, since both controls have
-          // a minimum width of their own.
-          if (constraints.maxWidth >= _splitRowBreakpoint) {
-            return Row(
-              children: [
-                Expanded(flex: 3, child: layoutRow),
-                if (columnsRow != null) ...[
-                  const SizedBox(width: 16),
-                  Expanded(
-                    flex: 2,
-                    child: columnsRow,
-                  ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          LayoutBuilder(
+            builder: (context, constraints) {
+              // in landscape the sheet is wide and short: the layout switcher and
+              // the columns slider sit on one line instead of stacking vertically.
+              // Needs more room than the switch columns, since both controls have
+              // a minimum width of their own.
+              if (constraints.maxWidth >= _splitRowBreakpoint) {
+                return Row(
+                  children: [
+                    Expanded(flex: 3, child: layoutRow),
+                    if (columnsRow != null) ...[
+                      const SizedBox(width: 16),
+                      Expanded(
+                        flex: 2,
+                        child: columnsRow,
+                      ),
+                    ],
+                  ],
+                );
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  layoutRow,
+                  if (columnsRow != null) ...[
+                    const SizedBox(height: 4),
+                    columnsRow,
+                  ],
                 ],
-              ],
-            );
-          }
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              layoutRow,
-              if (columnsRow != null) ...[
-                const SizedBox(height: 4),
-                columnsRow,
-              ],
-            ],
-          );
-        },
+              );
+            },
+          ),
+          if (affectsAll != null)
+            Padding(
+              padding: const EdgeInsetsDirectional.fromSTEB(4, 2, 0, 0),
+              child: Text(
+                affectsAll,
+                style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+              ),
+            ),
+          // the switch sits next to the choice it modifies, so it stays
+          // reachable when the "默认视图" group below is hidden
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: Text(l10n.cloudLayoutPerFolder),
+            value: settings.cloudLayoutPerFolder,
+            onChanged: (v) => settings.cloudLayoutPerFolder = v,
+          ),
+        ],
       ),
     );
   }
@@ -299,7 +342,8 @@ class CloudViewOptionsSheet extends StatelessWidget {
     );
   }
 
-  // the per-media-kind defaults, collapsed by default
+  // the per-media-kind defaults, shown while per-folder layouts are on (the
+  // per-folder switch itself lives in the layout block above)
   List<Widget> _defaultViewsSection(BuildContext context) {
     final l10n = context.l10n;
     return [
@@ -309,11 +353,6 @@ class CloudViewOptionsSheet extends StatelessWidget {
         _chipRow(context, l10n.cloudDefaultImage, settings.cloudImageLayout, (v) => settings.cloudImageLayout = v),
         _chipRow(context, l10n.cloudDefaultVideo, settings.cloudVideoLayout, (v) => settings.cloudVideoLayout = v),
       ]),
-      SwitchListTile(
-        title: Text(l10n.cloudLayoutPerFolder),
-        value: settings.cloudLayoutPerFolder,
-        onChanged: (v) => settings.cloudLayoutPerFolder = v,
-      ),
     ];
   }
 
@@ -474,7 +513,10 @@ class CloudViewOptionsSheet extends StatelessWidget {
           SwitchListTile(
             title: Row(
               children: [
-                Flexible(child: Text(l10n.cloudFileNameScroll)),
+                // its own label: the settings page has a switch of the same
+                // name for the player title, and sharing the string made this
+                // one look like it did nothing
+                Flexible(child: Text(l10n.cloudMosaicNameScrollSetting)),
                 InfoTooltip(l10n.cloudMosaicNameScrollDescription),
               ],
             ),
@@ -543,8 +585,8 @@ class CloudViewOptionsSheet extends StatelessWidget {
     final videoThumbnails = settings.cloudVideoThumbnails;
     final videoThumbnailPercent = settings.cloudVideoThumbnailPercent;
     final perFolderRate = settings.cloudThumbnailRatePerFolder;
-    final folderRateOverride = settings.cloudThumbnailRateOverride(url);
-    final rate = perFolderRate ? settings.cloudThumbnailRateForFolder(url) : settings.cloudThumbnailRate;
+    final folderRateOverride = settings.cloudThumbnailRateOverride(_url);
+    final rate = perFolderRate ? settings.cloudThumbnailRateForFolder(_url) : settings.cloudThumbnailRate;
     return [
       _switchColumns(context, [
         SwitchListTile(
@@ -585,7 +627,7 @@ class CloudViewOptionsSheet extends StatelessWidget {
           onChanged: (v) {
             final value = v.round();
             if (perFolderRate) {
-              settings.setCloudThumbnailRateForFolder(url, value);
+              settings.setCloudThumbnailRateForFolder(_url, value);
             } else {
               settings.cloudThumbnailRate = value;
             }
@@ -598,7 +640,7 @@ class CloudViewOptionsSheet extends StatelessWidget {
             child: Align(
               alignment: Alignment.centerLeft,
               child: TextButton(
-                onPressed: () => settings.clearCloudThumbnailRateForFolder(url),
+                onPressed: () => settings.clearCloudThumbnailRateForFolder(_url),
                 child: Text(l10n.cloudUseGlobalConcurrency),
               ),
             ),
@@ -801,7 +843,7 @@ class CloudViewOptionsSheet extends StatelessWidget {
   }
 
   Future<void> _showCustomRateDialog(BuildContext context, bool perFolder) async {
-    final current = perFolder ? settings.cloudThumbnailRateForFolder(url) : settings.cloudThumbnailRate;
+    final current = perFolder ? settings.cloudThumbnailRateForFolder(_url) : settings.cloudThumbnailRate;
     final result = await showCloudNumberDialog(
       context,
       title: context.l10n.cloudThumbnailRate,
@@ -815,7 +857,7 @@ class CloudViewOptionsSheet extends StatelessWidget {
     if (result == null) return;
     final value = result.round();
     if (perFolder) {
-      settings.setCloudThumbnailRateForFolder(url, value);
+      settings.setCloudThumbnailRateForFolder(_url, value);
     } else {
       settings.cloudThumbnailRate = value;
     }

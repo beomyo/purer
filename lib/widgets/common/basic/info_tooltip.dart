@@ -6,6 +6,10 @@ import 'package:material_ui/material_ui.dart';
 //
 // Settings rows use it instead of a subtitle: the explanation is available on
 // demand, without costing a line under every option.
+//
+// The icon looks 17dp wide but sits in a 48x48 box: the icon is the only way to
+// the explanation of the row, and a 27dp target is well under the minimum a
+// finger can hit. The box is transparent, so the row does not grow visually.
 class InfoTooltip extends StatelessWidget {
   final String message;
   final double iconSize;
@@ -34,9 +38,14 @@ class InfoTooltip extends StatelessWidget {
         borderRadius: BorderRadius.circular(10),
       ),
       textStyle: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onInverseSurface, height: 1.4, fontSize: 13),
-      child: Padding(
-        padding: const EdgeInsets.all(5),
-        child: Icon(Icons.info_outline, size: iconSize, color: theme.colorScheme.onSurfaceVariant),
+      // the tap target is the whole box, not just the drawn icon: 48dp is the
+      // smallest area a finger reliably hits
+      child: SizedBox(
+        width: 48,
+        height: 48,
+        child: Center(
+          child: Icon(Icons.info_outline, size: iconSize, color: theme.colorScheme.onSurfaceVariant),
+        ),
       ),
     );
   }

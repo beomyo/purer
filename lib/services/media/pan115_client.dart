@@ -437,6 +437,26 @@ class Pan115Client implements CloudClient {
     purerLog.info(PurerLogCategory.network, '115 连接成功');
   }
 
+  // ---- listing pages ----
+
+  // How many pages one listing may walk. A server that always answers a full
+  // page would otherwise be asked forever; 200 pages of 1000 entries is far
+  // more than any folder the gallery can show.
+  static const int _maxListPages = 200;
+
+  // Whether a listing has another page.
+  //
+  // A page shorter than the requested size is the signal that the folder is
+  // exhausted, and unlike `count` it is always present. The server's own total
+  // is used as an early exit only when it reported a positive one: a missing
+  // total used to be read as 0, which stopped the walk after the first page and
+  // presented half a folder as if it were complete.
+  static bool _hasMorePages({required int offset, required int limit, required int returned, required int total}) {
+    if (returned < limit) return false;
+    if (total > 0 && offset + returned >= total) return false;
+    return offset ~/ limit + 1 < _maxListPages;
+  }
+
   @override
   Future<List<CloudResource>> list(String url) async {
     final path = _pathOf(url);
@@ -490,8 +510,8 @@ class Pan115Client implements CloudClient {
         );
       }
       final total = int.tryParse('${body['count'] ?? ''}') ?? 0;
+      if (!_hasMorePages(offset: offset, limit: limit, returned: list.length, total: total)) break;
       offset += limit;
-      if (list.isEmpty || offset >= total) break;
     }
     _cids[path] = cid;
     purerLog.info(PurerLogCategory.network, '115 LIST ${PurerLog.redactUrl(url)} count=${resources.length} ${DateTime.now().difference(started).inMilliseconds}ms');
@@ -640,8 +660,8 @@ class Pan115Client implements CloudClient {
         return entry;
       }
       final total = int.tryParse('${body is Map ? body['count'] : ''}') ?? 0;
+      if (!_hasMorePages(offset: offset, limit: limit, returned: list.length, total: total)) break;
       offset += limit;
-      if (list.isEmpty || offset >= total) break;
     }
     throw const CloudException('115 中找不到该文件', statusCode: 404);
   }
@@ -675,21 +695,30 @@ class Pan115Client implements CloudClient {
         }
       }
       final total = int.tryParse('${body is Map ? body['count'] : ''}') ?? 0;
+      if (!_hasMorePages(offset: offset, limit: limit, returned: list.length, total: total)) break;
       offset += limit;
-      if (list.isEmpty || offset >= total) break;
     }
   }
 
   @override
-  Future<Uint8List> getBytes(String url, {CloudAbort? abort}) async {
+  Future<Uint8List> getBytes(
+    String url, {
+    CloudAbort? abort,
+    void Function(int cumulativeBytes, int? totalBytes)? onProgress,
+  }) async {
     final source = await playbackSource(url);
-    return downloadUrl(source.url, headers: source.headers, abort: abort);
+    return downloadUrl(source.url, headers: source.headers, abort: abort, onProgress: onProgress);
   }
 
   // downloads an already resolved link (the shared cache fetches a stored frame
   // by its URL through this)
   @override
-  Future<Uint8List> downloadUrl(String url, {Map<String, String> headers = const {}, CloudAbort? abort}) async {
+  Future<Uint8List> downloadUrl(
+    String url, {
+    Map<String, String> headers = const {},
+    CloudAbort? abort,
+    void Function(int cumulativeBytes, int? totalBytes)? onProgress,
+  }) async {
     final source = CloudPlaybackSource(url, headers: headers);
     final transfer = cloudTraffic.begin('GET', PurerLog.redactUrl(url));
     try {
@@ -699,10 +728,12 @@ class Pan115Client implements CloudClient {
         throw CloudException('115 下载失败', statusCode: response.statusCode);
       }
       final builder = BytesBuilder(copy: false);
+      final total = response.contentLength;
       await for (final chunk in response.stream.timeout(const Duration(seconds: 30))) {
         if (abort?.aborted ?? false) throw const CloudAbortException();
         builder.add(chunk);
         cloudTraffic.addBytes(transfer, chunk.length);
+        onProgress?.call(builder.length, total);
       }
       return builder.takeBytes();
     } on TimeoutException {
@@ -749,6 +780,12 @@ class Pan115Client implements CloudClient {
   // Moves (or renames) a file or a whole folder. 115 moves server-side with the
   // entry id, so a folder and its thumbnail mirror can never fall out of sync
   // by downloading anything.
+  //
+  // 115 has neither an overwrite flag nor a "destination exists" answer: on a
+  // name collision it quietly renames the moved entry to `name(1)`, and the
+  // caller (which only ever sees the URL it asked for) would read that as a
+  // successful move. WebDAV and UC report 412 instead, so the destination is
+  // checked here before anything is touched and the same answer is produced.
   @override
   Future<void> move(String fromUrl, String toUrl, {bool overwrite = false}) async {
     final fromPath = _pathOf(fromUrl);
@@ -759,16 +796,29 @@ class Pan115Client implements CloudClient {
     final sameFolder = _parentOf(fromPath) == _parentOf(toPath);
     final entry = await _entryFor(fromUrl);
 
-    if (!sameFolder) {
-      final targetCid = await _cidForPath(_parentOf(toPath));
+    // the destination folder is resolved first: a path that does not exist must
+    // fail without having renamed the source already
+    final targetCid = sameFolder ? null : await _cidForPath(_parentOf(toPath));
+
+    final conflicting = await _existingDestination(toPath, entry);
+    if (conflicting != null) {
+      if (!overwrite) throw const CloudException('目标位置已存在同名文件', statusCode: 412);
+      // 115 has no overwrite option on move, so the existing entry has to go
+      // before the move. Its delete endpoint is the recycle bin one (`/rb/…`,
+      // the call `delete` uses), so an entry removed for an overwrite that then
+      // fails at a later step is still recoverable by the user.
       await _retryWhilePending(() async {
-        final body = await _requestJson('POST', '$_web/files/move', form: {'pid': targetCid, 'fid[0]': entry.id});
-        _checkState(body, '移动失败');
+        final body = await _requestJson('POST', '$_web/rb/delete', form: {'fid[0]': conflicting.id});
+        _checkState(body, '删除失败');
       });
+      invalidate(_urlForPath(toPath));
     }
-    if (fromName != toName) {
-      // a same-folder rename is only a rename; a move to another folder keeps
-      // the name unless the caller also changed it
+
+    // The rename goes before the move: a rename failure then still leaves the
+    // entry where the caller's tree expects it. The other order left a failed
+    // rename at the new path under the old name, and nothing could put it back.
+    final renamed = fromName != toName;
+    if (renamed) {
       await _retryWhilePending(() async {
         final body = await _requestJson(
           'POST',
@@ -778,6 +828,21 @@ class Pan115Client implements CloudClient {
         _checkState(body, '重命名失败');
       });
     }
+    if (targetCid != null) {
+      try {
+        await _retryWhilePending(() async {
+          final body = await _requestJson('POST', '$_web/files/move', form: {'pid': targetCid, 'fid[0]': entry.id});
+          _checkState(body, '移动失败');
+        });
+      } catch (error) {
+        // the rename already went through, so undo it: the source is then
+        // exactly where and as it was. The failure is still reported, because a
+        // move that did not happen must never come back as success.
+        if (renamed) await _restoreName(entry.id, fromName);
+        invalidate(fromUrl);
+        rethrow;
+      }
+    }
 
     // the moved subtree now answers at the new path
     final movedPrefix = toUrl.endsWith('/') ? toUrl.substring(0, toUrl.length - 1) : toUrl;
@@ -785,6 +850,61 @@ class Pan115Client implements CloudClient {
     _entries[movedPrefix] = entry;
     if (entry.isFolder) _cids[toPath] = entry.id;
     purerLog.info(PurerLogCategory.network, '115 MOVE ${PurerLog.redactUrl(fromUrl)} -> ${PurerLog.redactUrl(toUrl)}');
+  }
+
+  // Whether another entry already carries the destination name, and its id.
+  //
+  // This is the check the provider does not offer, so it is built from the same
+  // listing `list` uses. The source itself is excluded, so a pure rename never
+  // deletes what it is about to rename.
+  Future<_Entry?> _existingDestination(String toPath, _Entry source) async {
+    final parentPath = _parentOf(toPath);
+    final name = _nameOf(toPath);
+    try {
+      final parentCid = await _cidForPath(parentPath);
+      var offset = 0;
+      const limit = 1000;
+      while (true) {
+        final body = await _requestJson(
+          'GET',
+          '$_web/files',
+          query: {'aid': '1', 'cid': parentCid, 'offset': '$offset', 'show_dir': '1', 'limit': '$limit', 'format': 'json'},
+        );
+        final list = body is Map && body['data'] is List ? body['data'] as List : const [];
+        for (final raw in list) {
+          if (raw is! Map || '${raw['n'] ?? ''}' != name) continue;
+          final fid = '${raw['fid'] ?? ''}';
+          final isFolder = fid.isEmpty || fid == '0';
+          final id = isFolder ? '${raw['cid'] ?? ''}' : fid;
+          if (id.isEmpty) continue;
+          if (id == source.id) return null;
+          return _Entry(id: id, pickCode: isFolder ? '' : '${raw['pc'] ?? ''}', isFolder: isFolder);
+        }
+        final total = int.tryParse('${body is Map ? body['count'] : ''}') ?? 0;
+        if (!_hasMorePages(offset: offset, limit: limit, returned: list.length, total: total)) break;
+        offset += limit;
+      }
+    } catch (_) {
+      // an unreadable destination is left to the move call itself
+    }
+    return null;
+  }
+
+  // Best effort undo of the rename that preceded a failed move. A failure here
+  // is only logged: the move error is the real reason the user has to be told.
+  Future<void> _restoreName(String id, String name) async {
+    try {
+      await _retryWhilePending(() async {
+        final body = await _requestJson(
+          'POST',
+          '$_web/files/batch_rename',
+          form: {'fid': id, 'file_name': name, 'files_new_name[$id]': name},
+        );
+        _checkState(body, '恢复文件名失败');
+      });
+    } catch (error) {
+      purerLog.debug(PurerLogCategory.network, '115 恢复文件名失败 id=$id error=$error');
+    }
   }
 
   // 115 runs file operations asynchronously and answers errno 990009 while one

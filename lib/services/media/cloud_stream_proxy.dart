@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:purer/services/log/purer_log.dart';
+import 'package:purer/services/media/cloud_client.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 
@@ -17,6 +18,12 @@ import 'package:http/io_client.dart';
 // resolves the real link, follows its redirect, and forwards `Range` (so seeking
 // and the player's own caching keep working) while adding every header.
 //
+// The direct link is resolved here, not handed in already resolved: it is only
+// valid for a short while, and a video played for longer than that keeps asking
+// for more of it (seeks, reconnects). The link is therefore cached for a couple
+// of minutes and re-resolved when the provider rejects it, so a long video does
+// not die halfway through.
+//
 // It is deliberately minimal: one remote file per token, no uploads, no
 // directory access, and it binds to the loopback address only, so nothing
 // outside the device can reach it.
@@ -29,6 +36,13 @@ class CloudStreamProxy {
   // the client used to reach the provider's CDN (redirects followed by hand)
   late final http.Client _client;
   int _nextId = 1;
+
+  // How long a resolved direct link is trusted. A player opening a file sends a
+  // burst of requests (a HEAD for the size, then Range requests while it
+  // buffers and seeks); resolving per request would ask the provider's API for
+  // every chunk. The link can still expire mid-playback, so it is only reused
+  // for a few minutes and dropped as soon as the provider refuses it.
+  static const _linkTtl = Duration(minutes: 2);
 
   new() {
     final httpClient = HttpClient()
@@ -44,22 +58,25 @@ class CloudStreamProxy {
   // the UA of the request being sent (see `_open`)
   String? _pendingUserAgent;
 
-  // URL to hand to the player for `source`. The port is opened lazily, so a
-  // WebDAV-only setup never starts a server.
+  // URL to hand to the player for the video identified by `key` (its storage
+  // URL). `resolve` asks the provider for a current direct link and the headers
+  // it needs; it is called again whenever the cached link has gone stale or the
+  // provider rejects it.
   //
-  // `key` identifies the video (its storage URL): the same video opened again
-  // reuses its token, so a re-open or a retry does not leak entries. The token
-  // itself is a short opaque id: the storage URL contains slashes and
+  // `initial` is a link the caller resolved just before calling this (the page
+  // resolves once up front so a provider that refuses one is reported before
+  // the player opens); it seeds the cache instead of being thrown away and
+  // asked for a second time.
+  //
+  // The port is opened lazily, so a WebDAV-only setup never starts a server.
+  // The token itself is a short opaque id: the storage URL contains slashes and
   // percent-escapes, which would become extra path segments of the local URL.
-  Future<String> urlFor(String sourceUrl, Map<String, String> headers, {String? key}) async {
+  Future<String> urlFor(String key, Future<CloudPlaybackSource> Function() resolve, {CloudPlaybackSource? initial}) async {
     final server = await (_starting ??= _start());
-    String token;
-    if (key != null) {
-      token = _tokens[key] ??= '${_nextId++}';
-    } else {
-      token = '${_nextId++}';
-    }
-    _targets[token] = _ProxyTarget(sourceUrl, headers);
+    final token = _tokens[key] ??= '${_nextId++}';
+    final target = _ProxyTarget(resolve);
+    if (initial != null) target.seed(initial);
+    _targets[token] = target;
     // keep a handful of past URLs alive for a re-open of the same video
     while (_targets.length > 8) {
       final dropped = _targets.keys.first;
@@ -93,8 +110,8 @@ class CloudStreamProxy {
     final range = request.headers.value(HttpHeaders.rangeHeader);
     try {
       // the player may probe the size with a HEAD first, then range over the
-      // body; both are the same target, so the provider's link is resolved on
-      // every request instead of being cached (it may have expired)
+      // body; both are the same target, so the provider's link is resolved (or
+      // taken from the short cache) inside `_open`
       final response = await _open(target, range: range, head: request.method == 'HEAD');
       request.response.statusCode = response.statusCode;
       // copy the headers a player needs (length, ranges, type); the rest of the
@@ -123,7 +140,7 @@ class CloudStreamProxy {
         // the player hung up mid-stream: nothing to report
       }
     } catch (error) {
-      purerLog.warn(PurerLogCategory.video, '视频代理请求失败 ${PurerLog.redactUrl(target.url)} error=$error');
+      purerLog.warn(PurerLogCategory.video, '视频代理请求失败 ${PurerLog.redactUrl(target.lastUrl ?? request.uri.path)} error=$error');
       try {
         request.response.statusCode = HttpStatus.badGateway;
         await request.response.close();
@@ -133,19 +150,30 @@ class CloudStreamProxy {
     }
   }
 
+  // Opens the remote file with a link that is still valid. A provider that
+  // rejects the cached link (an expired 115/UC session, a link that timed out
+  // during a long video) gets one more chance with a freshly resolved one, so
+  // the player's seek or reconnect continues instead of failing the video.
+  Future<http.StreamedResponse> _open(_ProxyTarget target, {String? range, bool head = false}) async {
+    final response = await _send(await target.link(_linkTtl), range: range, head: head);
+    if (!const {401, 403, 410}.contains(response.statusCode)) return response;
+    unawaited(response.stream.drain<void>().catchError((Object _) {}));
+    return _send(await target.link(_linkTtl, force: true), range: range, head: head);
+  }
+
   // Opens the remote file, following the provider's redirect by hand so the
   // request headers stay on every hop. A `Range` request is forwarded as is.
-  Future<http.StreamedResponse> _open(_ProxyTarget target, {String? range, bool head = false}) async {
-    var uri = Uri.parse(target.url);
+  Future<http.StreamedResponse> _send(CloudPlaybackSource source, {String? range, bool head = false}) async {
+    var uri = Uri.parse(source.url);
     // `dart:io` replaces a `User-Agent` set on the request with its own, so the
     // one the link was issued for is set on the connection instead (a
     // pre-request hook); this is what the provider's CDN validates
-    final headers = Map<String, String>.from(target.headers);
+    final headers = Map<String, String>.from(source.headers);
     if (range != null) headers[HttpHeaders.rangeHeader] = range;
     for (var hop = 0; hop < 5; hop++) {
       final request = head ? http.Request('HEAD', uri) : http.Request('GET', uri);
       request.headers.addAll(headers);
-      _pendingUserAgent = target.headers['User-Agent'];
+      _pendingUserAgent = source.headers['User-Agent'];
       final response = await _client.send(request).timeout(const Duration(seconds: 60));
       final location = response.headers['location'];
       if (!const {301, 302, 303, 307, 308}.contains(response.statusCode) || location == null || location.isEmpty) {
@@ -184,11 +212,46 @@ class _UaPreservingClient extends IOClient {
   }
 }
 
+// One video's token: holds the resolver and the direct link it produced. The
+// link is reused for `_linkTtl` so a burst of Range requests asks the provider
+// once, and re-resolved on demand when it has expired.
 class _ProxyTarget {
-  final String url;
-  final Map<String, String> headers;
+  final Future<CloudPlaybackSource> Function() resolve;
+  CloudPlaybackSource? _link;
+  DateTime? _resolvedAt;
+  Future<CloudPlaybackSource>? _resolving;
 
-  const new(this.url, this.headers);
+  new(this.resolve);
+
+  // the last resolved URL, for the failure log
+  String? get lastUrl => _link?.url;
+
+  void seed(CloudPlaybackSource source) {
+    _link = source;
+    _resolvedAt = DateTime.now();
+  }
+
+  Future<CloudPlaybackSource> link(Duration ttl, {bool force = false}) {
+    final cached = _link;
+    final resolvedAt = _resolvedAt;
+    if (!force && cached != null && resolvedAt != null && DateTime.now().difference(resolvedAt) < ttl) {
+      return Future.value(cached);
+    }
+    // one resolve at a time: when a link expires the player may already have
+    // several requests in flight, and each of them would ask the provider
+    return _resolving ??= _resolveNow();
+  }
+
+  Future<CloudPlaybackSource> _resolveNow() async {
+    try {
+      final source = await resolve();
+      _link = source;
+      _resolvedAt = DateTime.now();
+      return source;
+    } finally {
+      _resolving = null;
+    }
+  }
 }
 
 // one proxy for the whole app: a page and its prefetch share the port

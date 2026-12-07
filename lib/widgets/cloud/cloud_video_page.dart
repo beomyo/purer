@@ -20,6 +20,7 @@ import 'package:purer/widgets/common/action_mixins/feedback.dart';
 import 'package:purer/widgets/common/basic/scaffold.dart';
 import 'package:purer/widgets/common/basic/text/scrolling_text.dart';
 import 'package:purer/widgets/common/extensions/build_context.dart';
+import 'package:purer/widgets/dialogs/purer_dialog.dart';
 import 'package:purer/widgets/viewer/visual/video/video_view.dart';
 import 'package:purer_model/purer_model.dart';
 import 'package:purer_video/purer_video.dart';
@@ -105,6 +106,14 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
   bool _resumePending = false;
   // guards against a second back press while the exit frame is being captured
   bool _leaving = false;
+  // the "resume from where you left off?" prompt is open, so the page is
+  // waiting for the user rather than loading: a spinner would be a lie
+  bool _resumePromptOpen = false;
+  // bumped by every open (a switch, a retry, leaving the page). A resolve that
+  // completes after a newer open started must not build a player: it would
+  // either replace the newer one without releasing it, or start a second audio
+  // track on a page that is already gone.
+  int _openGeneration = 0;
 
   // first-frame/play timings, logged once per player so a slow open can be
   // told apart from a slow network or a slow decoder
@@ -127,11 +136,12 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
   }
 
   Future<void> _resolveThenCreate() async {
+    final generation = ++_openGeneration;
     try {
       final resolved = await _resolvePlayback(_storageUri);
-      if (!mounted) return;
+      if (!mounted || generation != _openGeneration) return;
       setState(() => _entry = resolved);
-      _createController();
+      await _createController();
     } catch (error) {
       // the provider refused a link (an expired session, a restricted file):
       // show the player's error state with its retry instead of leaving the
@@ -142,6 +152,9 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
       setState(() {
         _failed = true;
         _failureDetail = cloudErrorText(error);
+        // the top bar fades out while playing; the error screen needs it (and
+        // its back button) visible
+        _showControls = true;
       });
     }
   }
@@ -158,6 +171,9 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
 
   @override
   void dispose() {
+    // a resolve or a resume prompt still in flight must not build a player
+    // after the page is gone
+    _openGeneration++;
     WidgetsBinding.instance.removeObserver(this);
     settings.videoPlaybackActive = false;
     _hideTimer?.cancel();
@@ -240,18 +256,21 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     _scheduleHideControls();
   }
 
-  void _createController() {
-    _statusSub?.cancel();
-    _positionSub?.cancel();
-    _eventSub?.cancel();
+  Future<void> _createController() async {
+    // the resume position may have to be asked for, which suspends this call:
+    // a newer open (a switch, leaving) makes this one obsolete
+    final generation = _openGeneration;
+    unawaited(_statusSub?.cancel());
+    unawaited(_positionSub?.cancel());
+    unawaited(_eventSub?.cancel());
     _loadWatchdog?.cancel();
     _loadWatchdog = null;
     _failed = false;
     // the player opens the media paused; hand it the resume position up front so
     // mpv seeks while loading (see `MpvVideoController._init`), then start it
     // once ready
-    final neverResume = settings.videoResumptionMode == VideoResumptionMode.never;
-    final resume = neverResume ? 0 : (settings.cloudVideoPosition(_storageUri) ?? 0);
+    final resume = await _resumePosition();
+    if (!mounted || generation != _openGeneration) return;
     _resumePending = resume > 0;
     final startedAt = DateTime.now();
     final url = PurerLog.redactUrl(_entry.uri);
@@ -282,8 +301,14 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
       );
     } catch (error, stack) {
       purerLog.error(PurerLogCategory.video, '创建播放器失败: $error\n$stack');
-      // the caller (initState / retry's setState) rebuilds the page
-      _failed = true;
+      // no player was built: show the error (and keep the top bar's back button
+      // reachable) instead of leaving a spinner up forever
+      if (mounted) {
+        setState(() {
+          _failed = true;
+          _showControls = true;
+        });
+      }
       return;
     }
     _controller = controller;
@@ -311,11 +336,16 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
       if (event.fatal && mounted && identical(_controller, controller) && !controller.isReady) {
         _loadWatchdog?.cancel();
         _loadWatchdog = null;
-        setState(() => _failed = true);
+        setState(() {
+          _failed = true;
+          // the controls hide during playback; the error screen must keep its
+          // back button reachable
+          _showControls = true;
+        });
       }
     });
     _loadWatchdog = Timer(_loadWatchdogDuration, () => unawaited(_onLoadWatchdog(controller, startedAt)));
-    controller.untilReady.then((_) {
+    unawaited(controller.untilReady.then((_) {
       if (!mounted || !identical(_controller, controller)) return;
       _loadWatchdog?.cancel();
       _loadWatchdog = null;
@@ -324,10 +354,55 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
         purerLog.info(PurerLogCategory.video, '首帧就绪 ${DateTime.now().difference(startedAt).inMilliseconds}ms $url');
       }
       unawaited(_resumeAndPlay(controller, resume));
-    });
+    }));
     _progressTimer?.cancel();
     _progressTimer = Timer.periodic(const Duration(seconds: 5), (_) => _saveProgress());
     _scheduleHideControls();
+  }
+
+  // a saved position this close to the end is not worth resuming from;
+  // `_recordProgress` already drops one there, but the stored duration can be
+  // stale (the file was replaced upstream), so the same bound is checked again
+  static const _resumeEndGuard = Duration(milliseconds: 2000);
+
+  // Where playback should start, honouring the configured resumption mode.
+  // `ask` is a real prompt: "always" resumes silently, "never" starts at 0, and
+  // "ask" lets the user decide for this video.
+  Future<int> _resumePosition() async {
+    final mode = settings.videoResumptionMode;
+    if (mode == VideoResumptionMode.never) return 0;
+    final saved = settings.cloudVideoPosition(_storageUri) ?? 0;
+    if (saved <= 0) return 0;
+    final duration = settings.cloudVideoDuration(_storageUri) ?? 0;
+    if (duration > 0 && saved >= duration - _resumeEndGuard.inMilliseconds) return 0;
+    if (mode == VideoResumptionMode.always) return saved;
+
+    // `ask`: a prompt dismissed by tapping outside counts as "from start", so
+    // the video still opens instead of the page waiting for an answer nobody is
+    // going to give (and the position the user just declined is forgotten)
+    if (!mounted) return 0;
+    setState(() => _resumePromptOpen = true);
+    bool? resume;
+    try {
+      resume = await showPurerDialog<bool>(
+        context: context,
+        builder: (context) => PurerDialog(
+          title: context.l10n.cloudVideoResumeAskTitle,
+          content: Text(context.l10n.cloudVideoResumeAskMessage(formatFriendlyDuration(Duration(milliseconds: saved)))),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: Text(context.l10n.cloudVideoResumeFromStart)),
+            TextButton(onPressed: () => Navigator.pop(context, true), child: Text(context.l10n.cloudVideoResumeContinue)),
+          ],
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _resumePromptOpen = false);
+    }
+    if (resume == true) return saved;
+    // start at 0 and drop the stored position (a position of 0 removes the
+    // entry), or the next open would ask about the same place again
+    settings.setCloudVideoProgress(_storageUri, 0, 0);
+    return 0;
   }
 
   // No first frame after 20 s: dump what the player is doing, then retry once
@@ -353,7 +428,12 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
       return;
     }
     purerLog.error(PurerLogCategory.video, '软件解码仍无法播放');
-    setState(() => _failed = true);
+    setState(() {
+      _failed = true;
+      // the controls hide during playback; the error screen must keep its back
+      // button reachable
+      _showControls = true;
+    });
   }
 
   // The resume position is handed to the player as `start` when the media is
@@ -405,14 +485,18 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
   Future<void> _playEntry(PurerEntry entry) async {
     final storageUri = entry.uri;
     if (storageUri == _storageUri) return;
+    // picking another video while this one is still resolving abandons the
+    // older switch: only the newest call may build a player
+    final generation = ++_openGeneration;
 
     _saveProgress();
     // a different file: give it the configured decoding, not the fallback of
     // the previous one
     _decodeOverride = null;
     // Hand the old player off right away so the new one can start loading
-    // without waiting for the exit frame capture or the old player's teardown:
-    // the capture runs in the background (as it does when leaving the page).
+    // without waiting for the exit frame capture or the old player's teardown.
+    // It is paused before the hand-off: the capture below takes a moment, and
+    // until it finishes the old track would still be audible under the new one.
     final old = _controller;
     final oldUri = _storageUri;
     _controller = null;
@@ -425,19 +509,42 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     unawaited(_positionSub?.cancel());
     unawaited(_eventSub?.cancel());
     if (old != null) {
+      // the release below can dispose the player while this is still in flight,
+      // so a rejected pause must not become an unhandled error
+      unawaited(old.pause().catchError((Object _) {}));
       unawaited(_captureExitThumbnail(old, oldUri));
     }
 
     settings.markCloudVisited(storageUri);
-    final resolved = await _resolvePlayback(storageUri, entry: entry);
-    if (!mounted) return;
-    setState(() {
-      _entry = resolved;
-      _storageUri = storageUri;
-      _showControls = true;
-      _transformationController.value = _transformationController.value.clone()..setIdentity();
-    });
-    _createController();
+    try {
+      final resolved = await _resolvePlayback(storageUri, entry: entry);
+      if (!mounted || generation != _openGeneration) return;
+      setState(() {
+        _entry = resolved;
+        _storageUri = storageUri;
+        _showControls = true;
+        _transformationController.value = _transformationController.value.clone()..setIdentity();
+      });
+      await _createController();
+    } catch (error) {
+      // a provider that refuses the link (an expired session, a restricted
+      // file) used to escape here: the page then had no player, no error and no
+      // bars (they are only drawn with a controller), so the only way out was
+      // the system back gesture. Show the player's error state instead.
+      purerLog.error(PurerLogCategory.video, '获取播放地址失败 ${PurerLog.redactUrl(storageUri)} error=$error');
+      if (!mounted || generation != _openGeneration) return;
+      setState(() {
+        // keep the video that failed, not the previous one: the retry button
+        // then asks for this video again instead of silently reopening the old
+        // one
+        _entry = entry;
+        _storageUri = storageUri;
+        _status = PlaybackStatus.idle;
+        _failed = true;
+        _failureDetail = cloudErrorText(error);
+        _showControls = true;
+      });
+    }
   }
 
   // The video backend streams the file itself, so it needs a URL it can open.
@@ -453,8 +560,12 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     final base = entry ?? _entry;
     final server = cloudRegistry.serverForUrl(storageUri);
     if (server != null && !server.isWebDav) {
+      // resolve once here so a provider that refuses a link fails the page at
+      // once, with the player's retry, instead of showing up as a stream error
+      // seconds later. The proxy still gets the resolver, because it has to ask
+      // again when the link expires during playback.
       final source = await cloudRegistry.playbackSource(storageUri);
-      final localUrl = await cloudStreamProxy.urlFor(source.url, source.headers, key: storageUri);
+      final localUrl = await cloudStreamProxy.urlFor(storageUri, () => cloudRegistry.playbackSource(storageUri), initial: source);
       _playbackHeaders = const {};
       return base.copyWith(uri: localUrl);
     }
@@ -546,6 +657,16 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
 
   Future<void> _retry() async {
     final old = _controller;
+    // detach first: the page's own `dispose` (and a second retry) must not
+    // release the same player twice, and the new one is built while this one is
+    // still being torn down
+    _controller = null;
+    _resumePending = false;
+    unawaited(_statusSub?.cancel());
+    unawaited(_positionSub?.cancel());
+    unawaited(_eventSub?.cancel());
+    _loadWatchdog?.cancel();
+    _loadWatchdog = null;
     // a retry starts from the original entry: a link resolved earlier may have
     // expired, and asking the provider again is what makes the retry work
     // (WebDAV answers at once with its own URL, so this is cheap for it too)
@@ -828,7 +949,10 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
                 },
               ),
             ),
-          if (!ready && !hasError) const Center(child: CircularProgressIndicator()),
+          // waiting for the user (the resume prompt) is not loading: a spinner
+          // there would sit behind the dialog implying progress that is not
+          // happening
+          if (!ready && !hasError && !_resumePromptOpen) const Center(child: CircularProgressIndicator()),
           if (hasError)
             Center(
               child: Padding(
@@ -855,7 +979,10 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
                 ),
               ),
             ),
-          if (controller != null) _buildTopBar(context, controller),
+          // the top bar is drawn even without a player: the back button is the
+          // only way out when opening a video failed, and the bars used to be
+          // hidden in exactly that case
+          _buildTopBar(context, controller),
           if (controller != null) _buildBottomBar(context, controller),
         ],
       ),
@@ -876,24 +1003,46 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
 
   void _leaveWithSnapshot(Object? result) {
     _leaving = true;
+    // a resolve or a resume prompt still in flight must not build a player for
+    // a page that is going away
+    _openGeneration++;
     _saveProgress(persist: true);
     // hand the player over before popping, so `dispose` leaves it alone and
-    // the background capture below can still use it
+    // the background capture below can still use it. Pausing first stops the
+    // audio immediately: the capture is best effort and must not keep the sound
+    // going after the page is gone.
     final controller = _controller;
     final storageUri = _storageUri;
     _controller = null;
     Navigator.of(context).pop(result);
     if (controller != null) {
+      // the release below can dispose the player while this is still in flight,
+      // so a rejected pause must not become an unhandled error
+      unawaited(controller.pause().catchError((Object _) {}));
       unawaited(_captureExitThumbnail(controller, storageUri));
     }
   }
 
+  // How long the exit capture may hold on to the player. A player released late
+  // keeps its audio and its decoder alive, so the capture is best effort:
+  // whatever has not arrived by then is dropped.
+  static const _exitCaptureTimeout = Duration(seconds: 3);
+
   // Captures the exit frame, releases the player, then saves the frame (which
   // may upload to the shared cache) on its own. Nothing here blocks the user,
-  // who has already left the page.
+  // who has already left the page or moved to the next video.
+  //
+  // The capture is never a precondition for the release: the player is disposed
+  // as soon as the bounded capture returns, or when the hard cap fires first,
+  // whichever comes first. `dispose` runs exactly once on every path (the cap
+  // firing while the capture is still running included), because every caller
+  // awaits the same future.
   Future<void> _captureExitThumbnail(PurerVideoController controller, String storageUri) async {
     Uint8List? bytes;
     var duration = 0;
+    Future<void>? disposal;
+    Future<void> release() => disposal ??= controller.dispose().catchError((Object _) {});
+    final cap = Timer(_exitCaptureTimeout, () => unawaited(release()));
     try {
       duration = controller.duration;
       // record the duration even when the user did not watch past the start
@@ -909,8 +1058,10 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
       }
     } catch (_) {
       // best effort: the grid keeps whatever it had
+    } finally {
+      cap.cancel();
+      await release();
     }
-    await controller.dispose();
     if (bytes == null || bytes.isEmpty) return;
     try {
       await saveCloudVideoThumbnail(storageUri, bytes, durationMillis: duration > 0 ? duration : null);
@@ -921,9 +1072,12 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     }
   }
 
-  Widget _buildTopBar(BuildContext context, PurerVideoController controller) {
+  // `controller` is null while a video is being opened (or failed to open):
+  // the bar still renders, with only the back button, so leaving the page never
+  // depends on a player existing.
+  Widget _buildTopBar(BuildContext context, PurerVideoController? controller) {
     final title = _entry.sourceTitle ?? _entry.bestTitle ?? '';
-    final duration = controller.duration;
+    final duration = controller?.duration ?? 0;
     final subtitle = duration > 0 ? formatFriendlyDuration(Duration(milliseconds: duration)) : null;
     return Align(
       alignment: Alignment.topCenter,
@@ -968,28 +1122,30 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
                     ],
                   ),
                 ),
-                IconButton(
-                  tooltip: context.l10n.cloudVideoBrowserTitle,
-                  icon: const Icon(Icons.video_library_outlined),
-                  color: Colors.white,
-                  onPressed: _showVideoBrowser,
-                ),
-                IconButton(
-                  tooltip: _landscape ? context.l10n.webdavOrientationPortrait : context.l10n.webdavOrientationLandscape,
-                  icon: Icon(_landscape ? Icons.stay_current_portrait : Icons.stay_current_landscape),
-                  color: Colors.white,
-                  onPressed: _toggleOrientation,
-                ),
-                PopupMenuButton<_VideoMenuAction>(
-                  tooltip: context.l10n.cloudMoreActions,
-                  icon: const Icon(Icons.more_vert, color: Colors.white),
-                  onSelected: (action) => unawaited(_onMenuAction(action)),
-                  itemBuilder: (context) => [
-                    PopupMenuItem(value: _VideoMenuAction.save, child: Text(context.l10n.cloudSaveToPhone)),
-                    PopupMenuItem(value: _VideoMenuAction.share, child: Text(context.l10n.cloudShare)),
-                    PopupMenuItem(value: _VideoMenuAction.copyLink, child: Text(context.l10n.cloudCopyLink)),
-                  ],
-                ),
+                if (controller != null) ...[
+                  IconButton(
+                    tooltip: context.l10n.cloudVideoBrowserTitle,
+                    icon: const Icon(Icons.video_library_outlined),
+                    color: Colors.white,
+                    onPressed: _showVideoBrowser,
+                  ),
+                  IconButton(
+                    tooltip: _landscape ? context.l10n.webdavOrientationPortrait : context.l10n.webdavOrientationLandscape,
+                    icon: Icon(_landscape ? Icons.stay_current_portrait : Icons.stay_current_landscape),
+                    color: Colors.white,
+                    onPressed: _toggleOrientation,
+                  ),
+                  PopupMenuButton<_VideoMenuAction>(
+                    tooltip: context.l10n.cloudMoreActions,
+                    icon: const Icon(Icons.more_vert, color: Colors.white),
+                    onSelected: (action) => unawaited(_onMenuAction(action)),
+                    itemBuilder: (context) => [
+                      PopupMenuItem(value: _VideoMenuAction.save, child: Text(context.l10n.cloudSaveToPhone)),
+                      PopupMenuItem(value: _VideoMenuAction.share, child: Text(context.l10n.cloudShare)),
+                      PopupMenuItem(value: _VideoMenuAction.copyLink, child: Text(context.l10n.cloudCopyLink)),
+                    ],
+                  ),
+                ],
               ],
             ),
           ),

@@ -8,6 +8,7 @@ import 'package:purer/model/settings/settings.dart';
 import 'package:purer/services/accessibility_service.dart';
 import 'package:purer/services/common/services.dart';
 import 'package:purer/services/media/cloud_fetch_service.dart';
+import 'package:purer/services/media/cloud_progress_store.dart';
 import 'package:purer/services/log/purer_log.dart';
 import 'package:purer/theme/system_ui.dart';
 import 'package:purer/theme/themes.dart';
@@ -56,6 +57,15 @@ class _CloudAppState extends State<CloudApp> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       _applySystemUiMode();
     }
+    // the position/progress data is written on a debounce: leaving the app is
+    // the last reliable moment to get it onto the disk
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
+      settings.flushCloudFolderStats();
+      settings.flushCloudVideoPositions();
+      settings.flushCloudImageDimensions();
+      settings.flushCloudFolderScrolls();
+      unawaited(cloudProgressStore.flush());
+    }
   }
 
   @override
@@ -98,6 +108,12 @@ class _CloudAppState extends State<CloudApp> with WidgetsBindingObserver {
       AccessibilityService.getLongPressTimeout(),
     ).wait;
     await Future.wait([device.init(), settings.init()]);
+    // Bulk viewing progress, playback positions and learned dimensions live in
+    // their own file (see `CloudProgressStore`). Reading it here, before the
+    // first page exists, means no folder can be recorded into an empty map and
+    // that a cold start no longer parses megabytes of preferences
+    // synchronously for the first frame.
+    await settings.loadCloudProgress();
     // rotate the previous launch's log and load its tail, so a crash or a kill
     // does not leave an empty log page behind
     unawaited(purerLog.initPersistence());

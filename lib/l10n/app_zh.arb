@@ -503,5 +503,50 @@
   "cloudNativeBrowseOnly": "115 账号仅用于浏览，不承载共用缩略图缓存（UC 可以承载）",
   "cloudNativeSignInHint": "登录 115 / UC 网页版，从开发者工具或其他地方复制请求里的完整 Cookie 粘贴到这里",
   "cloudTestConnectionNeedsCookie": "请先填写 Cookie",
-  "cloudNativeThumbnailSource": "使用 115 / UC 时，缩略图与雪碧图优先来自上方的共用缓存（已在桌面生成的无需再跑）；只有缓存中缺失的视频才会由手机现场抽帧"
+  "cloudNativeThumbnailSource": "使用 115 / UC 时，缩略图与雪碧图优先来自上方的共用缓存（已在桌面生成的无需再跑）；只有缓存中缺失的视频才会由手机现场抽帧",
+  "cloudVideoTitleScrollSetting": "播放页标题滚动",
+  "cloudMosaicNameScrollSetting": "马赛克文件名滚动",
+  "settingsAppearanceSection": "外观",
+  "settingsPlaybackSection": "播放行为",
+  "cloudVideoResumeAskTitle": "继续播放",
+  "cloudVideoResumeAskMessage": "从 {position} 继续播放？",
+  "@cloudVideoResumeAskMessage": {
+    "placeholders": {
+      "position": {
+        "type": "String"
+      }
+    }
+  },
+  "cloudVideoResumeFromStart": "从头播放",
+  "cloudVideoResumeContinue": "继续播放",
+  "cloudViewerSlowNetwork": "网络较慢，仍在下载…",
+  "cloudCacheCleared": "已清理 {size}",
+  "@cloudCacheCleared": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "cloudThumbnailCacheDisabledWithServer": "共用缓存已停用，请重新选择承载文件夹",
+  "cloudLayoutAffectsAllFolders": "将设为所有{type}文件夹的默认视图",
+  "@cloudLayoutAffectsAllFolders": {
+    "placeholders": {
+      "type": {
+        "type": "String"
+      }
+    }
+  },
+  "cloudLayoutAffectsAllImages": "图片",
+  "cloudLayoutAffectsAllVideos": "视频",
+  "cloudThumbnailCacheMirrorDirectory": "镜像目录名",
+  "cloudThumbnailCacheMirrorDirectoryValue": "{name}",
+  "@cloudThumbnailCacheMirrorDirectoryValue": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "cloudThumbnailCacheMirrorDirectoryDescription": "桌面刮削器按这个名字写入镜像目录；账号名与它不同时两边不会互相复用"
 }

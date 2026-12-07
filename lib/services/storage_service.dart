@@ -14,6 +14,11 @@ abstract class StorageService {
 
   Future<String> getExternalCacheDirectory();
 
+  // the app's private files directory: unlike the cache directory it is not
+  // wiped by "clear cache" or by the system reclaiming space, which is what
+  // bulk progress data needs
+  Future<String> getFilesDirectory();
+
   Future<Set<String>> getUntrackedTrashPaths(Iterable<String> knownPaths);
 
   Future<Set<String>> getUntrackedVaultPaths(String vaultName, Iterable<String> knownPaths);
@@ -103,6 +108,17 @@ class PlatformStorageService implements StorageService {
       final result = await _platform.invokeMethod('getCacheDirectory', <String, Object?>{
         'external': true,
       });
+      return result as String;
+    } on PlatformException catch (e, stack) {
+      await reportService.recordError(e, stack);
+    }
+    return '';
+  }
+
+  @override
+  Future<String> getFilesDirectory() async {
+    try {
+      final result = await _platform.invokeMethod('getFilesDirectory');
       return result as String;
     } on PlatformException catch (e, stack) {
       await reportService.recordError(e, stack);

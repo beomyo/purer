@@ -15,9 +15,11 @@ import 'package:purer/widgets/cloud/cloud_folder_display.dart';
 import 'package:purer/widgets/cloud/cloud_folder_picker.dart';
 import 'package:purer/widgets/cloud/cloud_log_page.dart';
 import 'package:purer/widgets/cloud/cloud_scrape_page.dart';
+import 'package:purer/widgets/common/action_mixins/feedback.dart';
 import 'package:purer/widgets/common/basic/info_tooltip.dart';
 import 'package:purer/widgets/common/basic/scaffold.dart';
 import 'package:purer/widgets/common/extensions/build_context.dart';
+import 'package:purer/widgets/dialogs/destructive_confirm.dart';
 import 'package:purer_model/purer_model.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
@@ -42,6 +44,9 @@ class CloudSettingsPage extends StatelessWidget {
       VideoResumptionMode.ask => l10n.settingsAskEverytime,
       VideoResumptionMode.always => l10n.videoResumptionModeAlways,
     };
+    // the mirror folder name of the 115/UC accounts: it is part of the remote
+    // path, so it is shown (not edited) next to the cache folder
+    final mirrorDirectory = _mirrorDirectoryName();
 
     return PurerScaffold(
       appBar: AppBar(
@@ -56,7 +61,9 @@ class CloudSettingsPage extends StatelessWidget {
             // clear the system navigation bar/gesture area
             padding: EdgeInsets.fromLTRB(side, 0, side, 24 + MediaQuery.paddingOf(context).bottom),
             children: [
-              _SectionHeader(text: l10n.settingsThemeBrightnessTile),
+              // the section is about the look of the app, not about the theme
+              // mode: repeating the first row's title here read like a duplicate
+              _SectionHeader(text: l10n.settingsAppearanceSection),
               ListTile(
                 leading: const Icon(Icons.brightness_6_outlined),
                 title: Text(l10n.settingsThemeBrightnessTile),
@@ -76,7 +83,9 @@ class CloudSettingsPage extends StatelessWidget {
                 onChanged: (value) => settings.hideSystemStatusBar = value,
               ),
               const Divider(),
-              _SectionHeader(text: l10n.settingsVideoResumptionModeDialogTitle),
+              // "播放行为" covers resumption, long-press speed, the title and
+              // decoding; the old header repeated the resumption row verbatim
+              _SectionHeader(text: l10n.settingsPlaybackSection),
               ListTile(
                 leading: const Icon(Icons.play_circle_outline),
                 title: Text(l10n.settingsVideoResumptionModeTile),
@@ -91,7 +100,10 @@ class CloudSettingsPage extends StatelessWidget {
               ),
               SwitchListTile(
                 secondary: const Icon(Icons.text_fields),
-                title: _titleWithInfo(l10n.cloudFileNameScroll, l10n.cloudVideoTitleScrollDescription),
+                // "文件名滚动" was the same string the view options sheet used
+                // for the mosaic-only switch: turning this one off left the
+                // mosaic names scrolling, so it looked broken
+                title: _titleWithInfo(l10n.cloudVideoTitleScrollSetting, l10n.cloudVideoTitleScrollDescription),
                 value: settings.cloudVideoTitleScroll,
                 onChanged: (value) => settings.cloudVideoTitleScroll = value,
               ),
@@ -106,10 +118,12 @@ class CloudSettingsPage extends StatelessWidget {
               // later scrape skip a video, and both live on the same settings page
               _SectionHeader(text: l10n.cloudThumbnailCacheAndScrapeSection),
               // browsing without thumbnails downloads nothing until a file is
-              // opened: the option that a metered connection or a huge folder needs
+              // opened: the option that a metered connection or a huge folder
+              // needs. Its explanation is too important to hide behind the "i"
               SwitchListTile(
                 secondary: const Icon(Icons.image_outlined),
-                title: _titleWithInfo(l10n.cloudShowThumbnails, l10n.cloudShowThumbnailsDescription),
+                title: Text(l10n.cloudShowThumbnails),
+                subtitle: _description(context, l10n.cloudShowThumbnailsDescription),
                 value: settings.cloudShowThumbnails,
                 onChanged: (value) => settings.cloudShowThumbnails = value,
               ),
@@ -119,9 +133,13 @@ class CloudSettingsPage extends StatelessWidget {
                 value: settings.cloudVideoThumbnails,
                 onChanged: (value) => settings.cloudVideoThumbnails = value,
               ),
+              // the caveat that 115 cannot host the cache (its upload is a
+              // separate protocol) decides whether this can be turned on at all,
+              // so it belongs on the row instead of in the "i" bubble
               SwitchListTile(
                 secondary: const Icon(Icons.cloud_upload_outlined),
-                title: _titleWithInfo(l10n.cloudThumbnailCacheEnable, l10n.cloudThumbnailCacheEnableDescription),
+                title: Text(l10n.cloudThumbnailCacheEnable),
+                subtitle: _description(context, l10n.cloudThumbnailCacheEnableDescription),
                 value: settings.cloudThumbnailCacheEnabled,
                 onChanged: (value) async {
                   if (!value) {
@@ -138,13 +156,23 @@ class CloudSettingsPage extends StatelessWidget {
                   if (context.mounted) await _pickCacheFolder(context);
                 },
               ),
-              if (settings.cloudThumbnailCacheEnabled)
+              if (settings.cloudThumbnailCacheEnabled) ...[
                 ListTile(
                   leading: const Icon(Icons.folder_outlined),
                   title: Text(l10n.cloudThumbnailCacheFolder),
                   subtitle: Text(_cacheFolderText(context)),
                   onTap: () => _pickCacheFolder(context),
                 ),
+                // the folder the mirror is written into inside the cache
+                // folder: the desktop scrapers use the same name, and a name
+                // that differs means the two sides never share a frame
+                if (mirrorDirectory != null)
+                  ListTile(
+                    leading: const Icon(Icons.account_tree_outlined),
+                    title: _titleWithInfo(l10n.cloudThumbnailCacheMirrorDirectory, l10n.cloudThumbnailCacheMirrorDirectoryDescription),
+                    subtitle: Text(l10n.cloudThumbnailCacheMirrorDirectoryValue(mirrorDirectory)),
+                  ),
+              ],
               // 115/UC browsing shows what the shared cache already holds; only
               // videos missing from it are extracted on the phone
               if (settings.cloudServers.any((server) => !server.isWebDav))
@@ -195,9 +223,13 @@ class CloudSettingsPage extends StatelessWidget {
                 trailing: Text(_decodeMemoryLabel(context, settings.cloudDecodeMemoryLimitMb)),
                 onTap: () => _pickDecodeMemoryLimit(context),
               ),
+              // the budget shared by originals, video frames, sprite sheets and
+              // thumbnail copies: what it counts and what happens at "no limit"
+              // is the explanation people need before lowering it
               ListTile(
                 leading: const Icon(Icons.sd_storage_outlined),
-                title: _titleWithInfo(l10n.cloudDiskCacheSize, l10n.cloudDiskCacheSizeDescription),
+                title: Text(l10n.cloudDiskCacheSize),
+                subtitle: _description(context, l10n.cloudDiskCacheSizeDescription),
                 trailing: Text(_sizeLabel(context, settings.cloudDiskCacheSizeMb)),
                 onTap: () => _pickDiskCacheSize(context),
               ),
@@ -245,6 +277,27 @@ class CloudSettingsPage extends StatelessWidget {
         InfoTooltip(description),
       ],
     );
+  }
+
+  // An explanation important enough to be read without hunting for the "i".
+  // bodySmall keeps it visually below the row title it belongs to.
+  static Widget _description(BuildContext context, String text) {
+    return Text(
+      text,
+      style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
+    );
+  }
+
+  // The folder name the shared cache mirrors a native account under, for the
+  // accounts configured right now (they can differ, e.g. two unnamed 115
+  // accounts). Null with no 115/UC service: a WebDAV service is mirrored by its
+  // own path, so there is no single name to show.
+  static String? _mirrorDirectoryName() {
+    final names = <String>{
+      for (final server in settings.cloudServers)
+        if (!server.isWebDav) CloudMediaCache.mirrorRootName(server),
+    };
+    return names.isEmpty ? null : names.join(' / ');
   }
 
   // one line for the settings entry: what the last run ended up as, or what is
@@ -392,18 +445,13 @@ class CloudSettingsPage extends StatelessWidget {
 
   Future<void> _clearProgress(BuildContext context) async {
     final l10n = context.l10n;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(l10n.cloudClearProgress),
-        content: Text(l10n.cloudClearProgressConfirmation),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: Text(l10n.webdavActionCancel)),
-          TextButton(onPressed: () => Navigator.pop(context, true), child: Text(l10n.cloudClearProgress)),
-        ],
-      ),
+    final confirmed = await confirmDestructive(
+      context,
+      title: l10n.cloudClearProgress,
+      message: l10n.cloudClearProgressConfirmation,
+      confirmLabel: l10n.cloudClearProgress,
     );
-    if (confirmed ?? false) settings.clearCloudFolderProgress();
+    if (confirmed) settings.clearCloudFolderProgress();
   }
 
   Future<T?> _showRadioDialog<T>(
@@ -458,7 +506,9 @@ class _CacheUsageTile extends StatefulWidget {
   State<_CacheUsageTile> createState() => _CacheUsageTileState();
 }
 
-class _CacheUsageTileState extends State<_CacheUsageTile> {
+// `FeedbackMixin` so the "cleared" message follows the accessibility settings
+// (duration, size, overlay) like every other feedback in the app
+class _CacheUsageTileState extends State<_CacheUsageTile> with FeedbackMixin {
   int? _bytes;
 
   @override
@@ -472,28 +522,26 @@ class _CacheUsageTileState extends State<_CacheUsageTile> {
     if (mounted) setState(() => _bytes = bytes);
   }
 
-  Future<void> _clear(BuildContext context) async {
+  Future<void> _clear() async {
     final l10n = context.l10n;
-    final messenger = ScaffoldMessenger.of(context);
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(l10n.aboutDataUsageClearCache),
-        content: Text(l10n.cloudClearCacheConfirmation),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: Text(l10n.webdavActionCancel)),
-          TextButton(onPressed: () => Navigator.pop(context, true), child: Text(l10n.aboutDataUsageClearCache)),
-        ],
-      ),
+    final confirmed = await confirmDestructive(
+      context,
+      title: l10n.aboutDataUsageClearCache,
+      message: l10n.cloudClearCacheConfirmation,
+      confirmLabel: l10n.aboutDataUsageClearCache,
     );
-    if (confirmed != true) return;
+    if (!confirmed) return;
+    // read the size before dropping anything: afterwards there is nothing left
+    // to report, and "已清理 清理缓存" told the user nothing
+    final bytes = await cloudDiskCache.usageBytes();
     purerLog.info(PurerLogCategory.cache, '清理本地缓存');
     await cloudDiskCache.clear();
     resetCloudThumbnailCaches();
     imageCache.clear();
     imageCache.clearLiveImages();
     await _refresh();
-    messenger.showSnackBar(SnackBar(content: Text(l10n.aboutDataUsageClearCache)));
+    if (!mounted) return;
+    showFeedback(context, FeedbackType.info, l10n.cloudCacheCleared(formatFileSize(settings.purerLocale, bytes)));
   }
 
   @override
@@ -505,7 +553,7 @@ class _CacheUsageTileState extends State<_CacheUsageTile> {
       subtitle: Text(
         context.l10n.cloudDiskCacheUsage(bytes == null ? '…' : formatFileSize(settings.purerLocale, bytes)),
       ),
-      onTap: () => _clear(context),
+      onTap: _clear,
     );
   }
 }

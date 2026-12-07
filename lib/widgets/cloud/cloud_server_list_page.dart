@@ -7,14 +7,18 @@ import 'package:purer/widgets/cloud/cloud_browser_page.dart';
 import 'package:purer/widgets/cloud/cloud_page_route.dart';
 import 'package:purer/widgets/cloud/cloud_server_edit_page.dart';
 import 'package:purer/widgets/cloud/cloud_settings_page.dart';
+import 'package:purer/widgets/common/action_mixins/feedback.dart';
 import 'package:purer/widgets/common/basic/scaffold.dart';
 import 'package:purer/widgets/common/extensions/build_context.dart';
 import 'package:purer/widgets/common/identity/empty.dart';
+import 'package:purer/widgets/dialogs/destructive_confirm.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 // Management page for every remote service (WebDAV).
-class CloudServerListPage extends StatelessWidget {
+// `FeedbackMixin` reports the shared cache being switched off when the service
+// that hosted it is the one removed.
+class CloudServerListPage extends StatelessWidget with FeedbackMixin {
   static const routeName = '/cloud/servers';
 
   // when true, a shortcut to the last browsed folder is shown on top
@@ -183,33 +187,26 @@ class CloudServerListPage extends StatelessWidget {
 
   Future<void> _removeServer(BuildContext context, CloudServer server) async {
     final l10n = context.l10n;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(l10n.cloudRemoveServer),
-        content: Text(server.displayName),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(l10n.webdavActionCancel),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(l10n.webdavActionRemove),
-          ),
-        ],
-      ),
+    final confirmed = await confirmDestructive(
+      context,
+      title: l10n.cloudRemoveServer,
+      message: server.displayName,
+      confirmLabel: l10n.webdavActionRemove,
     );
-    if (confirmed ?? false) {
-      settings.removeCloudServer(server.id);
-      cloudRegistry.closeServer(server.id);
-      cloudMediaCache.reset();
-      // the shared thumbnail cache cannot point at a service that is gone
-      if (settings.cloudThumbnailCacheServerId == server.id) {
-        settings.cloudThumbnailCacheServerId = null;
-        settings.cloudThumbnailCacheFolderUrl = null;
-      }
-    }
+    if (!confirmed) return;
+    final hostedCache = settings.cloudThumbnailCacheServerId == server.id;
+    settings.removeCloudServer(server.id);
+    cloudRegistry.closeServer(server.id);
+    cloudMediaCache.reset();
+    if (!hostedCache) return;
+    // the shared thumbnail cache cannot point at a service that is gone: with
+    // only the id and folder cleared the settings page still showed the switch
+    // on, next to an empty folder, while nothing could be written any more
+    settings.cloudThumbnailCacheServerId = null;
+    settings.cloudThumbnailCacheFolderUrl = null;
+    settings.cloudThumbnailCacheEnabled = false;
+    if (!context.mounted) return;
+    showFeedback(context, FeedbackType.warn, l10n.cloudThumbnailCacheDisabledWithServer);
   }
 }
 

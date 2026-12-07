@@ -16,16 +16,24 @@ class PurerLocale({
   String toString() => '$runtimeType#${shortHash(this)}{languageBcp47=$languageBcp47}';
 
   ANumberFormat numberFormat(String pattern) {
-    return ANumberFormat.fromIntl(intl.NumberFormat(pattern, languageBcp47));
+    // Building an `intl.NumberFormat` parses and compiles the pattern, which is
+    // interning work that is then thrown away. `formatFileSize` asks for the
+    // same pattern for every visible tile on every rebuild, so a folder of a
+    // thousand pictures compiled it thousands of times per frame batch.
+    return _numberFormats.putIfAbsent(pattern, () => ANumberFormat.fromIntl(intl.NumberFormat(pattern, languageBcp47)));
   }
 
   ANumberFormat decimalNumberFormat() {
-    return ANumberFormat.fromIntl(intl.NumberFormat.decimalPattern(languageBcp47));
+    return _decimalNumberFormat ??= ANumberFormat.fromIntl(intl.NumberFormat.decimalPattern(languageBcp47));
   }
 
   ANumberFormat percentNumberFormat() {
-    return ANumberFormat.fromIntl(intl.NumberFormat.percentPattern(languageBcp47));
+    return _percentNumberFormat ??= ANumberFormat.fromIntl(intl.NumberFormat.percentPattern(languageBcp47));
   }
+
+  final Map<String, ANumberFormat> _numberFormats = {};
+  ANumberFormat? _decimalNumberFormat;
+  ANumberFormat? _percentNumberFormat;
 
   DateFormatter? _y;
 

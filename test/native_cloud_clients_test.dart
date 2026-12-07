@@ -24,6 +24,11 @@ class _FakeServer {
   final Map<String, List<Map<String, Object?>>> folders = {'0': []};
   final String cookie;
   final Map<String, Map<String, Object>> handlers = {};
+  // answer a listing one page at a time, and (with `omitTotal`) without the
+  // total the client uses as an early exit: the case where a folder used to be
+  // truncated to its first page
+  bool paged = false;
+  bool omitTotal = false;
   // answers returned by the direct link endpoint, by file id
   final Map<String, String> links = {};
   Map<String, String>? lastDownloadHeaders;
@@ -31,6 +36,11 @@ class _FakeServer {
   String? lastDownUrlBody;
   String? dl302Method;
   final List<String> deletedFids = [];
+  // names the rename endpoint was asked to apply, in order (a move that fails
+  // after its rename has to put the old name back)
+  final List<String> renamedNames = [];
+  // answer the move endpoint with its own failure, to exercise that rollback
+  bool failMove = false;
   bool _renameNextUpload = false;
 
   // UC's own behaviour on a same-name upload: the task reports a different id
@@ -92,7 +102,18 @@ class _FakeServer {
         _json(request, cid == null ? {'state': false, 'error': '路径不存在'} : {'state': true, 'id': cid});
       case '/api/files':
         final cid = request.uri.queryParameters['cid'] ?? '0';
-        _json(request, {'state': true, 'count': '${folders[cid]?.length ?? 0}', 'data': folders[cid] ?? []});
+        final all = folders[cid] ?? const [];
+        if (!paged) {
+          _json(request, {'state': true, 'count': '${all.length}', 'data': all});
+          return;
+        }
+        final offset = int.tryParse(request.uri.queryParameters['offset'] ?? '') ?? 0;
+        final limit = int.tryParse(request.uri.queryParameters['limit'] ?? '') ?? 1000;
+        _json(request, {
+          'state': true,
+          if (!omitTotal) 'count': '${all.length}',
+          'data': all.skip(offset).take(limit).toList(),
+        });
       case '/api/app/chrome/downurl':
         lastDownUrlBody = body;
         // 115 answers the download API with a 302 to a signed CDN endpoint
@@ -106,15 +127,17 @@ class _FakeServer {
         _json(request, {'state': true, 'data': ''});
       case '/api/rb/delete':
         final fid = _formValue(body, 'fid[0]');
+        deletedFids.add(fid);
         for (final list in folders.values) {
           list.removeWhere((item) => item['fid'] == fid || item['cid'] == fid);
         }
         _json(request, {'state': true});
       case '/api/files/batch_rename':
+        renamedNames.add(_formValue(body, 'file_name'));
         final fid = _formValue(body, 'files_new_name').replaceAll(RegExp(r'^\[|\]$'), '');
         _json(request, {'state': true, 'renamed': fid});
       case '/api/files/move':
-        _json(request, {'state': true});
+        _json(request, failMove ? {'state': false, 'error': '移动失败'} : {'state': true});
       case '/api/config':
         _json(request, {'code': 0, 'data': {}});
       case '/cdn/redirect':
@@ -174,10 +197,21 @@ class _FakeServer {
         await request.response.close();
       case '/api/file/sort':
         final fid = request.uri.queryParameters['pdir_fid'] ?? '0';
+        final all = folders[fid] ?? const [];
+        if (!paged) {
+          _json(request, {
+            'code': 0,
+            'data': {'list': all},
+            'metadata': {'_total': '${all.length}'},
+          });
+          return;
+        }
+        final page = int.tryParse(request.uri.queryParameters['_page'] ?? '') ?? 1;
+        final size = int.tryParse(request.uri.queryParameters['_size'] ?? '') ?? 100;
         _json(request, {
           'code': 0,
-          'data': {'list': folders[fid] ?? []},
-          'metadata': {'_total': '${folders[fid]?.length ?? 0}'},
+          'data': {'list': all.skip((page - 1) * size).take(size).toList()},
+          if (!omitTotal) 'metadata': {'_total': '${all.length}'},
         });
       case '/api/file/delete':
         // the fake keeps its in-memory tree in step, so a later listing (or a
@@ -219,7 +253,8 @@ class _FakeServer {
     for (final part in body.split('&')) {
       final index = part.indexOf('=');
       if (index < 0) continue;
-      if (part.substring(0, index) == name) return Uri.decodeQueryComponent(part.substring(index + 1));
+      // the client encodes the key as well, so `fid[0]` arrives as `fid%5B0%5D`
+      if (Uri.decodeQueryComponent(part.substring(0, index)) == name) return Uri.decodeQueryComponent(part.substring(index + 1));
     }
     return '';
   }
@@ -338,6 +373,73 @@ void main() {
       expect(bytes, [1, 2, 3, 4]);
       expect(api.requests.any((r) => r.contains('/cdn/file.jpg')), isTrue);
       expect(api.lastDownloadHeaders?['x-test'], 'kept');
+    });
+
+    test('a move refuses an existing destination unless it may overwrite', () async {
+      // 115 has no overwrite flag and silently stores the moved file as
+      // `b(1).jpg`; the caller has to get the same 412 WebDAV and UC answer
+      final c = client();
+      addTearDown(c.close);
+      api.addFolder('0', '目标', '30');
+      api.registerPath('目标', '30');
+      api.addFile('30', 'b.jpg', '300', 'PC300');
+      await c.list('purer115://n115/%E7%9B%B8%E5%86%8C/');
+      await c.list('purer115://n115/%E7%9B%AE%E6%A0%87/');
+
+      await expectLater(
+        c.move('purer115://n115/%E7%9B%B8%E5%86%8C/a.jpg', 'purer115://n115/%E7%9B%AE%E6%A0%87/b.jpg'),
+        throwsA(isA<CloudException>().having((e) => e.statusCode, 'status', 412)),
+      );
+      expect(api.deletedFids, isEmpty);
+
+      await c.move('purer115://n115/%E7%9B%B8%E5%86%8C/a.jpg', 'purer115://n115/%E7%9B%AE%E6%A0%87/b.jpg', overwrite: true);
+      expect(api.deletedFids, contains('300'));
+      expect(api.requests.any((r) => r.startsWith('POST /api/files/move')), isTrue);
+    });
+
+    test('a cross-folder rename is done before the move', () async {
+      // the reverse order left a failed rename at the new path, where nothing
+      // could put it back
+      final c = client();
+      addTearDown(c.close);
+      api.addFolder('0', '目标', '30');
+      api.registerPath('目标', '30');
+      await c.list('purer115://n115/%E7%9B%B8%E5%86%8C/');
+      await c.move('purer115://n115/%E7%9B%B8%E5%86%8C/a.jpg', 'purer115://n115/%E7%9B%AE%E6%A0%87/c.jpg');
+      final rename = api.requests.indexWhere((r) => r.startsWith('POST /api/files/batch_rename'));
+      final move = api.requests.indexWhere((r) => r.startsWith('POST /api/files/move'));
+      expect(rename, isNonNegative);
+      expect(move, greaterThan(rename));
+    });
+
+    test('a failed move is reported and puts the old name back', () async {
+      final c = client();
+      addTearDown(c.close);
+      api.addFolder('0', '目标', '30');
+      api.registerPath('目标', '30');
+      await c.list('purer115://n115/%E7%9B%B8%E5%86%8C/');
+      api.failMove = true;
+      await expectLater(
+        c.move('purer115://n115/%E7%9B%B8%E5%86%8C/a.jpg', 'purer115://n115/%E7%9B%AE%E6%A0%87/c.jpg'),
+        throwsA(isA<CloudException>()),
+      );
+      // the rename went first, so a failed move undoes it: the entry is never
+      // left at the new path, and the source keeps the name its URL promises
+      expect(api.renamedNames, ['c.jpg', 'a.jpg']);
+    });
+
+    test('a listing reads every page when the server omits the total', () async {
+      // the missing total used to read as 0, which stopped the walk after the
+      // first page and presented 1000 of 1201 entries as the whole folder
+      for (var i = 0; i < 1200; i++) {
+        api.addFile('10', 'f$i.jpg', 'f$i', 'pc$i');
+      }
+      api.paged = true;
+      api.omitTotal = true;
+      final c = client();
+      addTearDown(c.close);
+      final resources = await c.list('purer115://n115/%E7%9B%B8%E5%86%8C/');
+      expect(resources, hasLength(1201));
     });
 
     test('an unauthorized answer is reported as a login failure', () async {
@@ -460,8 +562,38 @@ void main() {
       expect(api.requests.any((r) => r.startsWith('POST /api/file/move')), isTrue);
     });
 
+    test('a listing reads every page when the server omits the total', () async {
+      for (var i = 0; i < 120; i++) {
+        api.addFile('20', 'f$i.mp4', 'f$i', '');
+      }
+      api.paged = true;
+      api.omitTotal = true;
+      final c = client();
+      addTearDown(c.close);
+      final resources = await c.list('pureruc://nuc/%E7%85%A7%E7%89%87/');
+      expect(resources, hasLength(121));
+    });
+
     test('html escaped names are restored', () {
       expect(UcClient.htmlUnescape('a &amp; b &lt;c&gt;'), 'a & b <c>');
+    });
+  });
+
+  group('error text', () {
+    test('an auth failure keeps the backend message, not the status wording', () {
+      // 115 and UC have no username/password fields at all, so telling the user
+      // to check them would be wrong advice for those accounts
+      expect(cloudErrorText(const CloudException('115 登录失效，请重新登录', statusCode: 401)), '115 登录失效，请重新登录');
+      expect(cloudErrorText(const CloudException('UC 需要重新登录：token 已过期', statusCode: 401)), 'UC 需要重新登录：token 已过期');
+      // WebDAV's own 401/403 text is the generic one, so it is unchanged
+      expect(cloudErrorText(const CloudException('认证失败，请检查用户名和密码', statusCode: 401)), '认证失败，请检查用户名和密码');
+      expect(cloudErrorText(const CloudException('没有访问权限', statusCode: 403)), '没有访问权限');
+      // an empty message still falls back to the status mapping
+      expect(cloudErrorText(const CloudException('', statusCode: 401)), '认证失败，请检查用户名和密码');
+      expect(cloudErrorText(const CloudException('', statusCode: 403)), '没有访问权限');
+      // the other mappings are untouched
+      expect(cloudErrorText(const CloudException('x', statusCode: 404)), '路径不存在，请检查地址');
+      expect(cloudErrorText(const CloudException('x', statusCode: 503)), '服务器错误（503）');
     });
   });
 }

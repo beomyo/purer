@@ -227,6 +227,26 @@ class UcClient implements CloudClient {
     purerLog.info(PurerLogCategory.network, 'UC 连接成功');
   }
 
+  // ---- listing pages ----
+
+  // How many pages one listing may walk. A server that always answers a full
+  // page would otherwise be asked forever; 200 pages of 100 entries is far more
+  // than any folder the gallery can show.
+  static const int _maxListPages = 200;
+
+  // Whether a listing has another page.
+  //
+  // A page shorter than the requested size is the signal that the folder is
+  // exhausted, and unlike `_total` it is always present. The server's own total
+  // is used as an early exit only when it reported a positive one: a missing
+  // total used to be read as 0, which stopped the walk after the first page and
+  // presented half a folder as if it were complete.
+  static bool _hasMorePages({required int page, required int size, required int returned, required int total}) {
+    if (returned < size) return false;
+    if (total > 0 && (page - 1) * size + returned >= total) return false;
+    return page < _maxListPages;
+  }
+
   @override
   Future<List<CloudResource>> list(String url) async {
     final path = _pathOf(url);
@@ -272,8 +292,8 @@ class UcClient implements CloudClient {
         );
       }
       final metadata = body is Map ? body['metadata'] : null;
-      final total = metadata is Map ? int.tryParse('${metadata['_total'] ?? 0}') ?? 0 : 0;
-      if (list.isEmpty || page * size >= total) break;
+      final total = metadata is Map ? int.tryParse('${metadata['_total'] ?? ''}') ?? 0 : 0;
+      if (!_hasMorePages(page: page, size: size, returned: list.length, total: total)) break;
       page++;
     }
     _fids[path] = fid;
@@ -338,8 +358,8 @@ class UcClient implements CloudClient {
         if (id.isNotEmpty) return id;
       }
       final metadata = body is Map ? body['metadata'] : null;
-      final total = metadata is Map ? int.tryParse('${metadata['_total'] ?? 0}') ?? 0 : 0;
-      if (list.isEmpty || page * size >= total) break;
+      final total = metadata is Map ? int.tryParse('${metadata['_total'] ?? ''}') ?? 0 : 0;
+      if (!_hasMorePages(page: page, size: size, returned: list.length, total: total)) break;
       page++;
     }
     throw CloudException('UC 中找不到“$name”', statusCode: 404);
@@ -660,8 +680,8 @@ class UcClient implements CloudClient {
           if (fid.isNotEmpty) return _UcEntry(id: fid, isFolder: false);
         }
         final metadata = body is Map ? body['metadata'] : null;
-        final total = metadata is Map ? int.tryParse('${metadata['_total'] ?? 0}') ?? 0 : 0;
-        if (list.isEmpty || page * size >= total) break;
+        final total = metadata is Map ? int.tryParse('${metadata['_total'] ?? ''}') ?? 0 : 0;
+        if (!_hasMorePages(page: page, size: size, returned: list.length, total: total)) break;
         page++;
       }
     } catch (error) {
@@ -830,13 +850,22 @@ class UcClient implements CloudClient {
   }
 
   @override
-  Future<Uint8List> getBytes(String url, {CloudAbort? abort}) async {
+  Future<Uint8List> getBytes(
+    String url, {
+    CloudAbort? abort,
+    void Function(int cumulativeBytes, int? totalBytes)? onProgress,
+  }) async {
     final source = await playbackSource(url);
-    return downloadUrl(source.url, headers: source.headers, abort: abort);
+    return downloadUrl(source.url, headers: source.headers, abort: abort, onProgress: onProgress);
   }
 
   @override
-  Future<Uint8List> downloadUrl(String url, {Map<String, String> headers = const {}, CloudAbort? abort}) async {
+  Future<Uint8List> downloadUrl(
+    String url, {
+    Map<String, String> headers = const {},
+    CloudAbort? abort,
+    void Function(int cumulativeBytes, int? totalBytes)? onProgress,
+  }) async {
     final source = CloudPlaybackSource(url, headers: headers);
     final transfer = cloudTraffic.begin('GET', PurerLog.redactUrl(url));
     try {
@@ -846,10 +875,12 @@ class UcClient implements CloudClient {
         throw CloudException('UC 下载失败', statusCode: response.statusCode);
       }
       final builder = BytesBuilder(copy: false);
+      final total = response.contentLength;
       await for (final chunk in response.stream.timeout(const Duration(seconds: 30))) {
         if (abort?.aborted ?? false) throw const CloudAbortException();
         builder.add(chunk);
         cloudTraffic.addBytes(transfer, chunk.length);
+        onProgress?.call(builder.length, total);
       }
       return builder.takeBytes();
     } on TimeoutException {
@@ -945,23 +976,34 @@ class UcClient implements CloudClient {
     final name = _nameOf(toPath);
     try {
       final parentFid = await _fidForPath(parentPath);
-      final body = await _request(
-        '/file/sort',
-        query: {'pdir_fid': parentFid, '_page': '1', '_size': '100', '_fetch_total': '1', 'fetch_all_file': '1', 'fetch_risk_file_name': '1'},
-      );
-      final data = body is Map ? body['data'] : null;
-      final list = data is Map && data['list'] is List ? data['list'] as List : const [];
-      for (final raw in list) {
-        if (raw is! Map) continue;
-        if (htmlUnescape('${raw['file_name'] ?? ''}') != name) continue;
-        final id = '${raw['fid'] ?? raw['cid'] ?? ''}';
-        if (id.isEmpty) continue;
-        // the source itself (same entry, same folder or a move that keeps the
-        // name) is not a conflict
-        if (_parentOf(toPath) == _parentOf(fromPath) && _nameOf(fromPath) == name && _entries[_urlForPath(fromPath)]?.id == id) {
-          return null;
+      // the destination name can sit on any page: stopping at the first one
+      // would miss the conflict and let the provider rename the move to
+      // `name(1)`, which the caller would read as a successful move
+      var page = 1;
+      const size = 100;
+      while (true) {
+        final body = await _request(
+          '/file/sort',
+          query: {'pdir_fid': parentFid, '_page': '$page', '_size': '$size', '_fetch_total': '1', 'fetch_all_file': '1', 'fetch_risk_file_name': '1'},
+        );
+        final data = body is Map ? body['data'] : null;
+        final list = data is Map && data['list'] is List ? data['list'] as List : const [];
+        for (final raw in list) {
+          if (raw is! Map) continue;
+          if (htmlUnescape('${raw['file_name'] ?? ''}') != name) continue;
+          final id = '${raw['fid'] ?? raw['cid'] ?? ''}';
+          if (id.isEmpty) continue;
+          // the source itself (same entry, same folder or a move that keeps the
+          // name) is not a conflict
+          if (_parentOf(toPath) == _parentOf(fromPath) && _nameOf(fromPath) == name && _entries[_urlForPath(fromPath)]?.id == id) {
+            return null;
+          }
+          return _UcEntry(id: id, isFolder: _isFolder(raw));
         }
-        return _UcEntry(id: id, isFolder: _isFolder(raw));
+        final metadata = body is Map ? body['metadata'] : null;
+        final total = metadata is Map ? int.tryParse('${metadata['_total'] ?? ''}') ?? 0 : 0;
+        if (!_hasMorePages(page: page, size: size, returned: list.length, total: total)) break;
+        page++;
       }
     } catch (_) {
       // an unreadable destination is left to the move call itself

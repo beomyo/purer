@@ -1,12 +1,13 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:purer/services/media/cloud_client.dart';
 import 'package:purer/services/media/cloud_stream_proxy.dart';
 
 // The loopback proxy the player is pointed at for a native service: it has to
-// forward the provider's headers, keep Range (seeking), and follow a redirect
-// while carrying those headers across it.
+// resolve the provider's direct link itself (it expires), forward the provider's
+// headers, keep Range (seeking), and follow a redirect while carrying those
+// headers across it.
 class _FakeCdn {
   late HttpServer _server;
   final List<Map<String, String?>> requests = [];
@@ -33,6 +34,10 @@ class _FakeCdn {
       case '/redirect':
         request.response.statusCode = 302;
         request.response.headers.set('location', '/file.mp4');
+        await request.response.close();
+      // what an expired CDN link answers: the proxy must ask for a new one
+      case '/stale.mp4':
+        request.response.statusCode = 403;
         await request.response.close();
       case '/file.mp4':
         final payload = List<int>.generate(100, (i) => i);
@@ -87,11 +92,17 @@ void main() {
   }
 
   test('the provider headers reach the CDN through the proxy', () async {
-    final url = await proxy.urlFor('${cdn.base}/redirect', {
-      'User-Agent': 'Mozilla/5.0 115Browser/x',
-      'Referer': 'https://115.com/',
-      'Cookie': 'UID=1; CID=2',
-    });
+    final url = await proxy.urlFor(
+      'purer115://headers',
+      () async => CloudPlaybackSource(
+        '${cdn.base}/redirect',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 115Browser/x',
+          'Referer': 'https://115.com/',
+          'Cookie': 'UID=1; CID=2',
+        },
+      ),
+    );
     final response = await get(url);
     final body = await response.fold<List<int>>(<int>[], (all, chunk) => all..addAll(chunk));
     expect(response.statusCode, 200);
@@ -104,7 +115,7 @@ void main() {
   });
 
   test('a Range request is forwarded and answered as a partial response', () async {
-    final url = await proxy.urlFor('${cdn.base}/file.mp4', {'User-Agent': 'ua'});
+    final url = await proxy.urlFor('purer115://range', () async => CloudPlaybackSource('${cdn.base}/file.mp4', headers: {'User-Agent': 'ua'}));
     final response = await get(url, range: 'bytes=10-19');
     final body = await response.fold<List<int>>(<int>[], (all, chunk) => all..addAll(chunk));
     expect(response.statusCode, 206);
@@ -115,7 +126,7 @@ void main() {
   });
 
   test('an unknown token is a 404, not an open proxy', () async {
-    final known = Uri.parse(await proxy.urlFor('${cdn.base}/file.mp4', {}));
+    final known = Uri.parse(await proxy.urlFor('purer115://known', () async => CloudPlaybackSource('${cdn.base}/file.mp4')));
     final response = await get('http://127.0.0.1:${known.port}/nope');
     await response.drain<void>();
     expect(response.statusCode, 404);
@@ -124,7 +135,10 @@ void main() {
   test('a storage URL as key still yields a usable local URL', () async {
     // the key (a purer115:// URL) contains slashes and escapes: it must not
     // leak into the local path, or the player asks for a different route
-    final url = await proxy.urlFor('${cdn.base}/file.mp4', {'User-Agent': 'ua'}, key: 'purer115://abc/%E7%9B%B8%E5%86%8C/vid.mp4');
+    final url = await proxy.urlFor(
+      'purer115://abc/%E7%9B%B8%E5%86%8C/vid.mp4',
+      () async => CloudPlaybackSource('${cdn.base}/file.mp4', headers: {'User-Agent': 'ua'}),
+    );
     expect(Uri.parse(url).pathSegments, hasLength(1));
     final response = await get(url);
     await response.drain<void>();
@@ -132,12 +146,58 @@ void main() {
   });
 
   test('a HEAD request does not download the body', () async {
-    final url = await proxy.urlFor('${cdn.base}/file.mp4', {'User-Agent': 'ua'});
+    final url = await proxy.urlFor('purer115://head', () async => CloudPlaybackSource('${cdn.base}/file.mp4', headers: {'User-Agent': 'ua'}));
     final client = HttpClient();
     final request = await client.headUrl(Uri.parse(url));
     final response = await request.close();
     await response.drain<void>();
     expect(response.statusCode, 200);
     expect(response.headers.contentType?.mimeType, 'video/mp4');
+  });
+
+  test('a burst of requests resolves the link once', () async {
+    var resolves = 0;
+    final url = await proxy.urlFor('purer115://burst', () async {
+      resolves++;
+      return CloudPlaybackSource('${cdn.base}/file.mp4', headers: {'User-Agent': 'ua'});
+    });
+    for (var i = 0; i < 3; i++) {
+      final response = await get(url, range: 'bytes=0-9');
+      await response.drain<void>();
+      expect(response.statusCode, 206);
+    }
+    expect(resolves, 1);
+  });
+
+  test('an expired link is re-resolved and the request retried once', () async {
+    var resolves = 0;
+    final url = await proxy.urlFor('purer115://expired', () async {
+      resolves++;
+      // the first link has expired by the time the player asks for bytes
+      return CloudPlaybackSource('${cdn.base}/${resolves == 1 ? 'stale.mp4' : 'file.mp4'}', headers: {'User-Agent': 'ua'});
+    });
+    final response = await get(url, range: 'bytes=0-9');
+    final body = await response.fold<List<int>>(<int>[], (all, chunk) => all..addAll(chunk));
+    expect(resolves, 2);
+    expect(response.statusCode, 206);
+    expect(body, List<int>.generate(10, (i) => i));
+    // the stale answer was dropped and the request retried against the new link
+    expect(cdn.requests.map((r) => r['path']), ['/stale.mp4', '/file.mp4']);
+  });
+
+  test('an initial link is used instead of resolving again', () async {
+    var resolves = 0;
+    final url = await proxy.urlFor(
+      'purer115://seeded',
+      () async {
+        resolves++;
+        return CloudPlaybackSource('${cdn.base}/stale.mp4');
+      },
+      initial: CloudPlaybackSource('${cdn.base}/file.mp4'),
+    );
+    final response = await get(url);
+    await response.drain<void>();
+    expect(response.statusCode, 200);
+    expect(resolves, 0);
   });
 }

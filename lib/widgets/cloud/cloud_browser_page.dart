@@ -13,6 +13,7 @@ import 'package:purer/model/source/cloud/cloud_resource.dart';
 import 'package:purer/model/source/cloud/cloud_server.dart';
 import 'package:purer/ref/mime_types.dart';
 import 'package:purer/services/common/cloud_registry.dart';
+import 'package:purer/services/common/service_policy.dart';
 import 'package:purer/services/common/services.dart';
 import 'package:purer/services/media/cloud_client.dart';
 import 'package:purer/services/media/cloud_fetch_service.dart';
@@ -38,6 +39,7 @@ import 'package:purer/widgets/cloud/cloud_video_page.dart';
 import 'package:purer/widgets/cloud/cloud_view_options.dart';
 import 'package:purer/widgets/cloud/cloud_viewer_page.dart';
 import 'package:purer/widgets/cloud/loupe_magnifier.dart';
+import 'package:purer/widgets/dialogs/destructive_confirm.dart';
 import 'package:purer_model/purer_model.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
@@ -112,6 +114,16 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   // so a caller can await the request already in flight instead of starting
   // a second one (or timing out while it is still running)
   final Map<String, Future<void>> _prefetchFutures = {};
+  // the next-folder prefetch stops at this many bytes: a sibling folder may
+  // hold thousands of full originals, and warming more than a screen spends
+  // the user's traffic on pictures they may never open
+  static const int _prefetchBudgetBytes = 8 << 20;
+  // uris the current prefetch run has started, so a folder change (or leaving
+  // the page) can drop them instead of letting them compete with what is on
+  // screen; `_prefetchRun` invalidates the loop itself
+  final Set<String> _prefetchUris = {};
+  String? _prefetchUrl;
+  int _prefetchRun = 0;
   // images decoded in this session, so the long-press magnifier never
   // enlarges a loading placeholder
   final Set<String> _loadedImageUris = {};
@@ -140,6 +152,12 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   double _overscrollThreshold = 0;
   bool _overscrollLocked = false;
   int _pointerCount = 0;
+  // over-scroll swallowed while the parent listing was still unknown: replayed
+  // as soon as it arrives, so the pull that started the request is not lost
+  // (the first pull used to be swallowed and had to be repeated)
+  double _swallowedOverscroll = 0;
+  bool _siblingReplayPending = false;
+  Future<void>? _siblingPrime;
 
   // Mosaic auto-scroll & auto-page flip
   final ValueNotifier<bool> _autoScrollingNotifier = ValueNotifier(false);
@@ -148,6 +166,14 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   Duration _lastAutoScrollTick = Duration.zero;
   Timer? _mosaicFlipTimer;
   bool _userInteracting = false;
+  // the route this page is shown by. `_shouldRunAutoMotion` runs on every tick
+  // of the auto scroll, and walking the tree for the route each time would be
+  // wasted work
+  ModalRoute<dynamic>? _route;
+  // re-checks whether the page is in front again while the auto motion is
+  // paused; the app installs no `RouteObserver`, so there is nothing to hook
+  // a `RouteAware` callback into
+  Timer? _autoMotionResumeTimer;
 
   // Batch selection state
   bool _selectionMode = false;
@@ -200,6 +226,13 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   String? _mosaicRowsKey;
   List<(List<int>, double)>? _mosaicColsCache;
   String? _mosaicColsKey;
+  // ratios the cached rows/columns were laid out with, and the version they
+  // were computed from. A newly learned ratio only re-lays out the tail, so
+  // the rows already on screen keep their height
+  List<double>? _mosaicRowsAspects;
+  int _mosaicRowsAspectsVersion = 0;
+  List<double>? _mosaicColsAspects;
+  int _mosaicColsAspectsVersion = 0;
   int _aspectsVersion = 0;
 
   // memoized video-only test: a folder with thousands of videos used to be
@@ -274,7 +307,11 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
         // a duration probed while extracting a thumbnail arrived in the
         // background: refresh the badges (the video player writes this key too,
         // hence the visible-route guard)
-        _sortedMediaSource = null; // a duration sort may now order differently
+        //
+        // Only a duration sort can order differently now: dropping the sort for
+        // every position update re-sorted the whole folder while a video was
+        // playing (and the player writes this key while it runs)
+        if (settings.cloudSort.startsWith('duration')) _sortedMediaSource = null;
         if (mounted && (ModalRoute.of(context)?.isCurrent ?? false)) {
           setState(() {});
         }
@@ -284,11 +321,31 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // cached once: the auto motion asks for it on every tick
+    _route = ModalRoute.of(context);
+    // `ModalRoute.of` depends on the route's `_ModalScopeStatus`, which is
+    // rebuilt when this route becomes (non-)current, so this is the moment a
+    // sheet or the viewer closed. Resume a motion that paused itself right away
+    // instead of waiting for the paused-state timer, which stays as the
+    // fallback (it also covers the app coming back to the foreground, which
+    // changes no inherited widget). Only when it is paused: restarting the
+    // schedulers on every dependency change would keep postponing the flip.
+    if (_autoMotionResumeTimer != null && _shouldRunAutoMotion()) {
+      _cancelAutoMotionResumeTimer();
+      _resumeAutoMotion();
+    }
+  }
+
+  @override
   void dispose() {
     // the page is going away: stop downloading/generating the thumbnails of
     // this folder
     final leaving = _media.value.map((e) => e.uri).toList();
     abandonCloudImages(leaving);
+    // the next folder's prefetch is neither visible nor useful any more
+    _endPrefetch();
     // no grace period on disposal: there is no accidental tap to protect
     _abandonTimer?.cancel();
     _abandonTimer = null;
@@ -299,6 +356,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     _settingsSub?.cancel();
     _aspectFlushTimer?.cancel();
     _overscrollTimer?.cancel();
+    _cancelAutoMotionResumeTimer();
     _autoScrollTicker.dispose();
     _cancelMosaicPageFlipTimer();
     _magnifierTimer?.cancel();
@@ -403,13 +461,75 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       }
       _autoFlippingNotifier.value = false;
       _cancelMosaicPageFlipTimer();
+      _cancelAutoMotionResumeTimer();
       return true;
     }
     return false;
   }
 
+  // Whether the auto motion may move the page at this moment. A bottom sheet is
+  // a non-opaque `PopupRoute`, so the `Ticker` keeps ticking under it, and the
+  // flip timer even survived the full-screen viewer. Both used to switch
+  // folders *behind* whatever the user was looking at (and, through the view
+  // options sheet, wrote the new folder's settings to the old folder).
+  //
+  // Cheap on purpose: it is called from every tick.
+  bool _shouldRunAutoMotion() {
+    if (!mounted) return false;
+    // a plain field read
+    if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return false;
+    final route = _route;
+    return route == null || route.isCurrent;
+  }
+
+  // Stops the motion without forgetting that the user asked for it, and
+  // re-checks until the page is in front again. Only a 500 ms timer runs while
+  // paused, and only until the motion is resumed.
+  void _pauseAutoMotion() {
+    if (_autoScrollTicker.isActive) _autoScrollTicker.stop();
+    _cancelMosaicPageFlipTimer();
+    if (!_autoScrollingNotifier.value && !_autoFlippingNotifier.value) {
+      _cancelAutoMotionResumeTimer();
+      return;
+    }
+    _autoMotionResumeTimer ??= Timer.periodic(const Duration(milliseconds: 500), (_) {
+      if (!_autoScrollingNotifier.value && !_autoFlippingNotifier.value) {
+        // the user turned the motion off while it was paused
+        _cancelAutoMotionResumeTimer();
+        return;
+      }
+      if (!_shouldRunAutoMotion()) return;
+      _cancelAutoMotionResumeTimer();
+      _resumeAutoMotion();
+    });
+  }
+
+  void _cancelAutoMotionResumeTimer() {
+    _autoMotionResumeTimer?.cancel();
+    _autoMotionResumeTimer = null;
+  }
+
+  // starts the auto scroll, unless the page is not the one in front: the mode
+  // stays on, and `_resumeAutoMotion` picks it up when the page returns
+  void _startAutoScrollTicker() {
+    _lastAutoScrollTick = Duration.zero;
+    if (!_shouldRunAutoMotion()) {
+      _pauseAutoMotion();
+      return;
+    }
+    if (!_autoScrollTicker.isActive) {
+      _autoScrollTicker.start();
+    }
+  }
+
   void _onMosaicAutoScrollTick(Duration elapsed) {
     if (!_autoScrollingNotifier.value || !_scrollController.hasClients) return;
+    // a ticker keeps ticking under a sheet and in the background: pause instead
+    // of scrolling a page nobody is looking at
+    if (!_shouldRunAutoMotion()) {
+      _pauseAutoMotion();
+      return;
+    }
     if (_userInteracting) {
       _lastAutoScrollTick = elapsed;
       return;
@@ -444,16 +564,14 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     final next = !_autoScrollingNotifier.value;
     _autoScrollingNotifier.value = next;
     if (next) {
-      _lastAutoScrollTick = Duration.zero;
-      if (!_autoScrollTicker.isActive) {
-        _autoScrollTicker.start();
-      }
+      _startAutoScrollTicker();
       final speedLabel = cloudFormatFactor(settings.cloudMosaicAutoScrollSpeed);
       showFeedback(context, FeedbackType.info, '${context.l10n.cloudViewerAutoScroll} ($speedLabel)');
     } else {
       if (_autoScrollTicker.isActive) {
         _autoScrollTicker.stop();
       }
+      _cancelAutoMotionResumeTimer();
     }
   }
 
@@ -473,12 +591,19 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       showFeedback(context, FeedbackType.info, '${context.l10n.cloudViewerAutoPageFlip} ($secStr / $distPercent%)');
     } else {
       _cancelMosaicPageFlipTimer();
+      _cancelAutoMotionResumeTimer();
     }
   }
 
   void _scheduleNextMosaicPageFlip() {
     _cancelMosaicPageFlipTimer();
     if (!mounted || !_autoFlippingNotifier.value) return;
+    // a timer fires whether or not the page is in front, so the check belongs
+    // here as well as at the top of `_doMosaicPageFlip`
+    if (!_shouldRunAutoMotion()) {
+      _pauseAutoMotion();
+      return;
+    }
     final intervalMs = (settings.cloudMosaicAutoPageFlipInterval * 1000).round();
     _mosaicFlipTimer = Timer(Duration(milliseconds: math.max(300, intervalMs)), _doMosaicPageFlip);
   }
@@ -490,6 +615,10 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
 
   void _doMosaicPageFlip() {
     if (!mounted || !_autoFlippingNotifier.value) return;
+    if (!_shouldRunAutoMotion()) {
+      _pauseAutoMotion();
+      return;
+    }
     if (_userInteracting) {
       _mosaicFlipTimer = Timer(const Duration(milliseconds: 400), _doMosaicPageFlip);
       return;
@@ -531,9 +660,33 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
         });
   }
 
+  // Retries the switch shortly instead of dropping the flip chain. The guard
+  // window (700 ms) is longer than the minimum flip interval (300 ms), so the
+  // first flip of a freshly shown folder always landed inside the guard and the
+  // whole run stopped there - while the auto scroll, being a ticker, healed
+  // itself. Only the flip timer needs this: the ticker calls back on its next
+  // frame anyway.
+  void _scheduleMosaicEndRetry() {
+    if (!mounted || !_autoFlippingNotifier.value) return;
+    _cancelMosaicPageFlipTimer();
+    final remaining = _endGuardUntil.difference(DateTime.now()).inMilliseconds;
+    final guardMs = remaining < 0 ? 0 : (remaining > 400 ? 400 : remaining);
+    final intervalMs = (settings.cloudMosaicAutoPageFlipInterval * 1000).round();
+    _mosaicFlipTimer = Timer(Duration(milliseconds: guardMs + math.max(300, intervalMs)), _doMosaicPageFlip);
+  }
+
   Future<void> _onMosaicReachedEnd() async {
     if (_advancingToNextFolder) return;
-    if (DateTime.now().isBefore(_endGuardUntil)) return;
+    // never switch the folder behind a sheet, the viewer, or while the app is
+    // in the background; the motion is paused instead and resumed later
+    if (!_shouldRunAutoMotion()) {
+      _pauseAutoMotion();
+      return;
+    }
+    if (DateTime.now().isBefore(_endGuardUntil)) {
+      _scheduleMosaicEndRetry();
+      return;
+    }
     _advancingToNextFolder = true;
     try {
       final next = _nextFolderInParent();
@@ -545,7 +698,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       }
       // the scroll is already at the end: wait (briefly) for the prefetch
       // rather than switching to a folder whose listing is still unknown
-      if (!_folderSnapshots.containsKey(next.url)) {
+      if (!_folderSnapshots.containsKey(_asFolderUrl(next.url))) {
         await _prefetchNextFolder().timeout(const Duration(seconds: 10), onTimeout: () {});
       }
       if (!mounted) return;
@@ -688,8 +841,15 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   static String _trimFolderUrl(String url) => url.endsWith('/') ? url.substring(0, url.length - 1) : url;
 
   // collection URLs from a server may or may not end with a slash; keep ours
-  // canonical so cache keys and progress entries always match
-  static String _asFolderUrl(String url) => url.endsWith('/') ? url : '$url/';
+  // canonical so cache keys and progress entries always match. This is
+  // `CloudSettings.cloudFolderKey`, which the settings store uses for the same
+  // purpose, so a snapshot key and a stored progress key cannot drift apart.
+  //
+  // Every `_folderSnapshots`/`_folderLists` write *and* read goes through it:
+  // the prefetch used to store a raw WebDAV href (`x`) while the readers asked
+  // for `x/`, which cost a listing and lost the warm cache, and a folder
+  // deletion could miss its own snapshot (so `_snapshotEntryCount` only grew).
+  static String _asFolderUrl(String url) => CloudSettings.cloudFolderKey(url);
 
   static bool _sameFolder(String a, String b) => _trimFolderUrl(a) == _trimFolderUrl(b);
 
@@ -776,6 +936,9 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     // otherwise compete with the listing of the folder being opened
     final leaving = _media.value.map((e) => e.uri).toList();
     abandonCloudImages(leaving);
+    // ... and the prefetch of the folder we were heading to, unless that is the
+    // folder being opened (its tiles share those downloads from now on)
+    _endPrefetch(keepFolder: url);
     _abandonThumbnailsSoon(leaving);
     _rememberScrollPosition();
     _resetOverscroll();
@@ -809,6 +972,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     _rememberScrollPosition();
     final leaving = _media.value.map((e) => e.uri).toList();
     abandonCloudImages(leaving);
+    _endPrefetch(keepFolder: _trail[_trailIndex - 1]);
     _abandonThumbnailsSoon(leaving);
     _resetOverscroll();
     _trailIndex--;
@@ -820,7 +984,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   }
 
   void _showFolder(String url) {
-    final snapshot = _folderSnapshots[url];
+    final snapshot = _folderSnapshots[_asFolderUrl(url)];
     if (snapshot == null) {
       _fetch();
       return;
@@ -881,7 +1045,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     // cheapest checks first: this runs on every scroll tick near the bottom
     if (_state.value != _LoadState.ready) return null;
     final parent = _parentOf(_currentUrl);
-    if (parent == null || _folderLists.containsKey(parent)) return null;
+    if (parent == null || _folderLists.containsKey(_asFolderUrl(parent))) return null;
     // only the mosaic layout uses the gesture, and only once its own listing
     // has arrived: do not compete with the request we are waiting for
     if (_resolvedLayout(_media.value) != 'mosaic') return null;
@@ -892,6 +1056,14 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       return null;
     }
     final future = _fetchSiblings(parent);
+    // remembered so an over-scroll that was swallowed while this request was in
+    // flight can be replayed when it lands
+    _siblingPrime = future;
+    unawaited(
+      future.whenComplete(() {
+        if (identical(_siblingPrime, future)) _siblingPrime = null;
+      }),
+    );
     unawaited(future);
     return future;
   }
@@ -901,7 +1073,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   // layout never primes it.
   void _primeSiblingsForViewer() {
     final parent = _parentOf(_currentUrl);
-    if (parent == null || _folderLists.containsKey(parent)) return;
+    if (parent == null || _folderLists.containsKey(_asFolderUrl(parent))) return;
     final retryAfter = _siblingRetryAfter[parent];
     if (retryAfter != null && DateTime.now().isBefore(retryAfter)) return;
     if (!_primingParents.add(parent)) return;
@@ -909,19 +1081,22 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   }
 
   void _rememberFolderList(String parent, List<CloudResource> folders) {
-    _folderLists.remove(parent);
-    _folderLists[parent] = folders;
+    final key = _asFolderUrl(parent);
+    _folderLists.remove(key);
+    _folderLists[key] = folders;
     while (_folderLists.length > _maxFolderLists) {
       _folderLists.remove(_folderLists.keys.first);
     }
   }
 
   void _rememberSnapshot(String url, _FolderSnapshot snapshot) {
-    final previous = _folderSnapshots.remove(url);
+    // normalised on the way in, like every read: see `_asFolderUrl`
+    final key = _asFolderUrl(url);
+    final previous = _folderSnapshots.remove(key);
     if (previous != null) {
       _snapshotEntryCount -= previous.folders.length + previous.media.length;
     }
-    _folderSnapshots[url] = snapshot;
+    _folderSnapshots[key] = snapshot;
     _snapshotEntryCount += snapshot.folders.length + snapshot.media.length;
     while (_folderSnapshots.length > _maxFolderSnapshots || (_snapshotEntryCount > _maxSnapshotEntries && _folderSnapshots.length > 1)) {
       final firstKey = _folderSnapshots.keys.first;
@@ -931,7 +1106,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
         _forgetSnapshotKeys(removed);
       }
     }
-    _rememberFolderList(url, snapshot.folders);
+    _rememberFolderList(key, snapshot.folders);
   }
 
   static void _forgetSnapshotKeys(_FolderSnapshot snapshot) {
@@ -962,7 +1137,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     final targetUrl = url ?? _currentUrl;
     final parent = _parentOf(targetUrl);
     if (parent == null) return null;
-    final folders = _folderLists[parent];
+    final folders = _folderLists[_asFolderUrl(parent)];
     if (folders == null || folders.length < 2) return null;
     final sorted = _sortedSiblingsFor(folders, descending: settings.cloudSort == 'nameDesc');
     final index = sorted.indexWhere((f) => _sameFolder(f.url, targetUrl));
@@ -1023,25 +1198,17 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       // the next folder
       if (!_media.value.any((e) => e.isImage)) return false;
       if (notification.metrics.extentAfter > 0 || notification.overscroll <= 0) return false;
-      final next = _nextFolderInParent();
-      if (next == null) {
-        // the parent listing is not known yet: fetch it, the next attempt will
-        // be able to show the hint
-        _primeSiblings();
+      if (_nextFolderInParent() == null) {
+        // The parent listing is not known yet. Fetch it *and* remember how far
+        // the user pulled: the first pull used to be swallowed (the request
+        // only started, the hint never showed), so the gesture had to be
+        // repeated. `_retrySwallowedOverscroll` replays it when the listing
+        // lands, as long as the finger is still down.
+        _swallowedOverscroll += notification.overscroll;
+        _retrySwallowedOverscroll();
         return false;
       }
-      _nextFolder.value = next;
-      _overscrollThreshold = (mosaicDir == Axis.vertical ? MediaQuery.sizeOf(context).height : MediaQuery.sizeOf(context).width) / 3;
-      _overscroll += notification.overscroll;
-      _nextFolderProgress.value = (_overscroll / _overscrollThreshold).clamp(0.0, 1.0);
-      _overscrollTimer?.cancel();
-      _overscrollTimer = Timer(const Duration(milliseconds: 700), _resetOverscroll);
-      if (_overscroll >= _overscrollThreshold) {
-        _resetOverscroll();
-        _overscrollLocked = true;
-        HapticFeedback.mediumImpact();
-        _navigateTo(next.url, lateral: true);
-      }
+      _accumulateOverscroll(notification.overscroll, axis: mosaicDir);
       return false;
     }
     if (notification is ScrollUpdateNotification && notification.metrics.extentAfter > 0) {
@@ -1053,10 +1220,57 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     return false;
   }
 
+  // Accumulates the over-scroll towards the next sibling and switches to it
+  // once the pull passes a third of the screen.
+  void _accumulateOverscroll(double overscroll, {required Axis axis}) {
+    final next = _nextFolderInParent();
+    if (next == null) return;
+    _nextFolder.value = next;
+    _overscrollThreshold = (axis == Axis.vertical ? MediaQuery.sizeOf(context).height : MediaQuery.sizeOf(context).width) / 3;
+    _overscroll += overscroll;
+    _nextFolderProgress.value = (_overscroll / _overscrollThreshold).clamp(0.0, 1.0);
+    _overscrollTimer?.cancel();
+    _overscrollTimer = Timer(const Duration(milliseconds: 700), _resetOverscroll);
+    if (_overscroll >= _overscrollThreshold) {
+      _resetOverscroll();
+      // the switch is handled: the rest of this drag must not trigger it again
+      _overscrollLocked = true;
+      HapticFeedback.mediumImpact();
+      _navigateTo(next.url, lateral: true);
+    }
+  }
+
+  // Replays the over-scroll that was swallowed while the parent listing was
+  // still unknown. Only while the user is still over-scrolling at the end of
+  // the list: a gesture that is already over is simply dropped (no hint for a
+  // pull that ended, and no toast). One replay per pull, and the replay goes
+  // through `_accumulateOverscroll`, which locks the drag once it switches.
+  void _retrySwallowedOverscroll() {
+    if (_siblingReplayPending) return;
+    final priming = _primeSiblings() ?? _siblingPrime;
+    if (priming == null) return;
+    _siblingReplayPending = true;
+    unawaited(
+      priming.whenComplete(() {
+        _siblingReplayPending = false;
+        if (!mounted) return;
+        final swallowed = _swallowedOverscroll;
+        _swallowedOverscroll = 0;
+        // the finger was lifted, or the hint was already used for this drag
+        if (swallowed <= 0 || _pointerCount == 0 || _overscrollLocked) return;
+        if (!_scrollController.hasClients) return;
+        if (_scrollController.position.extentAfter > .5) return;
+        final axis = settings.cloudMosaicScrollDirection == 'horizontal' ? Axis.horizontal : Axis.vertical;
+        _accumulateOverscroll(swallowed, axis: axis);
+      }),
+    );
+  }
+
   void _resetOverscroll() {
     _overscrollTimer?.cancel();
     _overscrollTimer = null;
     _overscroll = 0;
+    _swallowedOverscroll = 0;
     _nextFolderProgress.value = 0;
     _nextFolder.value = null;
   }
@@ -1088,6 +1302,13 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   // on the new folder, which is shown from its top
   void _resumeAutoMotion() {
     if (!_autoScrollingNotifier.value && !_autoFlippingNotifier.value) return;
+    // the page may still be behind a sheet or in the background: keep the mode
+    // on, but do not move anything until it is back in front
+    if (!_shouldRunAutoMotion()) {
+      _pauseAutoMotion();
+      return;
+    }
+    _cancelAutoMotionResumeTimer();
     _lastAutoScrollTick = Duration.zero;
     if (_autoScrollingNotifier.value && !_autoScrollTicker.isActive) {
       _autoScrollTicker.start();
@@ -1111,7 +1332,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       next = _nextFolderInParent();
     }
     if (next == null) return;
-    final url = next.url;
+    final url = _asFolderUrl(next.url);
     if (_folderSnapshots.containsKey(url)) return;
     final inFlight = _prefetchFutures[url];
     if (inFlight != null) {
@@ -1135,27 +1356,84 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       final resources = await client.list(url);
       if (!mounted) return;
       final snapshot = _snapshotFrom(resources);
+      // the listing is useful whatever happens (it is the folder's listing), so
+      // it is kept; the warming below is not, if the user has moved on to a
+      // folder whose next sibling is a different one by now
       _rememberSnapshot(url, snapshot);
-      unawaited(_prefetchFirstScreen(snapshot.media));
+      if (!_sameFolder(_nextFolderInParent()?.url ?? '', url)) return;
+      unawaited(_prefetchFirstScreen(url, snapshot.media));
     } catch (_) {
       // best effort: the switch falls back to a normal listing
     }
   }
 
+  // Ends the next-folder prefetch: the loop stops, and the transfers it started
+  // are dropped so they stop competing with the folder actually on screen.
+  // `keepFolder` is the folder being opened: if that is the prefetched one, its
+  // tiles share those downloads now and aborting them would fail what the user
+  // is looking at.
+  void _endPrefetch({String? keepFolder}) {
+    _prefetchRun++;
+    final prefetchUrl = _prefetchUrl;
+    final uris = _prefetchUris.toList();
+    _prefetchUris.clear();
+    _prefetchUrl = null;
+    if (uris.isEmpty) return;
+    if (keepFolder != null && prefetchUrl != null && _sameFolder(keepFolder, prefetchUrl)) return;
+    abandonCloudImages(uris);
+  }
+
+  // a run is over once the page is gone, a newer run started, or the user left
+  // the folder it was started from
+  bool _prefetchAlive(int run, String origin) => mounted && run == _prefetchRun && _currentUrl == origin;
+
   // warms the disk cache for the first screen of the next folder, so its tiles
   // decode from local bytes instead of waiting on the server
-  Future<void> _prefetchFirstScreen(List<PurerEntry> media) async {
+  Future<void> _prefetchFirstScreen(String folderUrl, List<PurerEntry> media) async {
     // thumbnails are turned off: the next folder's tiles download nothing, so
     // warming the cache would spend traffic for pictures never shown
     if (!settings.cloudShowThumbnails) return;
+    // only one sibling is ever the next one: this run replaces the previous,
+    // whose transfers are dropped here
+    _endPrefetch();
+    final run = _prefetchRun;
+    final origin = _currentUrl;
+    _prefetchUrl = _asFolderUrl(folderUrl);
     final count = (settings.cloudColumns.round() * 2).clamp(3, 24);
     final images = media.where((e) => e.isImage);
+    var requested = 0;
     for (final entry in images.take(count)) {
-      if (!mounted) return;
+      // checked before *every* download, not just at the top of the loop: a
+      // folder the user left must stop at once instead of after the file that
+      // is already in flight
+      if (!_prefetchAlive(run, origin)) return;
       if (!entry.isDecodingSupported) continue;
       if (_loadedImageUris.contains(entry.uri)) continue;
+      // the budget is spent: the rest of the screen downloads on demand
+      if (requested >= _prefetchBudgetBytes) break;
+      final declared = entry.sizeBytes;
+      // a file whose declared size would blow the budget ends the run: warming
+      // the cache must never cost tens of megabytes for a folder the user may
+      // not even reach
+      if (declared != null && declared > 0 && requested + declared > _prefetchBudgetBytes) break;
+      if (declared != null && declared > 0) requested += declared;
+      _prefetchUris.add(entry.uri);
       try {
-        await cloudImageLoader.bytesFor(entry.uri);
+        final bytes = await servicePolicy.call(
+          () async {
+            // the queue can hold this call for a while: re-check, or a stale
+            // prefetch would download a folder nobody is heading to any more
+            if (!_prefetchAlive(run, origin)) return Uint8List(0);
+            return cloudImageLoader.bytesFor(entry.uri);
+          },
+          // the lowest priority: a prefetch yields to every thumbnail the user
+          // can actually see (it used to bypass the policy and queue up to 24
+          // full originals ahead of them)
+          priority: ServiceCallPriority.getMetadata,
+          key: 'cloud-prefetch:${entry.uri}',
+        );
+        // the listing's size can be missing or wrong: count what really arrived
+        if (bytes.length > (declared ?? 0)) requested += bytes.length - (declared ?? 0);
       } catch (_) {
         // a file that cannot be fetched is skipped, not retried here
       }
@@ -1415,24 +1693,13 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     showFeedback(context, type, message);
   }
 
-  Future<bool> _confirm({required String title, required String message}) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(title),
-        content: Text(message),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: Text(context.l10n.webdavActionCancel)),
-          TextButton(
-            style: TextButton.styleFrom(foregroundColor: Theme.of(context).colorScheme.error),
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(title),
-          ),
-        ],
-      ),
-    );
-    return confirmed == true;
-  }
+  // One destructive confirmation for every action of this page (deleting
+  // files or a folder, clearing the progress). The shared helper keeps the
+  // wording, the error colour on the confirming button and `PurerDialog`'s
+  // reduce-motion handling in one place; the bare `AlertDialog` built here used
+  // to bypass all three. The call sites keep their semantics: the confirming
+  // button is labelled with the action's own name (the `title`).
+  Future<bool> _confirm({required String title, required String message}) => confirmDestructive(context, title: title, message: message);
 
   void _startSelectionMode([PurerEntry? initialEntry]) {
     setState(() {
@@ -1710,14 +1977,14 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   // forgets a folder's cached listing and its parent's folder list, so a move
   // or rename is visible the next time that folder is opened
   void _invalidateFolderSnapshot(String url) {
-    final key = CloudSettings.cloudFolderKey(url);
+    final key = _asFolderUrl(url);
     final removed = _folderSnapshots.remove(key);
     if (removed != null) {
       _snapshotEntryCount -= removed.folders.length + removed.media.length;
       _forgetSnapshotKeys(removed);
     }
     _folderLists.remove(key);
-    _folderLists.remove(CloudSettings.cloudParentUrl(key));
+    _folderLists.remove(_asFolderUrl(CloudSettings.cloudParentUrl(key)));
   }
 
   Future<void> _refreshAfterMutation(Iterable<String> folders) async {
@@ -1732,7 +1999,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   // remove them from the navigation trail, so going back never opens a path
   // that no longer exists
   void _purgeFolderSubtree(String folderUrl) {
-    final prefix = CloudSettings.cloudFolderKey(folderUrl);
+    final prefix = _asFolderUrl(folderUrl);
     for (final key in _folderSnapshots.keys.where((k) => k.startsWith(prefix)).toList()) {
       final removed = _folderSnapshots.remove(key);
       if (removed == null) continue;
@@ -2118,12 +2385,13 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     );
     for (final folder in list) {
       settings.forgetCloudFolder(folder.url);
-      final removedSnapshot = _folderSnapshots.remove(folder.url);
+      final key = _asFolderUrl(folder.url);
+      final removedSnapshot = _folderSnapshots.remove(key);
       if (removedSnapshot != null) {
         _snapshotEntryCount -= removedSnapshot.folders.length + removedSnapshot.media.length;
         _forgetSnapshotKeys(removedSnapshot);
       }
-      _folderLists.remove(folder.url);
+      _folderLists.remove(key);
     }
     setState(() {});
   }
@@ -2141,12 +2409,13 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       folderCount: folders.length,
     );
     settings.forgetCloudFolder(folder.url);
-    final removedSnapshot = _folderSnapshots.remove(folder.url);
+    final key = _asFolderUrl(folder.url);
+    final removedSnapshot = _folderSnapshots.remove(key);
     if (removedSnapshot != null) {
       _snapshotEntryCount -= removedSnapshot.folders.length + removedSnapshot.media.length;
       _forgetSnapshotKeys(removedSnapshot);
     }
-    _folderLists.remove(folder.url);
+    _folderLists.remove(key);
     setState(() {});
   }
 
@@ -2200,9 +2469,21 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     });
   }
 
+  // Real ratio of an entry, in the order: learned in this session, persisted
+  // from an earlier decode, carried by the listing, placeholder.
+  //
+  // The persisted dimensions used to be skipped, so a folder opened a second
+  // time still laid out with 1.0 / 16:9 squares and reflowed the whole mosaic
+  // as the thumbnails arrived. `cloudImageDimensions` is a map lookup on a
+  // cached map, so asking here is cheap even for a folder with thousands of
+  // entries.
   double _aspectOf(PurerEntry entry) {
     final cached = _aspects[entry.uri];
     if (cached != null) return cached.clamp(0.35, 2.6);
+    final stored = settings.cloudImageDimensions(entry.uri);
+    if (stored != null && stored.$1 > 0 && stored.$2 > 0) {
+      return (stored.$1 / stored.$2).clamp(0.35, 2.6);
+    }
     if (entry.width > 0 && entry.height > 0) {
       return (entry.width / entry.height).clamp(0.35, 2.6);
     }
@@ -2455,7 +2736,8 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       // only the images follow the configured direction: the folders keep a
       // normal vertical list above them (they used to scroll sideways too)
       final viewport = MediaQuery.sizeOf(context);
-      final folderHeight = math.min(sortedFolders.length * 56.0, viewport.height * .3);
+      final folderRowExtent = _folderRowExtent(context);
+      final folderHeight = math.min(sortedFolders.length * folderRowExtent, viewport.height * .3);
       return Column(
         children: [
           // the fixed bar has no sliver to scroll away: collapse it like the
@@ -2474,6 +2756,9 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
               height: folderHeight,
               child: ListView.builder(
                 padding: EdgeInsets.zero,
+                // the same fixed row height as the folder sliver, so the rows
+                // are not clipped by the height computed above
+                itemExtent: folderRowExtent,
                 itemCount: sortedFolders.length,
                 itemBuilder: (context, index) => _buildFolderTile(context, sortedFolders[index], showDivider: index > 0),
               ),
@@ -2637,16 +2922,27 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       IconButton(
         tooltip: context.l10n.webdavViewOptions,
         icon: const Icon(Icons.settings_outlined),
-        onPressed: () => showCloudViewOptions(
-          context,
-          url: _currentUrl,
-          video: videoMode,
-          onRebuildThumbnails: _rebuildThumbnails,
-          onExportProgress: _exportProgress,
-          onImportProgress: _importProgress,
-          onClearProgress: _clearProgress,
-          onLoadSprites: _loadSpritesNow,
-        ),
+        // The sheet keeps a folder URL for its keys but reads the folder it
+        // acts on through `currentUrl`: a change made while the sheet is up can
+        // never land on the folder that had silently become the previous one.
+        onPressed: () async {
+          await showCloudViewOptions(
+            context,
+            url: _currentUrl,
+            currentUrl: () => _currentUrl,
+            video: videoMode,
+            onRebuildThumbnails: _rebuildThumbnails,
+            onExportProgress: _exportProgress,
+            onImportProgress: _importProgress,
+            onClearProgress: _clearProgress,
+            onLoadSprites: _loadSpritesNow,
+          );
+          // the sheet is a modal route, so the auto motion paused itself while
+          // it was up: resume as soon as it is gone instead of waiting for the
+          // paused-state re-check
+          if (!mounted) return;
+          _resumeAutoMotion();
+        },
       ),
     ];
   }
@@ -2817,12 +3113,40 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     );
   }
 
+  // height of the hairline that separates two folder rows
+  static const double _folderDividerHeight = .5;
+
+  // Height a `ListTile` really renders at in the current theme, so the fixed
+  // extents below cannot drift away from it. It mirrors the tile's own
+  // calculation: the Material height for one or two lines (48/64 when the
+  // theme marks its tiles dense), the vertical visual density (desktop
+  // platforms are compact) and, at a large system text scale, whatever the
+  // ellipsized title/subtitle need - the only case in which a tile renders
+  // taller than its Material height.
+  static double _listTileExtent(BuildContext context, {required bool twoLine}) {
+    final theme = Theme.of(context);
+    final dense = theme.listTileTheme.dense ?? false;
+    final base = twoLine ? (dense ? 64.0 : 72.0) : (dense ? 48.0 : 56.0);
+    // the system scale as a ratio, applied to the line heights the tile lays
+    // out: one line of the title, or one of each when a subtitle is possible
+    final ratio = MediaQuery.textScalerOf(context).scale(14) / 14;
+    final content = (twoLine ? 36.0 : 20.0) * ratio;
+    // `ListTile` keeps 4 dp above and below the text
+    return math.max(base, content + 8) + theme.visualDensity.baseSizeAdjustment.dy;
+  }
+
+  // Folder rows have a fixed extent: a `SliverList` measured each row, so a
+  // folder with thousands of subfolders made the scrollbar thumb drift (and
+  // the divider, being a `Column` sibling, made every row a different height).
   Widget _buildFolderSliver(BuildContext context, List<CloudResource> folders) {
-    return SliverList.builder(
+    return SliverFixedExtentList.builder(
+      itemExtent: _folderRowExtent(context),
       itemCount: folders.length,
       itemBuilder: (context, index) => _buildFolderTile(context, folders[index], showDivider: index > 0),
     );
   }
+
+  double _folderRowExtent(BuildContext context) => _listTileExtent(context, twoLine: false) + _folderDividerHeight;
 
   Widget _buildFolderTile(BuildContext context, CloudResource folder, {bool showDivider = false}) {
     final disabledColor = Theme.of(context).disabledColor;
@@ -2834,7 +3158,11 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     // folders; one level deep, nothing is counted recursively
     final progress = settings.cloudFolderProgressText(folder.url);
     final selected = _selectedFolders.contains(folder);
+    final tileExtent = _listTileExtent(context, twoLine: false);
     final tile = ListTile(
+      // the row has a fixed extent: tell the tile, so it lays out at exactly
+      // that height instead of centring a shorter tile inside it
+      minTileHeight: tileExtent,
       minLeadingWidth: 56,
       selected: _selectionMode && selected,
       leading: _selectionMode
@@ -2864,25 +3192,39 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
                 ],
               ),
             ),
-      title: Text(folder.name, style: TextStyle(color: color)),
+      // a name that wraps made the row grow (and broke the fixed extent): it is
+      // ellipsized like every other row of a fixed-height list now
+      title: Text(
+        folder.name,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(color: color),
+      ),
       onTap: _selectionMode ? () => _toggleSelectFolder(folder) : () => _openFolder(folder),
       onLongPress: _selectionMode ? () => _toggleSelectFolder(folder) : () => _showFolderActions(folder),
     );
-    if (!showDivider) return tile;
-    // a hairline between folders, aligned under the names: enough to tell the
-    // rows apart without drawing a box around each one
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Divider(
-          height: .5,
-          thickness: .5,
-          indent: 72,
-          endIndent: 16,
-          color: Theme.of(context).colorScheme.outlineVariant.withValues(alpha: .5),
-        ),
-        tile,
-      ],
+    // The hairline is part of the row's extent, not an extra child: the first
+    // row keeps its half pixel empty, so every row starts and ends at the same
+    // place whether or not it draws a divider.
+    return SizedBox(
+      height: _folderRowExtent(context),
+      child: Column(
+        children: [
+          SizedBox(
+            height: _folderDividerHeight,
+            child: showDivider
+                ? Divider(
+                    height: _folderDividerHeight,
+                    thickness: _folderDividerHeight,
+                    indent: 72,
+                    endIndent: 16,
+                    color: Theme.of(context).colorScheme.outlineVariant.withValues(alpha: .5),
+                  )
+                : null,
+          ),
+          Expanded(child: tile),
+        ],
+      ),
     );
   }
 
@@ -2970,14 +3312,71 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     return _sortedFolderCache;
   }
 
-  // rows of the vertical mosaic, cached until the entries, the width, the
-  // column count or a learned aspect ratio changes
+  // The cache key of a mosaic layout: the list identity, the column count, the
+  // viewport extent and the thumbnail generation. Any of these is a real layout
+  // change (a rebuild discards every learned ratio, so it must not reuse the
+  // rows), while a newly learned ratio only invalidates the tail - see
+  // `_restartIndexFor`.
+  static String _mosaicLayoutKey(List<PurerEntry> entries, double columns, double extent, int generation) => '${identityHashCode(entries)}|$columns|$extent|$generation';
+
+  // Index of the first entry whose ratio differs from the one the cached
+  // layout was built with; `entries.length` when nothing changed.
+  int _firstAspectChange(List<PurerEntry> entries, List<double> aspects) {
+    final count = math.min(entries.length, aspects.length);
+    for (var i = 0; i < count; i++) {
+      if (_aspectOf(entries[i]) != aspects[i]) return i;
+    }
+    return count;
+  }
+
+  // Index of the cached row/column holding `entryIndex`; that is the first one
+  // that may be laid out again. Rows/columns are runs of increasing indices, so
+  // the first one whose last index reaches `entryIndex` is the one.
+  static int _restartIndexFor(List<(List<int>, double)> rows, int entryIndex) {
+    for (var i = 0; i < rows.length; i++) {
+      final indices = rows[i].$1;
+      if (indices.isNotEmpty && indices.last >= entryIndex) return i;
+    }
+    return rows.length;
+  }
+
+  // Rows of the vertical mosaic. The layout is cached (see `_mosaicLayoutKey`),
+  // and a ratio learned while the user looks at it re-lays out only the rows
+  // from the first entry that actually changed: freezing the rows above keeps
+  // the tiles already on screen exactly where they are, instead of reflowing
+  // the whole mosaic every time a thumbnail decodes.
   List<(List<int>, double)> _mosaicRowsFor(List<PurerEntry> entries, double columns, double width) {
-    final key = '${identityHashCode(entries)}|$columns|$width|$_aspectsVersion';
+    final key = _mosaicLayoutKey(entries, columns, width, _thumbnailGeneration);
     final cached = _mosaicRowsCache;
-    if (cached != null && _mosaicRowsKey == key) return cached;
+    final cachedAspects = _mosaicRowsAspects;
+    final sameLayout = cached != null && cachedAspects != null && _mosaicRowsKey == key && cachedAspects.length == entries.length;
+    if (sameLayout && _mosaicRowsAspectsVersion == _aspectsVersion) return cached;
+    var rows = <(List<int>, double)>[];
+    var start = 0;
+    if (sameLayout) {
+      final changed = _firstAspectChange(entries, cachedAspects);
+      if (changed >= entries.length) {
+        // the version was bumped by an entry this layout does not use
+        _mosaicRowsAspectsVersion = _aspectsVersion;
+        return cached;
+      }
+      final restartRow = _restartIndexFor(cached, changed);
+      rows = cached.sublist(0, restartRow);
+      start = restartRow < cached.length ? cached[restartRow].$1.first : entries.length;
+    }
+    _layoutMosaicRows(rows, entries, columns: columns, width: width, start: start);
+    _mosaicRowsKey = key;
+    _mosaicRowsCache = rows;
+    _mosaicRowsAspects = [for (final entry in entries) _aspectOf(entry)];
+    _mosaicRowsAspectsVersion = _aspectsVersion;
+    return rows;
+  }
+
+  // Lays out the mosaic rows from `start`, appending to `rows`. Always begins
+  // with an empty row, so the tail is exactly what a full pass produces from
+  // that entry on. O(entries - start).
+  void _layoutMosaicRows(List<(List<int>, double)> rows, List<PurerEntry> entries, {required double columns, required double width, required int start}) {
     final targetHeight = width / columns;
-    final rows = <(List<int>, double)>[];
     var items = <int>[];
     var aspectSum = 0.0;
     void flushRow({required bool complete}) {
@@ -2992,7 +3391,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       aspectSum = 0;
     }
 
-    for (var i = 0; i < entries.length; i++) {
+    for (var i = start; i < entries.length; i++) {
       final aspect = _aspectOf(entries[i]);
       final nextWidth = (aspectSum + aspect) * targetHeight;
       if (items.isNotEmpty && nextWidth > width) {
@@ -3002,18 +3401,38 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       aspectSum += aspect;
     }
     flushRow(complete: false);
-    _mosaicRowsKey = key;
-    _mosaicRowsCache = rows;
-    return rows;
   }
 
-  // columns of the horizontal mosaic, with the same caching
+  // Columns of the horizontal mosaic, with the same cache and the same frozen
+  // prefix (a column already on screen must not move sideways either).
   List<(List<int>, double)> _horizontalColsFor(List<PurerEntry> entries, double columns, double height) {
-    final key = '${identityHashCode(entries)}|$columns|$height|$_aspectsVersion';
+    final key = _mosaicLayoutKey(entries, columns, height, _thumbnailGeneration);
     final cached = _mosaicColsCache;
-    if (cached != null && _mosaicColsKey == key) return cached;
+    final cachedAspects = _mosaicColsAspects;
+    final sameLayout = cached != null && cachedAspects != null && _mosaicColsKey == key && cachedAspects.length == entries.length;
+    if (sameLayout && _mosaicColsAspectsVersion == _aspectsVersion) return cached;
+    var cols = <(List<int>, double)>[];
+    var start = 0;
+    if (sameLayout) {
+      final changed = _firstAspectChange(entries, cachedAspects);
+      if (changed >= entries.length) {
+        _mosaicColsAspectsVersion = _aspectsVersion;
+        return cached;
+      }
+      final restartCol = _restartIndexFor(cached, changed);
+      cols = cached.sublist(0, restartCol);
+      start = restartCol < cached.length ? cached[restartCol].$1.first : entries.length;
+    }
+    _layoutMosaicCols(cols, entries, columns: columns, height: height, start: start);
+    _mosaicColsKey = key;
+    _mosaicColsCache = cols;
+    _mosaicColsAspects = [for (final entry in entries) _aspectOf(entry)];
+    _mosaicColsAspectsVersion = _aspectsVersion;
+    return cols;
+  }
+
+  void _layoutMosaicCols(List<(List<int>, double)> cols, List<PurerEntry> entries, {required double columns, required double height, required int start}) {
     final targetWidth = height / columns;
-    final cols = <(List<int>, double)>[];
     var items = <int>[];
     var invAspectSum = 0.0;
     void flushCol({required bool complete}) {
@@ -3028,7 +3447,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       invAspectSum = 0;
     }
 
-    for (var i = 0; i < entries.length; i++) {
+    for (var i = start; i < entries.length; i++) {
       final aspect = _aspectOf(entries[i]);
       final invAspect = 1.0 / (aspect > 0 ? aspect : 1.0);
       final nextHeight = (invAspectSum + invAspect) * targetWidth;
@@ -3039,34 +3458,38 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       invAspectSum += invAspect;
     }
     flushCol(complete: false);
-    _mosaicColsKey = key;
-    _mosaicColsCache = cols;
-    return cols;
   }
 
   // media sort: name, size or duration, each ascending or descending, with the
   // name as a stable tie-breaker. Durations are the ones already known from
   // extraction/playback; unknown values sort as 0.
+  //
+  // The sort keys are computed once per entry (a Schwartzian transform): the
+  // comparator used to lowercase both names on every comparison, which is
+  // O(n log n) string allocations for a folder with thousands of entries.
   static List<PurerEntry> _sortEntries(List<PurerEntry> entries, String sort) {
     final descending = sort.endsWith('Desc');
     final bySize = sort.startsWith('size');
     final byDuration = sort.startsWith('duration');
-    int compare(PurerEntry a, PurerEntry b) {
-      final nameA = (a.sourceTitle ?? a.bestTitle ?? '').toLowerCase();
-      final nameB = (b.sourceTitle ?? b.bestTitle ?? '').toLowerCase();
-      int result;
-      if (bySize) {
-        result = (a.sizeBytes ?? 0).compareTo(b.sizeBytes ?? 0);
-      } else if (byDuration) {
-        result = (settings.cloudVideoDuration(a.uri) ?? 0).compareTo(settings.cloudVideoDuration(b.uri) ?? 0);
-      } else {
-        result = nameA.compareTo(nameB);
-      }
-      if (result == 0) result = nameA.compareTo(nameB);
+    final byNumber = bySize || byDuration;
+    final keyed = [
+      for (final entry in entries)
+        (
+          entry,
+          (entry.sourceTitle ?? entry.bestTitle ?? '').toLowerCase(),
+          bySize
+              ? (entry.sizeBytes ?? 0)
+              : byDuration
+              ? (settings.cloudVideoDuration(entry.uri) ?? 0)
+              : 0,
+        ),
+    ];
+    keyed.sort((a, b) {
+      final primary = byNumber ? a.$3.compareTo(b.$3) : a.$2.compareTo(b.$2);
+      final result = primary != 0 ? primary : a.$2.compareTo(b.$2);
       return descending ? -result : result;
-    }
-
-    return [...entries]..sort(compare);
+    });
+    return [for (final item in keyed) item.$1];
   }
 
   Widget _buildListSliver(BuildContext context, List<PurerEntry> entries, bool showNames, bool showSizes, bool showDimensions) {
@@ -3074,7 +3497,14 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     final showThumbnails = context.select<Settings, bool>((s) => s.cloudShowThumbnails);
     final showVideoDuration = context.select<Settings, bool>((s) => s.cloudVideoDurationVisible);
     final showVideoPlayIcon = context.select<Settings, bool>((s) => s.cloudVideoPlayIcon);
-    return SliverList.builder(
+    // A fixed extent is what keeps the scrollbar thumb on the content in a
+    // folder with thousands of entries. It is the two-line height as soon as
+    // one of the metadata options can add a subtitle (an entry without the data
+    // still gets that height: `minTileHeight` centres its single line), and the
+    // compact one-line height while nothing would ever fill the second line.
+    final rowExtent = _listTileExtent(context, twoLine: showSizes || showDimensions || showVideoDuration);
+    return SliverFixedExtentList.builder(
+      itemExtent: rowExtent,
       itemCount: entries.length,
       itemBuilder: (context, index) {
         final entry = entries[index];
@@ -3087,6 +3517,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
         final subtitleText = [?sizeText, ?dimensionText, ?durationText].join('  ·  ');
         return ListTile(
           key: ValueKey('${entry.uri}@${settings.cloudThumbnailQuality}@$_thumbnailGeneration'),
+          minTileHeight: rowExtent,
           selected: isSelected,
           leading: SizedBox(
             width: 56,
@@ -3142,11 +3573,15 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
               ],
             ),
           ),
+          // one line each: a wrapping title would grow the row beyond its
+          // fixed extent and overflow into the next one
           title: Text(
             entry.sourceTitle ?? entry.bestTitle ?? '',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: watched ? TextStyle(color: Theme.of(context).disabledColor) : null,
           ),
-          subtitle: subtitleText.isEmpty ? null : Text(subtitleText),
+          subtitle: subtitleText.isEmpty ? null : Text(subtitleText, maxLines: 1, overflow: TextOverflow.ellipsis),
           trailing: entry.isVideo && showVideoPlayIcon ? const Icon(Icons.play_circle_outline, size: 20) : null,
           onTap: () => _openEntry(entries, entry),
           onLongPress: () => _onEntryLongPress(entry),
@@ -3656,7 +4091,11 @@ class _CloudTile extends StatelessWidget {
     }
     final tile = InkWell(onTap: onTap, onLongPress: onLongPress, child: content);
     final onDown = onImagePointerDown;
-    return onDown == null ? tile : Listener(onPointerDown: (_) => onDown(), child: tile);
+    final body = onDown == null ? tile : Listener(onPointerDown: (_) => onDown(), child: tile);
+    // One repaint boundary per tile (not per row): a per-frame animation inside
+    // a tile - a scrolling name, a sprite sheet playing - then repaints only
+    // that tile instead of the whole mosaic row it is laid out in.
+    return RepaintBoundary(child: body);
   }
 }
 

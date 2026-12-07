@@ -8,12 +8,20 @@ final ServicePolicy servicePolicy = ServicePolicy._private();
 
 class ServicePolicy {
   final StreamController<QueueState> _queueStreamController = StreamController.broadcast();
-  final Map<Object, (int, _Task)> _paused = {};
+  final Map<Object, _PausedTask> _paused = {};
   final SplayTreeMap<int, LinkedHashMap<Object, _Task>> _queues = SplayTreeMap();
   final LinkedHashMap<Object, _Task> _runningQueue = LinkedHashMap();
 
   // magic number
   static const concurrentTaskMax = 4;
+
+  // A paused task belongs to a tile that scrolled away: it is only kept so the
+  // same key can be resumed at the front when the tile comes back. Nothing ever
+  // removes it otherwise, so browsing a large library for a long time used to
+  // accumulate tens of thousands of them (each holding a key, a Completer and a
+  // closure). Past this many entries the oldest ones are dropped, and their
+  // callers get a cancellation instead of a future that never completes.
+  static const int _maxPausedTasks = 512;
 
   Stream<QueueState> get queueStream => _queueStreamController.stream;
 
@@ -54,8 +62,8 @@ class ServicePolicy {
     _Task<T> task;
     final toResume = _paused.remove(key);
     if (toResume != null) {
-      priority = toResume.$1;
-      task = toResume.$2 as _Task<T>;
+      priority = toResume.priority;
+      task = toResume.task as _Task<T>;
       taskCompleter = task.completer;
     } else {
       taskCompleter = Completer<T>();
@@ -82,8 +90,8 @@ class ServicePolicy {
   Future<T>? resume<T>(Object key) {
     final toResume = _paused.remove(key);
     if (toResume != null) {
-      final priority = toResume.$1;
-      final task = toResume.$2 as _Task<T>;
+      final priority = toResume.priority;
+      final task = toResume.task as _Task<T>;
       _enqueue(priority, key, task, front: true);
       _pickNext();
       return task.completer.future;
@@ -152,7 +160,22 @@ class ServicePolicy {
   }
 
   bool pause(Object key, Iterable<int> priorities) {
-    return _takeOut(key, priorities, (priority, task) => _paused.putIfAbsent(key, () => (priority, task)));
+    return _takeOut(key, priorities, (priority, task) {
+      _paused[key] = _PausedTask(priority, task);
+      _trimPaused();
+    });
+  }
+
+  // Bounds `_paused` (see `_maxPausedTasks`): the oldest entries belong to
+  // tiles that were recycled long ago and will never be resumed. Their callers
+  // get a `CancelledException`, which every thumbnail provider already handles,
+  // instead of a future that would never settle and a closure kept forever.
+  void _trimPaused() {
+    while (_paused.length > _maxPausedTasks) {
+      final oldest = _paused.keys.first;
+      final dropped = _paused.remove(oldest);
+      dropped?.task.completer.completeError(CancelledException());
+    }
   }
 
   bool isPaused(Object key) => _paused.containsKey(key);
@@ -163,7 +186,7 @@ class ServicePolicy {
   bool prioritize(Object key) {
     final toResume = _paused.remove(key);
     if (toResume != null) {
-      _enqueue(toResume.$1, key, toResume.$2, front: true);
+      _enqueue(toResume.priority, key, toResume.task, front: true);
       _pickNext();
       return true;
     }
@@ -192,9 +215,22 @@ class _Task<T> {
   const new(this.callback, this.completer);
 }
 
+// a task taken out of its queue because the tile that wanted it scrolled away,
+// together with the priority it has to come back at
+class _PausedTask {
+  final int priority;
+  final _Task task;
+
+  const new(this.priority, this.task);
+}
+
 class CancelledException;
 
 class ServiceCallPriority {
+  // The full-screen viewer is what the user is looking at right now, so its
+  // image must not queue behind the thumbnails of the grid that is still on
+  // screen behind it (those are a whole folder's worth of tasks).
+  static const int getFullImage = 10;
   static const int getFastThumbnail = 100;
   static const int getRegion = 150;
   static const int getSizedThumbnail = 200;

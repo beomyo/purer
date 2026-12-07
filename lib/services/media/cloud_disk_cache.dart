@@ -40,10 +40,15 @@ class CloudDiskCache {
   // bumped by `clear`: a scan that finishes afterwards must not resurrect a
   // total for a directory that no longer exists
   int _generation = 0;
-  // writes, removals, evictions and clears are serialized: they all read and
-  // rewrite `_totalBytes` and the directory, and running several at once used
-  // to corrupt the accounting (or race an eviction with a fresh write)
+  // writes, removals and clears are serialized: they all read and rewrite
+  // `_totalBytes` and the directory, and running several at once used to
+  // corrupt the accounting (or race an eviction with a fresh write)
   Future<void> _ioQueue = Future.value();
+  // the eviction in flight. It is deliberately kept OUT of `_ioQueue`: it
+  // rescans the whole directory (list + stat per file), and every tile's write
+  // used to queue behind that walk, so a burst of thumbnails stalled for
+  // seconds whenever the cache went over budget.
+  Future<void>? _evictFuture;
 
   Future<T> _serialized<T>(Future<T> Function() action) {
     final result = _ioQueue.then((_) => action());
@@ -116,7 +121,7 @@ class CloudDiskCache {
       // which a rough cache total tolerates.)
       _totalBytes = total + _pendingBytes;
       _pendingBytes = 0;
-      if (_overBudget) unawaited(_serialized(_evict));
+      if (_overBudget) _scheduleEvict();
     } catch (error) {
       debugPrint('cloud cache scan failed error=$error');
     }
@@ -143,6 +148,32 @@ class CloudDiskCache {
       return await file.exists();
     } catch (_) {
       return false;
+    }
+  }
+
+  // The first `count` bytes of a cached payload, without reading the whole
+  // file. A thumbnail copy keeps its decoded size in a 4 byte header, so
+  // deciding whether a copy is large enough used to pull the entire JPEG into
+  // memory just to read those four bytes.
+  Future<Uint8List?> readHeader(String url, int count) async {
+    if (count <= 0) return null;
+    RandomAccessFile? handle;
+    try {
+      final file = await _fileFor(url);
+      if (!await file.exists()) return null;
+      handle = await file.open();
+      final length = await handle.length();
+      if (length <= 0) return null;
+      return await handle.read(math.min(count, length));
+    } catch (error) {
+      debugPrint('cloud cache header read failed for $url error=$error');
+      return null;
+    } finally {
+      try {
+        await handle?.close();
+      } catch (_) {
+        // already closed
+      }
     }
   }
 
@@ -192,7 +223,9 @@ class CloudDiskCache {
           unawaited(_ensureTotal());
         } else {
           _totalBytes = math.max(0, total + delta);
-          if (_overBudget) await _evict();
+          // not awaited: the caller is a network slot that must be released as
+          // soon as the bytes are written, and eviction rescans the directory
+          _scheduleEvict();
         }
       } catch (error) {
         debugPrint('cloud cache write failed for $url error=$error');
@@ -219,11 +252,32 @@ class CloudDiskCache {
     });
   }
 
-  // must only be called from inside a serialized action: it rewrites the total
+  // Starts an eviction unless one is already running. Runs outside `_ioQueue`
+  // on purpose: it rescans the directory, and holding the write chain for that
+  // long made every queued thumbnail wait for the walk.
+  void _scheduleEvict() {
+    if (_unlimited || !_overBudget) return;
+    if (_evictFuture != null) return;
+    late final Future<void> future;
+    future = _evict()
+        .catchError((Object error) => debugPrint('cloud cache eviction failed error=$error'))
+        .whenComplete(() {
+          if (identical(_evictFuture, future)) _evictFuture = null;
+          // writes that landed while this ran may have pushed it over again
+          if (_overBudget) _scheduleEvict();
+        });
+    _evictFuture = future;
+  }
+
+  // rescans the directory and drops the oldest files down to the trim target.
+  // It rewrites `_totalBytes` from its own scan, so it is self correcting; a
+  // write that lands while it runs may make the total momentarily imprecise,
+  // which a cache can afford (the next scan fixes it).
   Future<void> _evict() async {
     // no budget: the scan is still useful for `usageBytes`, but nothing is
     // removed
     if (_unlimited) return;
+    final generation = _generation;
     try {
       final dir = await _cacheDir();
       final entries = <(File, FileStat)>[];
@@ -238,6 +292,9 @@ class CloudDiskCache {
           // removed while scanning
         }
       }
+      // the cache was cleared (or its budget lifted) while this ran: its
+      // result describes a directory that no longer exists
+      if (generation != _generation || _unlimited) return;
       _totalBytes = total;
       if (total <= _maxBytes) return;
       entries.sort((a, b) => a.$2.modified.compareTo(b.$2.modified));
@@ -250,6 +307,7 @@ class CloudDiskCache {
           // already gone
         }
       }
+      if (generation != _generation) return;
       _totalBytes = total;
     } catch (error) {
       debugPrint('cloud cache eviction failed error=$error');
@@ -257,13 +315,17 @@ class CloudDiskCache {
   }
 
   // applies a lowered budget right away (from the settings page)
-  Future<void> trim() {
-    if (_unlimited) return Future.value();
-    return _serialized(() async {
-      if (_unlimited) return;
-      await _ensureTotal();
-      if (_overBudget) await _evict();
-    });
+  Future<void> trim() async {
+    if (_unlimited) return;
+    await _ensureTotal();
+    if (!_overBudget) return;
+    final pending = _evictFuture;
+    if (pending != null) {
+      await pending;
+      return;
+    }
+    _scheduleEvict();
+    await _evictFuture;
   }
 
   Future<void> clear() {

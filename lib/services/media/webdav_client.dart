@@ -42,8 +42,16 @@ class WebDavClient implements CloudClient {
       '</D:propfind>';
 
   static const _listTimeout = Duration(seconds: 45);
+  // The budget of a single round trip: how long a GET may take to answer with
+  // its headers, and how long a whole PUT may take (uploads are small frames).
+  // It is deliberately not a budget for a download body: a RAW/TIFF file of
+  // tens of megabytes legitimately needs minutes on a slow link.
   static const _getTimeout = Duration(seconds: 120);
   static const _deleteTimeout = Duration(seconds: 120);
+  // A download is abandoned only when the connection stops delivering bytes
+  // for this long, so a transfer that is still making progress is never cut
+  // off, while a silent socket is still reported as a timeout.
+  static const _getIdleTimeout = Duration(seconds: 30);
 
   final CloudServer server;
 
@@ -276,15 +284,18 @@ class WebDavClient implements CloudClient {
   }
 
   @override
-  Future<Uint8List> getBytes(String url, {CloudAbort? abort}) {
+  Future<Uint8List> getBytes(
+    String url, {
+    CloudAbort? abort,
+    void Function(int cumulativeBytes, int? totalBytes)? onProgress,
+  }) {
     final requestUrl = resolve(url);
     final started = DateTime.now();
-    // deadline is scoped per attempt so a retry gets a fresh timeout instead of inheriting an aborted deadline
-    return _withRetry(() {
-      final deadline = CloudAbort();
-      final timer = Timer(_getTimeout, deadline.abort);
-      return _download(requestUrl, abort, deadline).whenComplete(timer.cancel);
-    }).then(
+    // No total deadline here: the transfer is bounded by the idle window inside
+    // `_downloadTracked`, so a large file on a slow link is never cut off while
+    // it is still arriving. A retry starts with a fresh window because the
+    // window belongs to the attempt, not to the caller.
+    return _withRetry(() => _download(requestUrl, abort, onProgress)).then(
       (bytes) {
         _log('GET', requestUrl.toString(), status: 200, bytes: bytes.length, elapsed: DateTime.now().difference(started));
         return bytes;
@@ -301,18 +312,27 @@ class WebDavClient implements CloudClient {
     );
   }
 
-  Future<Uint8List> _download(Uri requestUrl, CloudAbort? caller, CloudAbort deadline) async {
+  Future<Uint8List> _download(
+    Uri requestUrl,
+    CloudAbort? caller,
+    void Function(int cumulativeBytes, int? totalBytes)? onProgress,
+  ) async {
     // registered with the traffic monitor so the log page can show a transfer
     // even after the tile that asked for it gave up
     final transfer = cloudTraffic.begin('GET', requestUrl.toString());
     try {
-      return await _downloadTracked(requestUrl, caller, deadline, transfer);
+      return await _downloadTracked(requestUrl, caller, transfer, onProgress);
     } finally {
       cloudTraffic.finish(transfer);
     }
   }
 
-  Future<Uint8List> _downloadTracked(Uri requestUrl, CloudAbort? caller, CloudAbort deadline, int transfer) async {
+  Future<Uint8List> _downloadTracked(
+    Uri requestUrl,
+    CloudAbort? caller,
+    int transfer,
+    void Function(int cumulativeBytes, int? totalBytes)? onProgress,
+  ) async {
     final request = http.Request('GET', requestUrl)..headers.addAll(requestHeaders);
     http.StreamedResponse response;
     try {
@@ -339,18 +359,20 @@ class WebDavClient implements CloudClient {
 
     final builder = BytesBuilder(copy: false);
     try {
-      // leaving this loop (including by throwing) cancels the subscription,
-      // which closes the connection; timeout on chunks prevents silent socket stall
-      await for (final chunk in response.stream.timeout(const Duration(seconds: 30))) {
+      // Leaving this loop (including by throwing) cancels the subscription,
+      // which closes the connection. The timeout is an *idle* one: every chunk
+      // restarts it, so a large file on a slow link keeps going as long as it
+      // keeps arriving, and only a socket that goes silent is reported as a
+      // stall (408, through `_TransportError` below).
+      // the server announces the size often enough that the viewer can show a
+      // real percentage instead of an indeterminate spinner
+      final total = response.contentLength;
+      await for (final chunk in response.stream.timeout(_getIdleTimeout)) {
         if (caller?.aborted ?? false) {
           throw const CloudAbortException();
         }
-        if (deadline.aborted) {
-          // not a stale connection: do not let the retry wrapper start the
-          // whole transfer again
-          throw const CloudException('服务器响应超时', statusCode: 408);
-        }
         builder.add(chunk);
+        onProgress?.call(builder.length, total);
         cloudTraffic.addBytes(transfer, chunk.length);
       }
     } on TimeoutException catch (e) {

@@ -41,10 +41,18 @@ class CloudImageLoader {
   static const int _maxOriginalThumbnailDim = 3072;
   static const int _minFullImageDim = 1024;
   // the viewer can zoom up to 6x: decoding at barely more than one screen
-  // width made text unreadable as soon as the user pinched in
+  // width made text unreadable as soon as the user pinched in.
+  //
+  // The three full-image caps have to grow monotonically, otherwise the quality
+  // choice lies to the user: 'original' used to be capped at the same 4096 as
+  // 'standard' (identical on any phone) while 'high' allowed 5120, so asking for
+  // the original resolution actually got a *smaller* picture than 'high'.
   static const int _maxFullImageDim = 4096;
   static const int _maxHighFullImageDim = 5120;
-  static const int _maxOriginalFullImageDim = 4096;
+  // not truly native: a hard cap keeps a 50MP+ file from allocating hundreds of
+  // megabytes in one go, and the decoded bitmap budget then decides how many of
+  // them stay cached
+  static const int _maxOriginalFullImageDim = 6144;
 
   // a thumbnail and the viewer can ask for the same file at the same time;
   // share the download instead of fetching it twice
@@ -57,21 +65,133 @@ class CloudImageLoader {
   // same URL is shared, and aborting it would fail the picture it is opening
   final Set<String> _protected = {};
 
+  // A URL that answered with a terminal status keeps answering the same way for
+  // a while. Every tile retries its thumbnail up to 4 times and evicts the
+  // entry first, so a folder of 2000 pictures on a server that answers 403 used
+  // to mean up to 20000 full downloads. Remembering the answer makes those
+  // retries cost nothing.
+  static const Duration _negativeTtl = Duration(minutes: 10);
+  final Map<String, _NegativeEntry> _negative = {};
+
+  // One host can refuse everything at once (a wrong cookie, an offline NAS, a
+  // rate limit). Counting consecutive failures per host and stopping requests
+  // for a short window is what keeps a folder of tiles from multiplying the
+  // same failure by its picture count.
+  static const int _breakerThreshold = 6;
+  static const Duration _breakerCooldown = Duration(seconds: 60);
+  final Map<String, _HostHealth> _hosts = {};
+
+  static String hostKeyFor(String url) {
+    final server = cloudRegistry.serverForUrl(url);
+    if (server != null) return server.id;
+    try {
+      final uri = Uri.parse(url);
+      if (uri.host.isEmpty) return '';
+      return '${uri.scheme}://${uri.host}:${uri.port}';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  // the status a recent failure of this URL answered with, or null
+  int? _negativeStatus(String url) {
+    final entry = _negative[url];
+    if (entry == null) return null;
+    if (DateTime.now().isAfter(entry.until)) {
+      _negative.remove(url);
+      return null;
+    }
+    return entry.statusCode;
+  }
+
+  bool _breakerOpen(String host) {
+    final health = _hosts[host];
+    if (health == null) return false;
+    final until = health.openUntil;
+    if (until == null) return false;
+    if (DateTime.now().isBefore(until)) return true;
+    // the window passed: close it and give the server a fresh chance
+    health.openUntil = null;
+    health.failures = 0;
+    return false;
+  }
+
+  void _recordSuccess(String url) {
+    _negative.remove(url);
+    final host = hostKeyFor(url);
+    final health = _hosts[host];
+    if (health == null) return;
+    health.failures = 0;
+    health.openUntil = null;
+    if (health.failures == 0 && health.openUntil == null) _hosts.remove(host);
+  }
+
+  void _recordFailure(String url, Object error) {
+    // the folder was left (or the tile scrolled away): not the server's fault
+    if (error is CloudAbortException || error is CancelledException) return;
+    final status = error is CloudException ? error.statusCode : null;
+    if (status != null && _isTerminal(status)) {
+      if (_negative.length >= 4000) _negative.remove(_negative.keys.first);
+      _negative[url] = _NegativeEntry(status, DateTime.now().add(_negativeTtl));
+    }
+    // a missing or forbidden *file* says nothing about the host; an expired
+    // credential, a rate limit, a timeout or a 5xx does
+    final affectsHost = status == null || status == 401 || status == 403 || status == 408 || status == 429 || status >= 500;
+    if (!affectsHost) return;
+    final host = hostKeyFor(url);
+    if (host.isEmpty) return;
+    final health = _hosts.putIfAbsent(host, _HostHealth.new);
+    health.failures++;
+    if (health.failures >= _breakerThreshold && health.openUntil == null) {
+      health.openUntil = DateTime.now().add(_breakerCooldown);
+      purerLog.warn(PurerLogCategory.network, '取图连续失败，暂停该服务 ${PurerLog.redactUrl(url)} failures=${health.failures}');
+    }
+    // bound the map over a long session on many services
+    if (_hosts.length > 64) {
+      final stale = _hosts.entries.where((e) => e.value.openUntil == null && e.value.failures == 0).map((e) => e.key).toList();
+      for (final key in stale) {
+        _hosts.remove(key);
+      }
+    }
+  }
+
+  static bool _isTerminal(int status) => status == 401 || status == 403 || status == 404 || status == 405;
+
   // `cancelable: false` marks a download another caller cannot lose (the
   // viewer); `abandon` then leaves it running even if the thumbnail side does
-  // not need it any more
-  Future<Uint8List> bytesFor(String url, {bool cancelable = true}) {
+  // not need it any more.
+  //
+  // `persistOriginal: false` is the tile path: a mosaic only ever shows a
+  // bounded decode, so keeping the full original (a 12MP JPEG is about 5 MB)
+  // would fill the disk budget with pictures whose small copy is already
+  // written separately. Only the viewer and an explicit "download" keep the
+  // original bytes.
+  Future<Uint8List> bytesFor(
+    String url, {
+    bool cancelable = true,
+    bool persistOriginal = true,
+    void Function(int cumulativeBytes, int? totalBytes)? onProgress,
+  }) {
     if (!cancelable) _protected.add(url);
+    if (onProgress != null) {
+      // one transfer is shared by every caller of the same URL, and the tile
+      // usually asks first: the viewer that joins it still has to be able to
+      // show the progress of the download it became part of
+      _progressOf.putIfAbsent(url, () => []).add(onProgress);
+    }
     final pending = _inflight[url];
     if (pending != null) return pending;
     final abort = CloudAbort();
     _aborts[url] = abort;
-    final future = _loadBytes(url, abort);
+    final future = _loadBytes(url, abort, persistOriginal: persistOriginal);
     _inflight[url] = future;
     return future.whenComplete(() {
       // only clear our own entries: an aborted transfer completes after a new
       // request for the same URL may already have replaced them
-      if (identical(_inflight[url], future)) _inflight.remove(url);
+      if (identical(_inflight[url], future)) {
+        _inflight.remove(url);
+        _progressOf.remove(url);
+      }
       if (identical(_aborts[url], abort)) {
         _aborts.remove(url);
         _protected.remove(url);
@@ -79,30 +199,61 @@ class CloudImageLoader {
     });
   }
 
+  // callers waiting for the progress of the download of a URL (see `bytesFor`)
+  final Map<String, List<void Function(int, int?)>> _progressOf = {};
+
+  void _reportProgress(String url, int cumulativeBytes, int? totalBytes) {
+    final listeners = _progressOf[url];
+    if (listeners == null || listeners.isEmpty) return;
+    for (final listener in listeners) {
+      listener(cumulativeBytes, totalBytes);
+    }
+  }
+
   // drops the downloads belonging to entries the user left. The transfer is
   // aborted at the socket level so the next folder's listing does not queue
   // behind it. A later request for the same URL starts over. A download the
-  // viewer is waiting on is left alone.
-  void abandon(Iterable<String> urls) {
+  // viewer is waiting on is left alone, unless `force` is set: the viewer
+  // itself calls that when it closes, because nothing can show those pictures
+  // any more.
+  void abandon(Iterable<String> urls, {bool force = false}) {
     for (final url in urls) {
-      if (_protected.contains(url)) continue;
+      if (!force && _protected.contains(url)) continue;
       final abort = _aborts.remove(url);
       if (abort == null) continue;
       _inflight.remove(url);
+      _protected.remove(url);
       abort.abort();
     }
   }
 
-  Future<Uint8List> _loadBytes(String url, CloudAbort abort) async {
+  Future<Uint8List> _loadBytes(String url, CloudAbort abort, {bool persistOriginal = true}) async {
     final cached = await cloudDiskCache.get(url);
     if (cached != null) return cached;
+
+    // fail fast instead of paying for a request that just answered with the
+    // same refusal (see `_negative` / the per-host breaker above)
+    final refused = _negativeStatus(url);
+    if (refused != null) {
+      throw CloudException('该文件暂时无法读取', statusCode: refused);
+    }
+    if (_breakerOpen(hostKeyFor(url))) {
+      throw const CloudException('服务器暂时不可用，稍后自动重试', statusCode: 503);
+    }
 
     final client = cloudRegistry.clientForUrl(url);
     if (client == null) {
       throw const CloudException('没有为该地址配置云服务');
     }
-    final bytes = await client.getBytes(url, abort: abort);
-    if (bytes.isNotEmpty) {
+    final Uint8List bytes;
+    try {
+      bytes = await client.getBytes(url, abort: abort, onProgress: (cumulative, total) => _reportProgress(url, cumulative, total));
+    } catch (error) {
+      _recordFailure(url, error);
+      rethrow;
+    }
+    _recordSuccess(url);
+    if (bytes.isNotEmpty && persistOriginal) {
       await cloudDiskCache.put(url, bytes);
     }
     return bytes;
@@ -177,7 +328,9 @@ class CloudImageLoader {
             await evictCloudThumbnailCopy(request.uri);
           }
         }
-        final bytes = await bytesFor(request.uri);
+        // the original is not kept on disk for a tile: the small copy written
+        // by `cacheCloudThumbnailCopy` is what a revisit decodes
+        final bytes = await bytesFor(request.uri, persistOriginal: false);
         try {
           return await decodeBounded(
             bytes,
@@ -218,7 +371,9 @@ class CloudImageLoader {
     };
     return servicePolicy.call(
       () async {
-        final bytes = await bytesFor(request.uri, cancelable: false);
+        // forward the download progress: the viewer shows a real percentage for
+        // a large original instead of an indeterminate spinner for ten seconds
+        final bytes = await bytesFor(request.uri, cancelable: false, onProgress: request.onBytesReceived);
         try {
           return await decodeBounded(bytes, decode, maxDim);
         } catch (_) {
@@ -228,7 +383,10 @@ class CloudImageLoader {
           rethrow;
         }
       },
-      priority: ServiceCallPriority.normal,
+      // the viewer is what the user is looking at right now: it must not queue
+      // behind the thumbnails of the grid still mounted behind it, which used
+      // to make opening a picture slower than the thumbnails it was covering
+      priority: ServiceCallPriority.getFullImage,
       // one request per file and decode size, even when the viewer and a
       // prefetch ask together (a quality change must not reuse the old codec)
       key: '${request.uri}@$maxDim',
@@ -243,6 +401,22 @@ class CloudImageLoader {
   }
 }
 
+// a URL that answered with a terminal status, kept until `until`
+class _NegativeEntry {
+  final int statusCode;
+  final DateTime until;
+
+  const new(this.statusCode, this.until);
+}
+
+// consecutive failures of one service, and until when it is left alone
+class _HostHealth {
+  int failures = 0;
+  DateTime? openUntil;
+
+  new();
+}
+
 final cloudImageLoader = CloudImageLoader();
 
 // ---- small thumbnail copies ----
@@ -254,9 +428,15 @@ final cloudImageLoader = CloudImageLoader();
 // magnitude more pictures and coming back to a folder needs no download.
 const String _thumbCopyDataPrefix = 'thumb-copy:';
 const String _thumbCopyMetaPrefix = 'thumb-copy-meta:';
-// above this the copy is resized down: a larger copy would cost more CPU and
-// disk for a tile that is rarely shown that large
-const int _thumbCopyMaxDim = 1600;
+// Above this the copy is resized down: a larger copy would cost more CPU and
+// disk for a tile that is rarely shown that large.
+//
+// It has to stay above the largest decode a tile can ask for, though: a tile no
+// longer keeps the original on disk (only this copy), so a copy smaller than
+// the tile's decode size would make every revisit download the file again. 2048
+// covers the 'standard' and 'high' qualities at any tile size; only a
+// full-width tile at the 'original' quality can still be larger.
+const int _thumbCopyMaxDim = 2048;
 // at most this many copies wait for the next idle moment, so browsing a large
 // folder never holds hundreds of decoded images (or encodes) at once
 const int _thumbCopyMaxPending = 3;
@@ -299,21 +479,35 @@ int _thumbCopyDimOf(Uint8List? data) {
   return (dim > 0 && dim <= _thumbCopyMaxDim * 2) ? dim : 0;
 }
 
+// `_thumbCopyDims` is an LRU, not a FIFO: a copy that keeps being read must not
+// be the first one dropped. Re-inserting moves the key to the end of the
+// insertion order, which is the eviction order here.
 void _rememberThumbCopyDim(String uri, int dim) {
-  if (!_thumbCopyDims.containsKey(uri) && _thumbCopyDims.length >= 4000) {
-    // insertion order is the access order here: drop the oldest size instead
-    // of forgetting every size at once (which made each tile re-read the file)
+  _thumbCopyDims.remove(uri);
+  if (_thumbCopyDims.length >= 4000) {
+    // drop the least recently used size instead of forgetting every size at
+    // once (which made each tile re-read the file)
     _thumbCopyDims.remove(_thumbCopyDims.keys.first);
   }
   _thumbCopyDims[uri] = dim;
 }
 
+void _touchThumbCopyDim(String uri) {
+  final dim = _thumbCopyDims.remove(uri);
+  if (dim != null) _thumbCopyDims[uri] = dim;
+}
+
 Future<int> _thumbCopyDim(String uri) async {
   final cached = _thumbCopyDims[uri];
-  if (cached != null) return cached;
-  final data = await cloudDiskCache.get(_thumbCopyDataKey(uri));
-  final dim = _thumbCopyDimOf(data);
-  if (data != null && dim == 0) {
+  if (cached != null) {
+    _touchThumbCopyDim(uri);
+    return cached;
+  }
+  // only the header is needed to learn the size: pulling the whole copy into
+  // memory for four bytes was the cost of every revisit past 4000 pictures
+  final header = await cloudDiskCache.readHeader(_thumbCopyDataKey(uri), _thumbCopyHeaderBytes + 2);
+  final dim = _thumbCopyDimOf(header);
+  if (header != null && dim == 0) {
     // a payload without the header (written by an older version): drop it so
     // the next displayed copy replaces it
     await evictCloudThumbnailCopy(uri);
@@ -327,7 +521,10 @@ Future<Uint8List?> _smallThumbnailOf(String uri, int maxDim) async {
   final known = _thumbCopyDims[uri];
   // the memoized size is only a hint (and saves the file read when the copy is
   // known to be too small); the payload itself decides
-  if (known != null && (known <= 0 || known < maxDim * 0.7)) return null;
+  if (known != null) {
+    _touchThumbCopyDim(uri);
+    if (known <= 0 || known < maxDim * 0.7) return null;
+  }
   final data = await cloudDiskCache.get(_thumbCopyDataKey(uri));
   if (data == null) {
     // the payload was evicted while the in-memory size stayed: forget it,
@@ -410,17 +607,36 @@ void _drainThumbCopyJobs() {
 
 Future<void> _encodeThumbCopy(_ThumbCopyJob job) async {
   final image = job.image;
+  ui.Image? scaled;
   try {
     final width = image.width;
     final height = image.height;
     final longest = math.max(width, height);
     final scale = longest > job.targetDim ? job.targetDim / longest : 1.0;
-    final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+    final targetWidth = math.max(1, (width * scale).round());
+    final targetHeight = math.max(1, (height * scale).round());
+    // Scale on the GPU *before* reading the pixels back. A 2048 px tile copied
+    // to a 1600 px thumbnail used to read 16 MB out of the raster surface and
+    // move all of it into the isolate, only to throw most of it away in
+    // `copyResize`.
+    ui.Image source = image;
+    if (targetWidth != width || targetHeight != height) {
+      final recorder = ui.PictureRecorder();
+      ui.Canvas(recorder).drawImageRect(
+        image,
+        ui.Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+        ui.Rect.fromLTWH(0, 0, targetWidth.toDouble(), targetHeight.toDouble()),
+        ui.Paint()..filterQuality = ui.FilterQuality.medium,
+      );
+      scaled = await recorder.endRecording().toImage(targetWidth, targetHeight);
+      source = scaled;
+    }
+    final data = await source.toByteData(format: ui.ImageByteFormat.rawRgba);
     if (data == null) return;
     final rgba = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
-    final jpeg = await Isolate.run(() => _encodeThumbnailJpeg(rgba, width, height, scale));
+    final jpeg = await Isolate.run(() => _encodeThumbnailJpeg(rgba, targetWidth, targetHeight));
     if (jpeg == null || jpeg.isEmpty) return;
-    final encodedDim = (longest * scale).round();
+    final encodedDim = math.max(targetWidth, targetHeight);
     if ((_thumbCopyDims[job.uri] ?? 0) >= encodedDim) return;
     // the user can turn the disk cache off (or clear it) while the isolate
     // encodes: writing the copy back then would resurrect what was dropped
@@ -435,6 +651,7 @@ Future<void> _encodeThumbCopy(_ThumbCopyJob job) async {
   } catch (error) {
     purerLog.debug(PurerLogCategory.thumbnail, '缓存缩略图副本失败 ${PurerLog.redactUrl(job.uri)} error=$error');
   } finally {
+    scaled?.dispose();
     image.dispose();
     _thumbCopyQueued.remove(job.uri);
   }
@@ -468,10 +685,11 @@ void resetCloudThumbnailCaches() {
   }
 }
 
-// runs in a separate isolate
-Uint8List? _encodeThumbnailJpeg(Uint8List rgba, int width, int height, double scale) {
+// runs in a separate isolate. The pixels already have their final size (the
+// scaling happens on the GPU before the readback), so this only encodes.
+Uint8List? _encodeThumbnailJpeg(Uint8List rgba, int width, int height) {
   try {
-    var image = img.Image.fromBytes(
+    final image = img.Image.fromBytes(
       width: width,
       height: height,
       bytes: rgba.buffer,
@@ -479,14 +697,6 @@ Uint8List? _encodeThumbnailJpeg(Uint8List rgba, int width, int height, double sc
       numChannels: 4,
       order: img.ChannelOrder.rgba,
     );
-    if (scale < 0.98) {
-      image = img.copyResize(
-        image,
-        width: math.max(1, (width * scale).round()),
-        height: math.max(1, (height * scale).round()),
-        interpolation: img.Interpolation.average,
-      );
-    }
     return Uint8List.fromList(img.encodeJpg(image, quality: 85));
   } catch (_) {
     return null;
@@ -877,8 +1087,13 @@ Future<(ui.Image, int, int)?> loadCloudSpriteSheet(String uri, {required int cel
 }
 
 // drops the downloads of entries the user has left (a folder change), so they
-// stop competing with the listing of the folder being opened
-void abandonCloudImages(Iterable<String> uris) => cloudImageLoader.abandon(uris);
+// stop competing with the listing of the folder being opened.
+//
+// `force` also drops the transfers that were started with `cancelable: false`
+// (the full-screen viewer's). The viewer passes it when it closes: nothing can
+// display those pictures any more, so leaving them running only burns traffic
+// and keeps the grid behind it busy.
+void abandonCloudImages(Iterable<String> uris, {bool force = false}) => cloudImageLoader.abandon(uris, force: force);
 
 // whether a thumbnail already exists for this video, locally or in the shared
 // mirror, without downloading anything
@@ -1030,10 +1245,17 @@ class CloudAwareMediaFetchService implements MediaFetchService {
   // the looping animation replays at a fixed rate set by the user (default 2
   // frames/s), independent of the video duration
   static const _durationProbeTimeout = Duration(seconds: 20);
-  // at most this many frame extractions run at once. The tile path and the
+  // At most this many frame extractions run at once. The tile path and the
   // scraper share this budget, on top of the per-folder rate limit, so
   // browsing and scraping never multiply the load on the server.
-  static const int _videoExtractionMax = 4;
+  //
+  // It used to equal `ServicePolicy.concurrentTaskMax`, and the native read a
+  // single extraction performs takes one of those same global slots
+  // (`getThumbnailBytes` is queued at `getVideoThumbnail`). Four extractions
+  // therefore occupied every slot for up to the 45 s timeout, and the image
+  // thumbnails of the folder being looked at could not start at all. Keeping
+  // three slots free is what makes the grid paint while videos are extracted.
+  static const int _videoExtractionMax = ServicePolicy.concurrentTaskMax - 3;
   int _videoExtractionRunning = 0;
   final Queue<Completer<void>> _videoExtractionWaiters = Queue();
   // shared-cache uploads started by a tile, so a scrape can wait for them

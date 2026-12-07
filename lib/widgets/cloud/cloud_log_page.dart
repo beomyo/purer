@@ -11,6 +11,7 @@ import 'package:purer/utils/file_utils.dart';
 import 'package:purer/widgets/common/basic/info_tooltip.dart';
 import 'package:purer/widgets/common/basic/scaffold.dart';
 import 'package:purer/widgets/common/extensions/build_context.dart';
+import 'package:purer/widgets/dialogs/destructive_confirm.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -343,21 +344,16 @@ class _CloudLogPageState extends State<CloudLogPage> {
   }
 
   Future<void> _clear(BuildContext context) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(context.l10n.cloudLogClear),
-        content: Text(context.l10n.cloudLogClearConfirmation),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: Text(context.l10n.webdavActionCancel)),
-          TextButton(onPressed: () => Navigator.pop(context, true), child: Text(context.l10n.cloudLogClear)),
-        ],
-      ),
+    final l10n = context.l10n;
+    final confirmed = await confirmDestructive(
+      context,
+      title: l10n.cloudLogClear,
+      message: l10n.cloudLogClearConfirmation,
+      confirmLabel: l10n.cloudLogClear,
     );
-    if (confirmed ?? false) {
-      purerLog.clear();
-      setState(() {});
-    }
+    if (!confirmed) return;
+    purerLog.clear();
+    setState(() {});
   }
 }
 

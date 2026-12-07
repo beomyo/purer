@@ -26,6 +26,7 @@ class StorageHandler(private val context: Context) : MethodCallHandler {
             "getDataUsage" -> ioScope.launch { safe(call, result, ::getDataUsage) }
             "getStorageVolumes" -> ioScope.launch { safe(call, result, ::getStorageVolumes) }
             "getCacheDirectory" -> ioScope.launch { safe(call, result, ::getCacheDirectory) }
+            "getFilesDirectory" -> ioScope.launch { safe(call, result, ::getFilesDirectory) }
             "getUntrackedTrashPaths" -> ioScope.launch { safe(call, result, ::getUntrackedTrashPaths) }
             "getUntrackedVaultPaths" -> ioScope.launch { safe(call, result, ::getUntrackedVaultPaths) }
             "getVaultRoot" -> ioScope.launch { safe(call, result, ::getVaultRoot) }
@@ -122,6 +123,21 @@ class StorageHandler(private val context: Context) : MethodCallHandler {
             return
         }
 
+        result.success(dir.path)
+    }
+
+    /**
+     * The app's private files directory (not the cache): data written here is
+     * not wiped by "clear cache" and survives until the app is uninstalled.
+     * Bulk viewing progress lives here, next to the SharedPreferences file it
+     * replaced.
+     */
+    private fun getFilesDirectory(call: MethodCall, result: MethodChannel.Result) {
+        val dir = context.filesDir
+        if (dir == null) {
+            result.error("getFilesDirectory-null", "context files dir is null", null)
+            return
+        }
         result.success(dir.path)
     }
 

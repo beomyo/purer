@@ -159,9 +159,12 @@ void main() {
     expect(uc.createdFolders.where((n) => n == '缓存').length, 1);
   });
 
-  test('an unnamed account gets an id suffix so two accounts do not collide', () async {
-    // `displayName` falls back to the kind ("UC"), so two unnamed UC accounts
-    // would mirror to the same folder; the id keeps them apart
+  test('two unnamed UC accounts keep their own mirror folder', () async {
+    // `displayName` falls back to the kind ("UC"). A single unnamed account is
+    // mirrored under that bare kind name (so the desktop scraper's folder is
+    // reused), and the id comes back as a suffix only when several unnamed
+    // accounts of the same kind would otherwise land in the same folder. Either
+    // way the two accounts must never share one mirror.
     final unnamed = CloudServer(id: 'nuc2', name: '', type: CloudServerType.uc, cookie: 'x=1');
     expect(unnamed.displayName, 'UC');
     // the mirror path is built from the account, so the public check is that

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:purer/model/source/cloud/cloud_server.dart';
+import 'package:purer/services/media/cloud_progress_store.dart';
 import 'package:purer_model/purer_model.dart';
 
 // per folder viewing progress. A folder holding mostly images tracks how many
@@ -26,9 +27,55 @@ mixin CloudSettings on SettingsAccess {
   // a folder with more distinct images than this is rare; the old 6000 cap was
   // common enough that such folders could never be reported as complete
   static const int _maxLoadedPerFolder = 20000;
-  // a hard bound on the total progress data: the whole map is stored as one
-  // string list in SharedPreferences, so it must not grow with the library
+  // a hard bound on the total progress data: it is stored as one string list,
+  // so it must not grow with the library
   static const int _maxTotalLoadedHashes = 200000;
+
+  // ---- bulk progress storage ----
+  //
+  // Viewing progress, playback positions, visited folders, learned dimensions
+  // and scroll offsets are bulk data (the hash sets alone can hold 200 000
+  // entries). They live in `CloudProgressStore`, a single JSON file that is
+  // written in the background, instead of in the preferences: every one of
+  // those rows used to rewrite the whole preferences file, and a cold start
+  // parsed all of it synchronously before the first frame.
+  //
+  // These three helpers are the only way that data is read or written, so the
+  // two storages cannot drift apart.
+  List<String> _bulkRows(String key) => cloudProgressStore.rows(key) ?? const [];
+
+  void _setBulkRows(String key, List<String>? rows, {bool notify = true}) {
+    if (!notify) {
+      cloudProgressStore.setRows(key, rows);
+      return;
+    }
+    final previous = _bulkRows(key);
+    cloudProgressStore.setRows(key, rows);
+    final next = rows ?? const <String>[];
+    if (!hasValueChanged(previous, next)) return;
+    notifyKeyChange(key, previous, next);
+    notifyListeners();
+  }
+
+  // Reads the bulk store. Called once from the startup sequence, before any
+  // page is built, so a folder listing cannot be recorded into an empty map;
+  // it also migrates whatever the preferences still hold from a previous
+  // version and drops it from there.
+  Future<void> loadCloudProgress() async {
+    await cloudProgressStore.load(
+      legacyReader: getStringList,
+      legacyKeys: () => [
+        SettingKeys.cloudFolderStatsKey,
+        SettingKeys.cloudVisitedFoldersKey,
+        SettingKeys.cloudVideoPositionsKey,
+        SettingKeys.cloudImageDimensionsKey,
+        SettingKeys.cloudFolderScrollPositionsKey,
+      ],
+      legacyRemover: (key) async {
+        await store.remove(key);
+      },
+    );
+  }
 
   // auto browse limits, shared by the getters, the browsers' option sheets and
   // the custom value dialogs, so an accepted input never reads back as another
@@ -528,11 +575,11 @@ mixin CloudSettings on SettingsAccess {
   set cloudVideoPlayIcon(bool newValue) => set(SettingKeys.cloudVideoPlayIconKey, newValue);
 
   // URLs of folders already opened and of media already played, rendered dimmed
-  List<String> get cloudVisited => getStringList(SettingKeys.cloudVisitedFoldersKey) ?? const [];
+  List<String> get cloudVisited => _bulkRows(SettingKeys.cloudVisitedFoldersKey);
 
   set cloudVisited(List<String> newValue) {
     _visitedLookup = null;
-    set(SettingKeys.cloudVisitedFoldersKey, newValue);
+    _setBulkRows(SettingKeys.cloudVisitedFoldersKey, newValue);
   }
 
   // O(1) lookup for the per-tile "watched"/dimmed check
@@ -612,7 +659,7 @@ mixin CloudSettings on SettingsAccess {
     final cached = _folderStatsCache;
     if (cached != null) return cached;
     final map = <String, CloudFolderStats>{};
-    for (final row in getStringList(SettingKeys.cloudFolderStatsKey) ?? const <String>[]) {
+    for (final row in _bulkRows(SettingKeys.cloudFolderStatsKey)) {
       final parts = row.split('\t');
       if (parts.length < 5) continue;
       final totalImages = int.tryParse(parts[1]) ?? 0;
@@ -775,8 +822,8 @@ mixin CloudSettings on SettingsAccess {
     _folderStatsFlushTimer = null;
     _folderStatsDirty = false;
     _visitedLookup = null;
-    set(SettingKeys.cloudFolderStatsKey, null);
-    set(SettingKeys.cloudVisitedFoldersKey, null);
+    _setBulkRows(SettingKeys.cloudFolderStatsKey, null);
+    _setBulkRows(SettingKeys.cloudVisitedFoldersKey, null);
     clearCloudFolderScrolls();
   }
 
@@ -823,7 +870,7 @@ mixin CloudSettings on SettingsAccess {
     final cached = _scrollPositionsCache;
     if (cached != null) return cached;
     final map = <String, double>{};
-    for (final row in getStringList(SettingKeys.cloudFolderScrollPositionsKey) ?? const <String>[]) {
+    for (final row in _bulkRows(SettingKeys.cloudFolderScrollPositionsKey)) {
       final index = row.lastIndexOf('\t');
       if (index <= 0) continue;
       final offset = double.tryParse(row.substring(index + 1));
@@ -859,7 +906,7 @@ mixin CloudSettings on SettingsAccess {
     final rows = [
       for (final entry in _scrollPositions.entries) '${entry.key}\t${entry.value.toStringAsFixed(1)}',
     ];
-    store.setStringList(SettingKeys.cloudFolderScrollPositionsKey, rows);
+    _setBulkRows(SettingKeys.cloudFolderScrollPositionsKey, rows, notify: false);
   }
 
   void clearCloudFolderScrolls() {
@@ -867,7 +914,7 @@ mixin CloudSettings on SettingsAccess {
     _scrollPositionsFlushTimer?.cancel();
     _scrollPositionsFlushTimer = null;
     _scrollPositionsDirty = false;
-    set(SettingKeys.cloudFolderScrollPositionsKey, null);
+    _setBulkRows(SettingKeys.cloudFolderScrollPositionsKey, null);
   }
 
   void _scheduleFolderStatsFlush() {
@@ -900,7 +947,7 @@ mixin CloudSettings on SettingsAccess {
     rows.removeWhere((row) => row.isEmpty);
     // write silently: this runs every few seconds while thumbnails load, and a
     // notification would rebuild every settings listener for no visible change
-    store.setStringList(SettingKeys.cloudFolderStatsKey, rows);
+    _setBulkRows(SettingKeys.cloudFolderStatsKey, rows, notify: false);
   }
 
   static String _folderStatsRow(String key, CloudFolderStats stats) {
@@ -964,7 +1011,7 @@ mixin CloudSettings on SettingsAccess {
   Map<String, (int, int)> get _cloudVideoPositions {
     final cached = _videoPositionsCache;
     if (cached != null) return cached;
-    final stored = getStringList(SettingKeys.cloudVideoPositionsKey) ?? const [];
+    final stored = _bulkRows(SettingKeys.cloudVideoPositionsKey);
     final map = <String, (int, int)>{};
     for (final entry in stored) {
       final parts = entry.split('\t');
@@ -1047,14 +1094,14 @@ mixin CloudSettings on SettingsAccess {
     // keep the most recently watched entries, not the oldest
     final capped = entries.length > 4000 ? entries.sublist(entries.length - 4000) : entries;
     _videoPositionsCache = Map.fromEntries(capped);
-    store.setStringList(SettingKeys.cloudVideoPositionsKey, [for (final e in capped) '${e.key}\t${e.value.$1}\t${e.value.$2}']);
+    _setBulkRows(SettingKeys.cloudVideoPositionsKey, [for (final e in capped) '${e.key}\t${e.value.$1}\t${e.value.$2}'], notify: false);
     notifyKeyChange(SettingKeys.cloudVideoPositionsKey, null, null);
   }
 
   Map<String, (int, int)> get _cloudImageDimensions {
     final cached = _imageDimensionsCache;
     if (cached != null) return cached;
-    final stored = getStringList(SettingKeys.cloudImageDimensionsKey) ?? const [];
+    final stored = _bulkRows(SettingKeys.cloudImageDimensionsKey);
     final map = <String, (int, int)>{};
     for (final entry in stored) {
       final parts = entry.split('\t');
@@ -1092,7 +1139,7 @@ mixin CloudSettings on SettingsAccess {
     final entries = map.entries.toList();
     final capped = entries.length > 4000 ? entries.sublist(entries.length - 4000) : entries;
     _imageDimensionsCache = Map.fromEntries(capped);
-    store.setStringList(SettingKeys.cloudImageDimensionsKey, [for (final e in capped) '${e.key}\t${e.value.$1}\t${e.value.$2}']);
+    _setBulkRows(SettingKeys.cloudImageDimensionsKey, [for (final e in capped) '${e.key}\t${e.value.$1}\t${e.value.$2}'], notify: false);
   }
 
   // last opened location, to restore the page on the next launch

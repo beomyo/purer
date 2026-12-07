@@ -28,5 +28,11 @@ void main() {
 
     expect(find.text('the explanation'), findsOneWidget);
     expect(value, isFalse);
+
+    // the icon looks small but the tap target is the 48dp minimum: the drawn
+    // icon is the only way to reach the explanation of a settings row
+    final size = tester.getSize(find.byType(InfoTooltip));
+    expect(size.width, greaterThanOrEqualTo(48));
+    expect(size.height, greaterThanOrEqualTo(48));
   });
 }

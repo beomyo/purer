@@ -11,6 +11,7 @@ import 'package:purer/model/source/cloud/cloud_resource.dart';
 import 'package:purer/services/common/cloud_registry.dart';
 import 'package:purer/services/common/services.dart';
 import 'package:purer/services/media/cloud_client.dart';
+import 'package:purer/services/media/cloud_fetch_service.dart';
 import 'package:purer/theme/icons.dart';
 import 'package:purer/widgets/common/action_mixins/feedback.dart';
 import 'package:purer/widgets/common/basic/scaffold.dart';
@@ -59,6 +60,9 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
   static const double _stripHeight = 80;
   static const double _stripWidth = 68;
   static const double _barWidth = 48;
+  // a material slider is 48 high: the progress bar keeps that height wherever
+  // it is docked, so the picture area can stay clear of it
+  static const double _progressBarHeight = 48;
 
   late List<PurerEntry> _entries;
   late String? _currentFolderUrl;
@@ -145,18 +149,53 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
   final Map<String, FullImage> _prefetchedFullImages = {};
   static const int _fullImageKeepRadius = 2;
 
+  // every full image this viewer asked for. Leaving the viewer has to abort
+  // the transfers it started: full images are downloaded as non-cancelable, so
+  // the loader keeps them running for the viewer unless they are abandoned.
+  final Set<String> _startedFullImageUris = {};
+
+  // one full-size download at a time is what a phone connection can serve: a
+  // scrub used to queue a download for every picture it passed, so the ones in
+  // flight are capped and the rest simply load when their page is shown
+  final Set<String> _prefetchingFullImageUris = {};
+  static const int _maxConcurrentPrefetches = 3;
+
+  // while the scrubber is dragged only the value the handle rests on is
+  // fetched, and not more often than this
+  static const Duration _prefetchMinInterval = Duration(milliseconds: 150);
+  DateTime _lastPrefetchAt = DateTime.fromMillisecondsSinceEpoch(0);
+  int? _lastPrefetchTarget;
+  Timer? _prefetchTimer;
+
+  // bumped when a page learns its pixel dimensions, so the top bar can show
+  // them without waiting for the next page change
+  final ValueNotifier<int> _imageInfoVersion = ValueNotifier(0);
+
   // Prefetch the neighbouring pictures of the paged viewer: without it a swipe
   // only starts downloading when the page becomes visible.
   void _prefetchNeighbors(int index) {
     for (final i in [index - 1, index + 1]) {
       if (i < 0 || i >= _entries.length) continue;
-      final entry = _entries[i];
-      if (!entry.isDecodingSupported) continue;
-      final image = entry.getFullImage();
-      _prefetchedFullImages[entry.uri] = image;
-      unawaited(precacheImage(image, context).catchError((Object _) {}));
+      _prefetchFullImage(_entries[i]);
     }
     _trimDistantFullImages(index);
+  }
+
+  // Decodes one full image ahead of time. A download already in flight or a
+  // reached cap means the picture is fetched when its page is shown instead,
+  // which is what the user is waiting for anyway.
+  void _prefetchFullImage(PurerEntry entry) {
+    if (!entry.isDecodingSupported) return;
+    final uri = entry.uri;
+    _startedFullImageUris.add(uri);
+    if (_prefetchingFullImageUris.contains(uri)) return;
+    if (_prefetchingFullImageUris.length >= _maxConcurrentPrefetches) return;
+    final image = entry.getFullImage();
+    _prefetchedFullImages[uri] = image;
+    _prefetchingFullImageUris.add(uri);
+    unawaited(
+      precacheImage(image, context).catchError((Object _) {}).whenComplete(() => _prefetchingFullImageUris.remove(uri)),
+    );
   }
 
   // Evicts the decoded pages outside the keep radius. `includeLive: false`
@@ -185,10 +224,53 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
     _prefetchNextAlbum();
   }
 
-  // While the scrubber is dragged the neighbouring pictures are fetched as the
-  // handle passes them, so stopping on one shows it without a spinner.
+  // A listing rarely carries the pixel dimensions: they are learned when the
+  // picture decodes, so the top bar updates as soon as one page reports them.
+  void _onPageImageInfo(PurerEntry entry, ImageInfo info) {
+    final width = info.image.width;
+    final height = info.image.height;
+    if (width <= 0 || height <= 0) return;
+    if (entry.width == width && entry.height == height) return;
+    entry.width = width;
+    entry.height = height;
+    settings.setCloudImageDimensions(entry.uri, width, height);
+    // the image stream can answer synchronously while a page builds, so the
+    // counter must not rebuild in the middle of that build
+    if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _imageInfoVersion.value++;
+      });
+    } else {
+      _imageInfoVersion.value++;
+    }
+  }
+
+  // While the scrubber is dragged the picture under the handle is fetched once
+  // the handle rests on it: fetching every value it passed queued a full-size
+  // download per step of the drag.
   void _onDraggedIndexChanged(int index) {
-    _prefetchAround(index);
+    if (_entries.isEmpty) return;
+    final target = index.clamp(0, _entries.length - 1);
+    _prefetchTimer?.cancel();
+    _prefetchTimer = null;
+    // the handle wobbling on the value that was just fetched must not ask again
+    if (target == _lastPrefetchTarget) return;
+    final sinceLast = DateTime.now().difference(_lastPrefetchAt);
+    if (sinceLast >= _prefetchMinInterval) {
+      _prefetchTarget(target);
+      return;
+    }
+    // trailing edge: the value the handle finally rests on is still fetched
+    _prefetchTimer = Timer(_prefetchMinInterval - sinceLast, () {
+      if (mounted) _prefetchTarget(target);
+    });
+  }
+
+  void _prefetchTarget(int target) {
+    _prefetchTimer = null;
+    _lastPrefetchTarget = target;
+    _lastPrefetchAt = DateTime.now();
+    _prefetchAround(target);
   }
 
   void _prefetchAround(int index) {
@@ -197,11 +279,7 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
     _prefetchNeighbors(target);
     // the picture the handle rests on is opened right away, so it is decoded
     // along with its neighbours instead of waiting to become the current page
-    final entry = _entries[target];
-    if (!entry.isDecodingSupported) return;
-    final image = entry.getFullImage();
-    _prefetchedFullImages[entry.uri] = image;
-    unawaited(precacheImage(image, context).catchError((Object _) {}));
+    _prefetchFullImage(_entries[target]);
   }
 
   void _prefetchNextAlbum() {
@@ -223,6 +301,9 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
       // decoding at the viewer's cap makes the swap instant
       final first = entries.firstWhere((e) => e.isDecodingSupported, orElse: () => entries.first);
       if (first.isDecodingSupported) {
+        // this download was started for the viewer too: leaving it must drop
+        // the transfer along with the ones of the album being shown
+        _startedFullImageUris.add(first.uri);
         try {
           await precacheImage(first.getFullImage(), context);
         } catch (_) {
@@ -244,6 +325,16 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
       imageCache.evict(image, includeLive: false);
     }
     _prefetchedFullImages.clear();
+    _prefetchTimer?.cancel();
+    // the full images are downloaded as non-cancelable, so the loader leaves
+    // them running for the viewer even after its pages are gone: the transfers
+    // this viewer started have to be abandoned explicitly, or they keep using
+    // the connection (and the disk) after the user is back in the grid. Only
+    // the URIs asked for here are touched, never the grid's own thumbnails.
+    abandonCloudImages(_startedFullImageUris, force: true);
+    _startedFullImageUris.clear();
+    _prefetchingFullImageUris.clear();
+    _imageInfoVersion.dispose();
     _indexNotifier.removeListener(_onIndexChangedForPrefetch);
     _nextAlbumSpinnerTimer?.cancel();
     _blockPaging.removeListener(_onBlockPagingChanged);
@@ -672,6 +763,16 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
   }
 
   String _fileNameOf(PurerEntry entry) => entry.sourceTitle ?? entry.bestTitle ?? 'file';
+
+  // what the line under the counter shows: the file name and, once the picture
+  // has decoded or the grid learned it, its pixel size
+  String _captionOf(PurerEntry entry) {
+    final name = entry.sourceTitle ?? entry.bestTitle ?? '';
+    final size = (entry.width > 0 && entry.height > 0) ? '${entry.width} × ${entry.height}' : null;
+    if (name.isEmpty) return size ?? '';
+    if (size == null) return name;
+    return '$name · $size';
+  }
 
   Future<void> _onViewerAction(_ViewerAction action) async {
     final entry = _currentEntry;
@@ -1130,7 +1231,16 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
     final hasRight = (showProgressBar && barPos == 'right') || (showStrip && stripPos == 'right');
 
     final topInset = _immersive ? 0.0 : (MediaQuery.paddingOf(context).top + 52);
-    final bottomInset = _immersive ? 0.0 : (MediaQuery.paddingOf(context).bottom + (hasBottom && showStrip ? _stripHeight : 0));
+    // the picture area has to end above the strip and the bar: they are drawn
+    // translucent over it, so a contained portrait photo lost its lower edge
+    // under them until the user entered immersive mode
+    final bottomChrome = (showStrip && stripPos == 'bottom' ? _stripHeight : 0.0) + (showProgressBar && barPos == 'bottom' ? _progressBarHeight : 0.0);
+    final bottomInset = _immersive ? 0.0 : (MediaQuery.paddingOf(context).bottom + bottomChrome);
+    // the size the pages are laid out in (the whole screen minus the chrome):
+    // continuous mode measures its items against it instead of the screen, or
+    // the scroll offsets and the item extents would disagree with the viewport
+    final screen = MediaQuery.sizeOf(context);
+    final viewportSize = Size(screen.width, math.max(1.0, screen.height - topInset - bottomInset));
 
     _updateChromeAreas(
       context,
@@ -1162,67 +1272,84 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
           onPointerCancel: _onViewerPointerUp,
           child: Stack(
             children: [
-              if (layoutMode == 'continuous')
-                _ContinuousStripView(
-                  key: _continuousKey,
-                  entries: entries,
-                  direction: viewerDirection,
-                  indexNotifier: _indexNotifier,
-                  initialIndex: _indexNotifier.value,
-                  onBlockPaging: (value) => _blockPaging.value = value,
-                  autoScrollingNotifier: _autoScrollingNotifier,
-                  onPauseAutoScroll: () => _autoScrollingNotifier.value = false,
-                  onUserInteractionStart: _onUserInteractionStart,
-                  onUserInteractionEnd: _onUserInteractionEnd,
-                  onReachedEnd: _onStripReachedEnd,
-                  onOverscroll: _handleOverscroll,
-                  onScrollBack: _resetOverscroll,
-                  onTap: _onImmersiveTapScreen,
-                  isMagnifying: _magnifying,
-                )
-              else
-                NotificationListener<ScrollNotification>(
-                  onNotification: (notification) {
-                    if (notification is OverscrollNotification && notification.metrics.axis == viewerDirection) {
-                      if (notification.overscroll > 0 && _indexNotifier.value == entries.length - 1) {
-                        _handleOverscroll(notification.overscroll);
-                      }
-                    }
-                    if (notification is ScrollUpdateNotification && notification.metrics.extentAfter > 0) {
-                      _resetOverscroll();
-                    }
-                    return false;
-                  },
-                  child: Listener(
-                    onPointerDown: (_) => _onUserInteractionStart(),
-                    onPointerUp: (_) => _onUserInteractionEnd(),
-                    onPointerCancel: (_) => _onUserInteractionEnd(),
-                    child: ValueListenableBuilder<bool>(
-                      valueListenable: _blockPaging,
-                      builder: (context, blocked, child) => PageView.builder(
-                        controller: _pageController,
-                        scrollDirection: viewerDirection,
-                        physics: (blocked || _magnifying) ? const NeverScrollableScrollPhysics() : _ViewerPageScrollPhysics(isLocked: () => _blockPaging.value || _magnifying),
-                        onPageChanged: (index) {
-                          _indexNotifier.value = index;
-                          _blockPaging.value = false;
-                          _prefetchNeighbors(index);
+              // the picture is laid out above the strip and the bar instead of
+              // filling the screen behind them (both insets are 0 in immersive
+              // mode, where nothing is drawn over the picture)
+              Positioned(
+                top: topInset,
+                bottom: bottomInset,
+                left: 0,
+                right: 0,
+                child: layoutMode == 'continuous'
+                    ? _ContinuousStripView(
+                        key: _continuousKey,
+                        entries: entries,
+                        direction: viewerDirection,
+                        viewportSize: viewportSize,
+                        indexNotifier: _indexNotifier,
+                        initialIndex: _indexNotifier.value,
+                        onBlockPaging: (value) => _blockPaging.value = value,
+                        autoScrollingNotifier: _autoScrollingNotifier,
+                        onPauseAutoScroll: () => _autoScrollingNotifier.value = false,
+                        onUserInteractionStart: _onUserInteractionStart,
+                        onUserInteractionEnd: _onUserInteractionEnd,
+                        onReachedEnd: _onStripReachedEnd,
+                        onOverscroll: _handleOverscroll,
+                        onScrollBack: _resetOverscroll,
+                        onTap: _onImmersiveTapScreen,
+                        isMagnifying: _magnifying,
+                      )
+                    : NotificationListener<ScrollNotification>(
+                        onNotification: (notification) {
+                          if (notification is OverscrollNotification && notification.metrics.axis == viewerDirection) {
+                            if (notification.overscroll > 0 && _indexNotifier.value == entries.length - 1) {
+                              _handleOverscroll(notification.overscroll);
+                            }
+                          }
+                          if (notification is ScrollUpdateNotification && notification.metrics.extentAfter > 0) {
+                            _resetOverscroll();
+                          }
+                          return false;
                         },
-                        itemCount: entries.length,
-                        itemBuilder: (context, index) => _RemoteImagePage(
-                          // switching albums replaces the entries: a page keyed
-                          // by the old picture kept its zoom/pan otherwise
-                          key: ValueKey(entries[index].uri),
-                          entry: entries[index],
-                          onBlockPaging: (value) => _blockPaging.value = value,
-                          onTap: _onImmersiveTapScreen,
-                          onUserInteractionStart: _onUserInteractionStart,
-                          onUserInteractionEnd: _onUserInteractionEnd,
+                        child: Listener(
+                          onPointerDown: (_) => _onUserInteractionStart(),
+                          onPointerUp: (_) => _onUserInteractionEnd(),
+                          onPointerCancel: (_) => _onUserInteractionEnd(),
+                          child: ValueListenableBuilder<bool>(
+                            valueListenable: _blockPaging,
+                            builder: (context, blocked, child) => PageView.builder(
+                              controller: _pageController,
+                              scrollDirection: viewerDirection,
+                              physics: (blocked || _magnifying) ? const NeverScrollableScrollPhysics() : _ViewerPageScrollPhysics(isLocked: () => _blockPaging.value || _magnifying),
+                              onPageChanged: (index) {
+                                _indexNotifier.value = index;
+                                _blockPaging.value = false;
+                                _prefetchNeighbors(index);
+                              },
+                              itemCount: entries.length,
+                              itemBuilder: (context, index) {
+                                final entry = entries[index];
+                                // a built page resolves its full image right away:
+                                // it is one of the transfers this viewer started,
+                                // and has to be abandoned when the viewer closes
+                                _startedFullImageUris.add(entry.uri);
+                                return _RemoteImagePage(
+                                  // switching albums replaces the entries: a page
+                                  // keyed by the old picture kept its zoom/pan
+                                  key: ValueKey(entry.uri),
+                                  entry: entry,
+                                  onBlockPaging: (value) => _blockPaging.value = value,
+                                  onImageInfo: (info) => _onPageImageInfo(entry, info),
+                                  onTap: _onImmersiveTapScreen,
+                                  onUserInteractionStart: _onUserInteractionStart,
+                                  onUserInteractionEnd: _onUserInteractionEnd,
+                                );
+                              },
+                            ),
+                          ),
                         ),
                       ),
-                    ),
-                  ),
-                ),
+              ),
               // Top app bar
               if (!_immersive && !_magnifying)
                 Positioned(
@@ -1245,19 +1372,53 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
                         Expanded(
                           child: ValueListenableBuilder<int>(
                             valueListenable: _indexNotifier,
-                            builder: (context, index, child) => Text(
-                              '${index + 1} / ${entries.length}',
-                              maxLines: 1,
-                              overflow: TextOverflow.fade,
-                              softWrap: false,
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 14,
-                                shadows: [
-                                  Shadow(color: Colors.black87, blurRadius: 4, offset: Offset(0, 1)),
-                                ],
-                              ),
+                            builder: (context, index, child) => ValueListenableBuilder<int>(
+                              // the pixel size is only known once the picture
+                              // has decoded: refresh the line right away instead
+                              // of waiting for the next page change
+                              valueListenable: _imageInfoVersion,
+                              builder: (context, version, child) {
+                                // the index may briefly belong to the album
+                                // that was just replaced, so it is clamped
+                                final caption = _captionOf(entries[index.clamp(0, entries.length - 1)]);
+                                return Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      '${index + 1} / ${entries.length}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.fade,
+                                      softWrap: false,
+                                      textAlign: TextAlign.center,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 14,
+                                        shadows: [
+                                          Shadow(color: Colors.black87, blurRadius: 4, offset: Offset(0, 1)),
+                                        ],
+                                      ),
+                                    ),
+                                    // the counter stays the primary information:
+                                    // the name and the size only say what is
+                                    // being looked at
+                                    if (caption.isNotEmpty)
+                                      Text(
+                                        caption,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        softWrap: false,
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(
+                                          color: Colors.white70,
+                                          fontSize: 11,
+                                          shadows: [
+                                            Shadow(color: Colors.black87, blurRadius: 4, offset: Offset(0, 1)),
+                                          ],
+                                        ),
+                                      ),
+                                  ],
+                                );
+                              },
                             ),
                           ),
                         ),
@@ -1551,7 +1712,7 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
       areas.add(Rect.fromLTRB(screen.width - width, topInset, screen.width, screen.height - bottomInset));
     }
     if (!_magnifying && hasBottom) {
-      final height = (showStrip && stripPos == 'bottom' ? _stripHeight : 0.0) + (showProgressBar && barPos == 'bottom' ? 48.0 : 0.0) + padding.bottom;
+      final height = (showStrip && stripPos == 'bottom' ? _stripHeight : 0.0) + (showProgressBar && barPos == 'bottom' ? _progressBarHeight : 0.0) + padding.bottom;
       areas.add(Rect.fromLTRB(0, screen.height - height, screen.width, screen.height));
     }
     _chromeAreas = areas;
@@ -1582,6 +1743,10 @@ class _StripScrollPhysics extends ClampingScrollPhysics {
 class _ContinuousStripView extends StatefulWidget {
   final List<PurerEntry> entries;
   final Axis direction;
+  // the area the pictures are laid out in (the screen minus the top bar and
+  // the bottom chrome): item extents and scroll offsets must be measured
+  // against it, or they disagree with the viewport they scroll in
+  final Size viewportSize;
   final ValueNotifier<int> indexNotifier;
   final int initialIndex;
   final ValueChanged<bool> onBlockPaging;
@@ -1599,6 +1764,7 @@ class _ContinuousStripView extends StatefulWidget {
     super.key,
     required this.entries,
     this.direction = Axis.horizontal,
+    required this.viewportSize,
     required this.indexNotifier,
     required this.initialIndex,
     required this.onBlockPaging,
@@ -1884,8 +2050,8 @@ class _ContinuousStripViewState extends State<_ContinuousStripView> with TickerP
   void scrollToIndex(int index, {bool animate = true}) {
     if (!_scrollController.hasClients || index < 0 || index >= widget.entries.length) return;
     final isVertical = widget.direction == Axis.vertical;
-    final viewportHeight = MediaQuery.sizeOf(context).height;
-    final viewportWidth = MediaQuery.sizeOf(context).width;
+    final viewportHeight = widget.viewportSize.height;
+    final viewportWidth = widget.viewportSize.width;
     final sums = _prefixSumsFor(isVertical ? viewportWidth : viewportHeight);
     final offset = index <= 0 ? 0.0 : sums[index - 1];
     final target = offset.clamp(0.0, _scrollController.position.maxScrollExtent);
@@ -1923,7 +2089,7 @@ class _ContinuousStripViewState extends State<_ContinuousStripView> with TickerP
       return;
     }
     final isVertical = widget.direction == Axis.vertical;
-    final mainDimension = isVertical ? MediaQuery.sizeOf(context).height : MediaQuery.sizeOf(context).width;
+    final mainDimension = isVertical ? widget.viewportSize.height : widget.viewportSize.width;
     final delta = mainDimension * ratio;
     final target = (current + delta).clamp(0.0, max);
     if ((target - current).abs() < 1.0) {
@@ -1949,8 +2115,8 @@ class _ContinuousStripViewState extends State<_ContinuousStripView> with TickerP
   void _updateIndexFromOffset() {
     if (_isScrollingToIndex || !_scrollController.hasClients) return;
     final isVertical = widget.direction == Axis.vertical;
-    final viewportHeight = MediaQuery.sizeOf(context).height;
-    final viewportWidth = MediaQuery.sizeOf(context).width;
+    final viewportHeight = widget.viewportSize.height;
+    final viewportWidth = widget.viewportSize.width;
     final sums = _prefixSumsFor(isVertical ? viewportWidth : viewportHeight);
     if (sums.isEmpty) return;
     final center = _scrollController.offset + (isVertical ? viewportHeight : viewportWidth) / 2;
@@ -1989,8 +2155,9 @@ class _ContinuousStripViewState extends State<_ContinuousStripView> with TickerP
 
   @override
   Widget build(BuildContext context) {
-    final viewportHeight = MediaQuery.sizeOf(context).height;
-    final viewportWidth = MediaQuery.sizeOf(context).width;
+    final viewportHeight = widget.viewportSize.height;
+    final viewportWidth = widget.viewportSize.width;
+    final mainExtent = widget.direction == Axis.vertical ? viewportHeight : viewportWidth;
     return Listener(
       onPointerDown: _onPointerDown,
       onPointerUp: _onPointerUp,
@@ -2034,31 +2201,40 @@ class _ContinuousStripViewState extends State<_ContinuousStripView> with TickerP
             child: ListView.builder(
               controller: _scrollController,
               scrollDirection: widget.direction,
-              scrollCacheExtent: const ScrollCacheExtent.pixels(1200),
+              // a whole screen of cached 4096 px decodes is what used to keep
+              // several originals alive: half a screen is enough to have the
+              // next picture ready by the time it scrolls in
+              scrollCacheExtent: ScrollCacheExtent.pixels(mainExtent / 2),
               physics: (_zoomed || _multiTouch || _pointers >= 2 || widget.isMagnifying) ? const NeverScrollableScrollPhysics() : _StripScrollPhysics(isLocked: () => _zoomed || _multiTouch || _pointers >= 2 || widget.isMagnifying),
               itemCount: widget.entries.length,
               itemBuilder: (context, index) {
                 final entry = widget.entries[index];
                 final aspect = _aspectOf(entry);
+                // tiles are rebuilt when the current page changes: only that
+                // page and its neighbours keep a full resolution image, the
+                // others show the (cheap) cached thumbnail
+                final tile = ValueListenableBuilder<int>(
+                  valueListenable: widget.indexNotifier,
+                  builder: (context, currentIndex, child) => _StripTile(
+                    entry: entry,
+                    index: index,
+                    currentIndex: currentIndex,
+                    onImageInfo: (info) => _onImageInfo(entry, info),
+                  ),
+                );
                 if (widget.direction == Axis.vertical) {
                   final itemHeight = math.max(48.0, viewportWidth / aspect);
                   return SizedBox(
                     width: viewportWidth,
                     height: itemHeight,
-                    child: _StripTile(
-                      entry: entry,
-                      onImageInfo: (info) => _onImageInfo(entry, info),
-                    ),
+                    child: tile,
                   );
                 } else {
                   final itemWidth = math.max(48.0, viewportHeight * aspect);
                   return SizedBox(
                     height: viewportHeight,
                     width: itemWidth,
-                    child: _StripTile(
-                      entry: entry,
-                      onImageInfo: (info) => _onImageInfo(entry, info),
-                    ),
+                    child: tile,
                   );
                 }
               },
@@ -2072,15 +2248,21 @@ class _ContinuousStripViewState extends State<_ContinuousStripView> with TickerP
 
 class _StripTile extends StatelessWidget {
   final PurerEntry entry;
+  final int index;
+  // the page being looked at: only it and its neighbours decode the original
+  final int currentIndex;
   final ValueChanged<ImageInfo>? onImageInfo;
 
-  const new({required this.entry, this.onImageInfo});
+  const new({required this.entry, required this.index, required this.currentIndex, this.onImageInfo});
 
   @override
   Widget build(BuildContext context) {
     if (!entry.isDecodingSupported) {
       return const Center(child: Icon(AIcons.error, color: Colors.white54, size: 48));
     }
+    // a tile far from the current page shows the cached thumbnail only: it used
+    // to keep a 4096 px original decoded for every picture in the cache extent
+    final showFullImage = (index - currentIndex).abs() <= 1;
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -2090,14 +2272,14 @@ class _StripTile extends StatelessWidget {
           gaplessPlayback: true,
           errorBuilder: (context, error, stack) => const SizedBox.shrink(),
         ),
-        _CloudFullImage(entry: entry, onImageInfo: onImageInfo),
+        if (showFullImage) _CloudFullImage(entry: entry, onImageInfo: onImageInfo),
       ],
     );
   }
 }
 
 // Full resolution image of a cloud entry: shows the cached thumbnail behind it,
-// a spinner while it downloads/decodes, and a retry action when the cached
+// the download progress while it loads, and a retry action when the cached
 // bytes cannot be decoded (instead of leaving the user with a bare error icon).
 class _CloudFullImage extends StatefulWidget {
   final PurerEntry entry;
@@ -2111,9 +2293,18 @@ class _CloudFullImage extends StatefulWidget {
 }
 
 class _CloudFullImageState extends State<_CloudFullImage> {
+  // an original can be tens of megabytes over a mobile connection: past this
+  // the user is told the download is still running instead of being left with
+  // a ring that seems stuck
+  static const Duration _slowNetworkThreshold = Duration(seconds: 15);
+
   int _attempt = 0;
   ImageStream? _stream;
   ImageStreamListener? _listener;
+  // the bytes received so far, straight from the provider's chunk events
+  final ValueNotifier<ImageChunkEvent?> _progress = ValueNotifier(null);
+  Timer? _slowTimer;
+  bool _slowNetwork = false;
 
   @override
   void initState() {
@@ -2131,13 +2322,24 @@ class _CloudFullImageState extends State<_CloudFullImage> {
   }
 
   void _subscribe() {
-    final onImageInfo = widget.onImageInfo;
-    if (onImageInfo == null || !widget.entry.isDecodingSupported) return;
+    if (!widget.entry.isDecodingSupported) return;
+    _progress.value = null;
+    _slowTimer?.cancel();
+    _slowNetwork = false;
+    _slowTimer = Timer(_slowNetworkThreshold, () {
+      if (mounted) setState(() => _slowNetwork = true);
+    });
     final stream = widget.entry.getFullImage().resolve(ImageConfiguration.empty);
     _stream = stream;
     _listener = ImageStreamListener(
-      (info, _) => onImageInfo(info),
-      onError: (error, stack) {},
+      (info, _) {
+        // the first frame means the bytes arrived: the ring and the slow hint
+        // have nothing left to say
+        _slowTimer?.cancel();
+        widget.onImageInfo?.call(info);
+      },
+      onChunk: (event) => _progress.value = event,
+      onError: (error, stack) => _slowTimer?.cancel(),
     );
     stream.addListener(_listener!);
   }
@@ -2147,11 +2349,14 @@ class _CloudFullImageState extends State<_CloudFullImage> {
     if (_stream != null && listener != null) _stream!.removeListener(listener);
     _stream = null;
     _listener = null;
+    _slowTimer?.cancel();
+    _slowTimer = null;
   }
 
   @override
   void dispose() {
     _unsubscribe();
+    _progress.dispose();
     super.dispose();
   }
 
@@ -2159,7 +2364,9 @@ class _CloudFullImageState extends State<_CloudFullImage> {
     // the cached payload may be truncated/corrupt: drop it so the next resolve
     // downloads the file again
     PaintingBinding.instance.imageCache.evict(widget.entry.getFullImage());
+    _unsubscribe();
     setState(() => _attempt++);
+    _subscribe();
   }
 
   @override
@@ -2183,11 +2390,13 @@ class _CloudFullImageState extends State<_CloudFullImage> {
               child: child,
             ),
             if (frame == null)
-              const Center(
-                child: SizedBox(
-                  width: 26,
-                  height: 26,
-                  child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white70),
+              // a continuous-mode tile can be shorter than the ring plus the
+              // hint (a panorama is laid out at 48 px), so the overlay is
+              // scaled down instead of overflowing the tile
+              Center(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: _FullImageProgress(progress: _progress, slowNetwork: _slowNetwork),
                 ),
               ),
           ],
@@ -2208,6 +2417,81 @@ class _CloudFullImageState extends State<_CloudFullImage> {
           ],
         ),
       ),
+    );
+  }
+}
+
+// Progress of a full-size download. The ring fills with the bytes received and
+// shows the percentage in the middle; when the total size is unknown (a file
+// served from the disk cache reports no bytes) it falls back to the plain
+// spinner, which is all that can be said then.
+class _FullImageProgress extends StatelessWidget {
+  final ValueListenable<ImageChunkEvent?> progress;
+  final bool slowNetwork;
+
+  const new({required this.progress, required this.slowNetwork});
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<ImageChunkEvent?>(
+      valueListenable: progress,
+      builder: (context, event, child) {
+        final total = event?.expectedTotalBytes;
+        final loaded = event?.cumulativeBytesLoaded;
+        final ratio = (total != null && total > 0 && loaded != null) ? (loaded / total).clamp(0.0, 1.0) : null;
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              width: 44,
+              height: 44,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  Center(
+                    child: CircularProgressIndicator(
+                      value: ratio,
+                      strokeWidth: 3,
+                      color: Colors.white70,
+                      backgroundColor: ratio == null ? null : Colors.white24,
+                    ),
+                  ),
+                  if (ratio != null)
+                    Center(
+                      child: Text(
+                        '${(ratio * 100).round()}%',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 11,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                          shadows: [
+                            Shadow(color: Colors.black87, blurRadius: 4, offset: Offset(0, 1)),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            if (slowNetwork) ...[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                decoration: BoxDecoration(
+                  color: const Color(0xCC000000),
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Text(
+                  context.l10n.cloudViewerSlowNetwork,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white70, fontSize: 12),
+                ),
+              ),
+            ],
+          ],
+        );
+      },
     );
   }
 }
@@ -2237,6 +2521,8 @@ class _ViewerPageScrollPhysics extends PageScrollPhysics {
 class _RemoteImagePage extends StatefulWidget {
   final PurerEntry entry;
   final ValueChanged<bool> onBlockPaging;
+  // reports the decoded dimensions, which the listing usually does not know
+  final ValueChanged<ImageInfo>? onImageInfo;
   final VoidCallback? onTap;
   final VoidCallback? onUserInteractionStart;
   final VoidCallback? onUserInteractionEnd;
@@ -2245,6 +2531,7 @@ class _RemoteImagePage extends StatefulWidget {
     super.key,
     required this.entry,
     required this.onBlockPaging,
+    this.onImageInfo,
     this.onTap,
     this.onUserInteractionStart,
     this.onUserInteractionEnd,
@@ -2414,7 +2701,7 @@ class _RemoteImagePageState extends State<_RemoteImagePage> with SingleTickerPro
                 gaplessPlayback: true,
                 errorBuilder: (context, error, stack) => const SizedBox.shrink(),
               ),
-              _CloudFullImage(entry: widget.entry),
+              _CloudFullImage(entry: widget.entry, onImageInfo: widget.onImageInfo),
             ],
           ),
         ),
@@ -2534,8 +2821,8 @@ class _ImageProgressBar extends StatefulWidget {
   final int count;
   final ValueListenable<int> index;
   final ValueChanged<int> onIndexChanged;
-  // called for each value the handle passes while being dragged, before the
-  // finger is lifted
+  // called once the handle rests on a value for a moment, before the finger is
+  // lifted: the picture under it can be fetched ahead of the page change
   final ValueChanged<int>? onIndexDragged;
   final Axis axis;
 
@@ -2576,11 +2863,13 @@ class _ImageProgressBarState extends State<_ImageProgressBar> {
 
   void _previewAndSchedule(int target) {
     _dragIndex = target;
-    widget.onIndexDragged?.call(target);
     _dragSettleTimer?.cancel();
     _dragSettleTimer = Timer(const Duration(milliseconds: 90), () {
       if (!mounted) return;
       _dragSettleTimer = null;
+      // the picture is only asked for on the trailing edge: fetching it for
+      // every value the handle passed queued a full-size download per step
+      widget.onIndexDragged?.call(target);
       widget.onIndexChanged(target);
     });
   }

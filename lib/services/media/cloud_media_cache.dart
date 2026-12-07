@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:purer/model/settings/modules/cloud.dart';
 import 'package:purer/model/settings/settings.dart';
 import 'package:purer/model/source/cloud/cloud_resource.dart';
+import 'package:purer/model/source/cloud/cloud_server.dart';
 import 'package:purer/services/common/cloud_registry.dart';
 import 'package:purer/services/log/purer_log.dart';
 import 'package:purer/services/media/cloud_client.dart';
@@ -140,6 +141,9 @@ class CloudMediaCache {
   final Map<String, CloudFolderListing> _listings = {};
   final Map<String, Future<CloudFolderListing>> _pending = {};
   final Set<String> _ensured = {};
+  // source folders whose mirror was found under the pre-<naming> root: they
+  // keep being read and written there, so one folder is never split in two
+  final Set<String> _legacyFolders = {};
   // folder creations in progress, shared so concurrent uploads do not each
   // send the same MKCOL for the same (missing) parents
   final Map<String, Future<void>> _ensuring = {};
@@ -220,20 +224,21 @@ class CloudMediaCache {
   // `115/f1/`, which is what the cache folder mirrors.
   //
   // A native service (115/UC) has no WebDAV path of its own, so its folders are
-  // mirrored under the service name: the account "115" shows the same tree at
-  // `<cache>/115/f1/` as the OpenList mount of that account does, which keeps
-  // the cache built by the desktop scraper reusable.
-  static String _relativePathOf(String url) {
+  // mirrored under the mirror root name: the account "115" shows the same tree
+  // at `<cache>/115/f1/` as the OpenList mount of that account does, which
+  // keeps the cache built by the desktop scraper reusable.
+  static String _relativePathOf(String url) => _relativePathOfWith(url, mirrorRootName);
+
+  // the same path under the naming the app used before the mirror root became
+  // the bare kind name (see `_legacyDirUrlFor`)
+  static String _legacyRelativePathOf(String url) => _relativePathOfWith(url, _legacyMirrorRootName);
+
+  static String _relativePathOfWith(String url, String Function(CloudServer server) rootNameOf) {
     final path = Uri.tryParse(url)?.path ?? url;
     final server = cloudRegistry.serverForUrl(url);
     if (server != null) {
       if (!server.isWebDav) {
-        // Two unnamed accounts of the same kind would both mirror to
-        // `<cache>/115/` and overwrite each other, so the account id keeps
-        // them apart. (A named account uses its name so a cache written by the
-        // desktop scraper, which mounts it under that name, stays reusable.)
-        final base = server.displayName;
-        final name = Uri.encodeComponent(server.name.isNotEmpty ? base : '$base-${server.id}');
+        final name = Uri.encodeComponent(rootNameOf(server));
         final rest = path.replaceFirst(RegExp(r'^/+'), '');
         return rest.isEmpty ? '$name/' : '$name/$rest';
       }
@@ -246,13 +251,69 @@ class CloudMediaCache {
     return path.replaceFirst(RegExp(r'^/+'), '');
   }
 
+  // Name of the folder a native (115/UC) account is mirrored under inside the
+  // shared cache.
+  //
+  // Both desktop scrapers write `<cache>/115/...`: the 115 script's source
+  // prefix defaults to `115`, and the OpenList scraper mirrors the mount path,
+  // which is the account's name. A single unnamed account therefore uses that
+  // same stable name, so the README's promise (scrape on the PC, the phone
+  // picks it up) holds without the user renaming anything. A name the user did
+  // type is used as typed - that is what the scrapers mount it under too.
+  //
+  // Only when several unnamed accounts of one kind would land on the same
+  // folder does the account id come back as a suffix, keeping them apart; that
+  // is also the only case where the name still matches the legacy one.
+  static String mirrorRootName(CloudServer server) {
+    final name = server.name.trim();
+    if (name.isNotEmpty) return name;
+    final base = server.type.label;
+    if (_unnamedCountOf(server.type) > 1) return '$base-${server.id}';
+    return base;
+  }
+
+  // The mirror root written before `mirrorRootName` dropped the id suffix: an
+  // unnamed account always carried it. Read-only, and only as a fallback.
+  static String _legacyMirrorRootName(CloudServer server) {
+    final name = server.name.trim();
+    return name.isNotEmpty ? name : '${server.type.label}-${server.id}';
+  }
+
+  // how many accounts of `type` have no name of their own: the count decides
+  // whether the kind name alone is unambiguous
+  static int _unnamedCountOf(CloudServerType type) {
+    return settings.cloudServers.where((server) => !server.isWebDav && server.type == type && server.name.trim().isEmpty).length;
+  }
+
   // mirror folder URL for a source folder
   String? _dirUrlFor(String sourceFolderUrl) {
+    // a folder already found under the legacy name keeps being written there:
+    // splitting one mirror over two roots would hide the older frames from
+    // every later listing (a listing reads one directory)
+    return _dirUrlWith(sourceFolderUrl, _legacyFolders.contains(CloudSettings.cloudFolderKey(sourceFolderUrl)));
+  }
+
+  // `legacy` picks the naming: the mirror root of an unnamed native account
+  // used to carry the account id (see `_legacyMirrorRootName`)
+  String? _dirUrlWith(String sourceFolderUrl, bool legacy) {
     final root = _rootUrl();
     if (root == null) return null;
-    final relative = _relativePathOf(sourceFolderUrl);
+    final relative = legacy ? _legacyRelativePathOf(sourceFolderUrl) : _relativePathOf(sourceFolderUrl);
     if (relative.isEmpty) return root;
     return '$root${relative.endsWith('/') ? relative : '$relative/'}';
+  }
+
+  // The mirror folder of the same source folder under the legacy name, or null
+  // when there is nothing to fall back to: a named account, a WebDAV service,
+  // or several unnamed accounts (where the id suffix is still the current name)
+  // all name their mirror the same way under both rules.
+  String? _legacyDirUrlFor(String sourceFolderUrl) {
+    final root = _rootUrl();
+    if (root == null) return null;
+    if (_legacyFolders.contains(CloudSettings.cloudFolderKey(sourceFolderUrl))) return null;
+    final legacy = _legacyRelativePathOf(sourceFolderUrl);
+    if (legacy == _relativePathOf(sourceFolderUrl)) return null;
+    return '$root${legacy.endsWith('/') ? legacy : '$legacy/'}';
   }
 
   // ---- folder index ----
@@ -302,29 +363,17 @@ class CloudMediaCache {
     if (client == null || dir == null) return _listings[key] ?? CloudFolderListing.empty;
     try {
       final resources = await client.list(dir).timeout(_listTimeout);
-      final listing = CloudFolderListing(
-        frames: _indexResources(resources),
-        failures: _failureResources(resources),
-        sprites: _spriteResources(resources),
-      );
-      // re-insert so a folder that is listed often is not the first evicted
-      _listings.remove(key);
-      _listings[key] = listing;
-      // a long session over a large library must not keep every mirror listing
-      while (_listings.length > _maxListings) {
-        _listings.remove(_listings.keys.first);
-      }
-      _missingMirrors.remove(key);
-      _unavailableUntil = null;
-      purerLog.info(
-        PurerLogCategory.cache,
-        '读取缩略图缓存目录 ${PurerLog.redactUrl(dir)} videos=${listing.frames.length} failed=${listing.failures.length}',
-      );
-      return listing;
+      return _rememberListing(key, resources, dir);
     } catch (error) {
       final status = error is CloudException ? error.statusCode : null;
       _noteFailure(error);
       if (status == 404) {
+        // Frames uploaded by an older version sit under the legacy root (the
+        // account id was part of the name back then): read that folder instead
+        // of reporting a folder that was never scraped, so nothing already
+        // uploaded is orphaned by the rename.
+        final legacy = await _loadLegacyListing(client, folderUrl, key);
+        if (legacy != null) return legacy;
         // the mirror folder has not been created yet: nothing was scraped.
         // Remember when, so it is rechecked after a short delay.
         final empty = CloudFolderListing.mutable();
@@ -338,6 +387,51 @@ class CloudMediaCache {
       // had been listed and was empty
       return _listings[key] ?? CloudFolderListing.unknown;
     }
+  }
+
+  // Lists the legacy mirror folder of a source folder, or null when there is
+  // none. A folder found there is remembered as legacy, so uploads and deletes
+  // for it follow the same root as the reads (see `_dirUrlFor`).
+  Future<CloudFolderListing?> _loadLegacyListing(CloudClient client, String folderUrl, String key) async {
+    final legacyDir = _legacyDirUrlFor(folderUrl);
+    if (legacyDir == null) return null;
+    try {
+      final resources = await client.list(legacyDir).timeout(_listTimeout);
+      _legacyFolders.add(key);
+      return _rememberListing(key, resources, legacyDir);
+    } catch (error) {
+      // 404: nothing was ever uploaded under the old name either. Any other
+      // status is a real failure of the cache server, and answering "empty"
+      // would make a scrape and the delete cleanup treat the mirror as unused:
+      // `unknown` says the folder was not listed at all.
+      final status = error is CloudException ? error.statusCode : null;
+      if (status == 404) return null;
+      _noteFailure(error);
+      purerLog.warn(PurerLogCategory.cache, '读取缩略图缓存目录失败 ${PurerLog.redactUrl(legacyDir)} error=$error');
+      return CloudFolderListing.unknown;
+    }
+  }
+
+  CloudFolderListing _rememberListing(String key, List<CloudResource> resources, String dir) {
+    final listing = CloudFolderListing(
+      frames: _indexResources(resources),
+      failures: _failureResources(resources),
+      sprites: _spriteResources(resources),
+    );
+    // re-insert so a folder that is listed often is not the first evicted
+    _listings.remove(key);
+    _listings[key] = listing;
+    // a long session over a large library must not keep every mirror listing
+    while (_listings.length > _maxListings) {
+      _listings.remove(_listings.keys.first);
+    }
+    _missingMirrors.remove(key);
+    _unavailableUntil = null;
+    purerLog.info(
+      PurerLogCategory.cache,
+      '读取缩略图缓存目录 ${PurerLog.redactUrl(dir)} videos=${listing.frames.length} failed=${listing.failures.length}',
+    );
+    return listing;
   }
 
   // maps both possible interpretations of a cached file name:
@@ -732,32 +826,62 @@ class CloudMediaCache {
     }
   }
 
-  // The mirror of a native account is rooted at the account's display name
-  // (chosen so a cache written by the desktop scraper, which mounts the same
-  // account under its name, stays reusable). Renaming the service would move
-  // that root out from under the cache, so the existing folder is renamed to
-  // match before the new name is used anywhere.
+  // The mirror of a native account is rooted at `mirrorRootName` (chosen so a
+  // cache written by the desktop scraper, which mounts the same account under
+  // its name, stays reusable). Renaming the service would move that root out
+  // from under the cache, so the existing folder is renamed to match before the
+  // new name is used anywhere.
   Future<void> renameAccountMirror(String fromName, String toName) async {
     if (!isReady || fromName.isEmpty || toName.isEmpty || fromName == toName) return;
     final root = _rootUrl();
     final client = _client();
     if (root == null || client == null) return;
+    final moved = await _moveAccountRoot(client, root, fromName, toName);
+    // An account that was unnamed before is mirrored under the legacy root
+    // (`115-<id>/`), so naming it has to move that folder as well. Only when
+    // nothing was found under the current name: a WebDAV MOVE onto a folder
+    // that already holds content would replace it.
+    if (!moved) {
+      final legacy = _legacyRootNameOf(fromName);
+      if (legacy != null) await _moveAccountRoot(client, root, legacy, toName);
+    }
+    reset();
+  }
+
+  Future<bool> _moveAccountRoot(CloudClient client, String root, String fromName, String toName) async {
     final fromDir = '$root${Uri.encodeComponent(fromName)}/';
     final toDir = '$root${Uri.encodeComponent(toName)}/';
     try {
       await client.move(fromDir, toDir, overwrite: true);
       purerLog.info(PurerLogCategory.cache, '已重命名账号缓存目录 ${PurerLog.redactUrl(fromDir)} -> ${PurerLog.redactUrl(toDir)}');
       _ensured.removeWhere((url) => url.startsWith(fromDir) || url.startsWith(toDir));
+      return true;
     } on CloudException catch (error) {
       // nothing was ever written under the old name: the desired state is
       // already there
       if (error.statusCode != 404) {
         purerLog.warn(PurerLogCategory.cache, '重命名账号缓存目录失败 ${PurerLog.redactUrl(fromDir)} error=$error');
       }
+      return false;
     } catch (error) {
       purerLog.warn(PurerLogCategory.cache, '重命名账号缓存目录失败 ${PurerLog.redactUrl(fromDir)} error=$error');
+      return false;
     }
-    reset();
+  }
+
+  // Legacy mirror root of the account `fromName` belongs to, or null when it
+  // cannot be identified. The editor renames before it stores the new name, so
+  // the account is still listed without one - and only an account without a
+  // name ever carried the id suffix. Several unnamed accounts of the same kind
+  // are indistinguishable by display name alone, so nothing is guessed then.
+  static String? _legacyRootNameOf(String fromName) {
+    final unnamed = [
+      for (final server in settings.cloudServers)
+        if (!server.isWebDav && server.name.trim().isEmpty && server.displayName == fromName) server,
+    ];
+    if (unnamed.length != 1) return null;
+    final server = unnamed.single;
+    return '${server.type.label}-${server.id}';
   }
 
   // Moves (renames) the whole mirrored subtree of a folder, so a folder move
@@ -766,11 +890,16 @@ class CloudMediaCache {
   Future<void> moveFolder(String fromFolderUrl, String toFolderUrl) async {
     if (!isReady || fromFolderUrl.isEmpty || toFolderUrl.isEmpty) return;
     final client = _client();
-    final fromDir = _dirUrlFor(fromFolderUrl);
-    final toDir = _dirUrlFor(toFolderUrl);
+    final fromKey = CloudSettings.cloudFolderKey(fromFolderUrl);
+    // the mirror of this subtree lives under the legacy root: the destination
+    // has to follow it there, or the next upload creates a second copy under
+    // the current name while the moved frames stay at the old one
+    final legacy = _legacyFolders.contains(fromKey);
+    final fromDir = _dirUrlWith(fromFolderUrl, legacy);
+    final toDir = _dirUrlWith(toFolderUrl, legacy);
     if (client == null || fromDir == null || toDir == null || fromDir == toDir) return;
     try {
-      final parent = _dirUrlFor(CloudSettings.cloudParentUrl(toFolderUrl));
+      final parent = _dirUrlWith(CloudSettings.cloudParentUrl(toFolderUrl), legacy);
       if (parent != null) await _ensureDirectory(client, parent);
       await client.move(fromDir, toDir, overwrite: true);
       purerLog.info(PurerLogCategory.cache, '已移动共用缩略图文件夹 ${PurerLog.redactUrl(fromDir)} -> ${PurerLog.redactUrl(toDir)}');
@@ -781,6 +910,10 @@ class CloudMediaCache {
       }
     } catch (error) {
       purerLog.warn(PurerLogCategory.cache, '移动共用缩略图文件夹失败 ${PurerLog.redactUrl(fromDir)} error=$error');
+    }
+    if (legacy) {
+      _legacyFolders.remove(fromKey);
+      _legacyFolders.add(CloudSettings.cloudFolderKey(toFolderUrl));
     }
     _invalidateSubtree(fromFolderUrl);
     _invalidateSubtree(toFolderUrl);
@@ -1007,6 +1140,7 @@ class CloudMediaCache {
     _ensured.clear();
     _ensuring.clear();
     _missingMirrors.clear();
+    _legacyFolders.clear();
     _unavailableUntil = null;
   }
 }
