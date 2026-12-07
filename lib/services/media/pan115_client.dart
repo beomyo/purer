@@ -170,17 +170,16 @@ class Pan115Client implements CloudClient {
 
   // Reads the current 115Browser version, once per process. A failure keeps
   // the pinned fallback: an unreachable version endpoint must not block login.
-  Future<void> _ensureVersion() async {
-    if (_resolvedVersion != null) {
-      _resolvingVersion = null;
-      return;
-    }
-    _resolvingVersion ??= () async {
+  Future<void> _ensureVersion() {
+    if (_resolvedVersion != null) return Future.value();
+    // one shared future for every caller: clearing it in `finally` while
+    // another caller was awaiting it lost that await, and storing the fallback
+    // early meant a slow real answer could never replace it
+    return _resolvingVersion ??= () async {
       try {
-        // the version endpoint is not an account API call: it is fetched once,
-        // before the first request, so it must not take a pacing slot (that
-        // would add half a second to every first screen)
-        final response = await _client.get(Uri.parse(_versionUrl), headers: {'User-Agent': userAgent}).timeout(const Duration(seconds: 15));
+        final response = await _client
+            .get(Uri.parse(_versionUrl), headers: {'User-Agent': userAgent})
+            .timeout(const Duration(seconds: 15));
         final decoded = jsonDecode(utf8.decode(response.bodyBytes, allowMalformed: true));
         final data = decoded is Map ? decoded['data'] : null;
         final win = data is Map ? data['win'] : null;
@@ -188,15 +187,13 @@ class Pan115Client implements CloudClient {
         if (code.isNotEmpty) {
           _resolvedVersion = code;
           purerLog.debug(PurerLogCategory.network, '115 客户端版本 $code');
+          return;
         }
       } catch (error) {
         purerLog.debug(PurerLogCategory.network, '读取 115 版本失败，使用 $fallbackVersion error=$error');
-      } finally {
-        _resolvedVersion ??= fallbackVersion;
-        _resolvingVersion = null;
       }
-    }();
-    await _resolvingVersion;
+      _resolvedVersion = fallbackVersion;
+    }().whenComplete(() => _resolvingVersion = null);
   }
 
   // ---- session ----

@@ -85,6 +85,8 @@ class _FakeUc {
           },
           'metadata': {'part_size': 10485760},
         });
+      case '/api/file/update/hash':
+        _json(request, {'code': 0, 'data': {'finish': false}});
       case '/api/file/upload/auth':
         _json(request, {'code': 0, 'data': {'auth_key': 'key'}});
       case '/api/file/upload/finish':

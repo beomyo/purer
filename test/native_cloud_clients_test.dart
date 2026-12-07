@@ -30,6 +30,11 @@ class _FakeServer {
   int? uploadedBytes;
   String? lastDownUrlBody;
   String? dl302Method;
+  final List<String> deletedFids = [];
+  bool _renameNextUpload = false;
+
+  // UC's own behaviour on a same-name upload: the task reports a different id
+  void makeNextUploadRename() => _renameNextUpload = true;
   String? dl302Cookie;
 
   // the parent list a created folder goes into (the fake keeps `folders`)
@@ -134,9 +139,12 @@ class _FakeServer {
         api2FoldersAdd(parent, name, 'fid-$name');
         _json(request, {'code': 0, 'data': {'fid': 'fid-$name'}});
       case '/api/file/upload/pre':
+        final uploadFid = _renameNextUpload ? 'fid-second' : 'fid-first';
+        _renameNextUpload = false;
         _json(request, {
           'code': 0,
           'data': {
+            'fid': uploadFid,
             'task_id': 'task-1',
             'upload_id': 'upload-1',
             'obj_key': 'obj/key.jpg',
@@ -148,6 +156,8 @@ class _FakeServer {
           },
           'metadata': {'part_size': 10485760},
         });
+      case '/api/file/update/hash':
+        _json(request, {'code': 0, 'data': {'finish': false}});
       case '/api/file/upload/auth':
         _json(request, {'code': 0, 'data': {'auth_key': 'auth-key'}});
       case '/api/file/upload/finish':
@@ -170,6 +180,11 @@ class _FakeServer {
           'metadata': {'_total': '${folders[fid]?.length ?? 0}'},
         });
       case '/api/file/delete':
+        final decoded = jsonDecode(body) as Map;
+        deletedFids.addAll((decoded['filelist'] as List).cast<String>());
+        _json(request, {'code': 0});
+        return;
+      case '/api/file/delete-unused':
         final decoded = jsonDecode(body) as Map;
         final ids = (decoded['filelist'] as List).cast<String>();
         for (final list in folders.values) {
@@ -387,6 +402,22 @@ void main() {
       addTearDown(c.close);
       await c.list('pureruc://nuc/%E7%85%A7%E7%89%87/');
       await c.move('pureruc://nuc/%E7%85%A7%E7%89%87/b.mp4', 'pureruc://nuc/%E7%85%A7%E7%89%87/c.mp4');
+      expect(api.requests.any((r) => r.startsWith('POST /api/file/rename')), isTrue);
+    });
+
+    test('re-uploading a frame deletes the old copy and renames the new one', () async {
+      // UC answers a same-name upload by renaming the new file to `name(1)`;
+      // the cache needs exactly one file named as the scraper wrote it
+      final c = client();
+      addTearDown(c.close);
+      api.addFile('20', 'frame.jpg', 'fid-old', '');
+      await c.list('pureruc://nuc/%E7%85%A7%E7%89%87/');
+      const url = 'pureruc://nuc/%E7%85%A7%E7%89%87/frame.jpg';
+      api.makeNextUploadRename();
+      await c.putBytes(url, Uint8List.fromList([4, 5, 6, 7]));
+      // the existing file was found by name, deleted, and the duplicate
+      // renamed back to `frame.jpg`
+      expect(api.deletedFids, contains('fid-old'));
       expect(api.requests.any((r) => r.startsWith('POST /api/file/rename')), isTrue);
     });
 
