@@ -56,10 +56,11 @@ class UcClient implements CloudClient {
   // instead of Aliyun (the real one is `https://<bucket>.<upload host>`)
   final String Function(String bucket, String uploadUrl)? _ossHost;
 
-  new(this.server, {this.onCookie, String? endpoint, String Function(String bucket, String uploadUrl)? ossHost})
+  // kept on the field directly: the constructor only forwards it
+
+  new(this.server, {this.onCookie, String? endpoint, this._ossHost})
     : _cookie = server.cookie,
-      _endpoint = endpoint ?? UcClient.apiBase,
-      _ossHost = ossHost {
+      _endpoint = endpoint ?? UcClient.apiBase {
     final httpClient = HttpClient()
       ..connectionTimeout = const Duration(seconds: 20)
       ..idleTimeout = const Duration(seconds: 8);

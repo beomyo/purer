@@ -29,6 +29,8 @@ class _FakeServer {
   Map<String, String>? lastDownloadHeaders;
   int? uploadedBytes;
   String? lastDownUrlBody;
+  String? dl302Method;
+  String? dl302Cookie;
 
   // the parent list a created folder goes into (the fake keeps `folders`)
   void api2FoldersAdd(String parent, String name, String fid) {
@@ -67,7 +69,7 @@ class _FakeServer {
     final path = request.uri.path;
     requests.add('${request.method} $path${request.uri.query}');
     // the CDN hosts do not inspect the account cookie
-    if (!path.startsWith('/cdn/') && path != '/obj/key.jpg' && !_cookieOk(request)) {
+    if (!path.startsWith('/cdn/') && path != '/obj/key.jpg' && path != '/dl302' && !_cookieOk(request)) {
       request.response.statusCode = 401;
       await request.response.close();
       return;
@@ -88,6 +90,14 @@ class _FakeServer {
         _json(request, {'state': true, 'count': '${folders[cid]?.length ?? 0}', 'data': folders[cid] ?? []});
       case '/api/app/chrome/downurl':
         lastDownUrlBody = body;
+        // 115 answers the download API with a 302 to a signed CDN endpoint
+        // that only accepts GET (the real service does exactly this)
+        request.response.statusCode = 302;
+        request.response.headers.set('location', '/dl302');
+        await request.response.close();
+      case '/dl302':
+        dl302Method = request.method;
+        dl302Cookie = request.headers.value('cookie');
         _json(request, {'state': true, 'data': ''});
       case '/api/rb/delete':
         final fid = _formValue(body, 'fid[0]');
@@ -273,6 +283,19 @@ void main() {
       addTearDown(second.close);
       final resources = await second.list('purer115://n115/%E7%9B%B8%E5%86%8C/');
       expect(resources.map((r) => r.name), ['a.jpg']);
+    });
+
+    test('the download 302 is followed as a GET with the account cookie', () async {
+      final c = client();
+      addTearDown(c.close);
+      await c.list('purer115://n115/%E7%9B%B8%E5%86%8C/');
+      try {
+        await c.playbackSource('purer115://n115/%E7%9B%B8%E5%86%8C/a.jpg');
+      } catch (_) {
+        // the fake answers no real payload; the hop is what is checked
+      }
+      expect(api.dl302Method, 'GET');
+      expect(api.dl302Cookie, cookie);
     });
 
     test('the download request is form encoded with + for spaces', () async {

@@ -60,6 +60,9 @@ class Pan115Client implements CloudClient {
   final Map<String, _ResolvedLink> _links = {};
 
   final CloudServer server;
+  // kept separately: `dart:io` only sends a Cookie header it manages itself
+  // (`HttpClient.addCookie`); one set through the request headers is dropped
+  late final HttpClient _ioClient;
   late final http.Client _client;
   // the cookie can be rotated by the server; the registry persists the new one
   late String _cookie;
@@ -93,6 +96,7 @@ class Pan115Client implements CloudClient {
     if (server.ignoreTlsErrors) {
       httpClient.badCertificateCallback = ((cert, host, port) => true);
     }
+    _ioClient = httpClient;
     _client = IOClient(httpClient);
   }
 
@@ -197,7 +201,56 @@ class Pan115Client implements CloudClient {
 
   // ---- session ----
 
-  Map<String, String> get _cookies => _cookie.isEmpty ? const {} : {'Cookie': _cookie};
+  // `dart:io` drops a Cookie header set on a request, so the session cookie
+  // goes into `HttpClientRequest.cookies` (built by `_ioRequest`) on every call
+  List<Cookie> get _jarCookies {
+    if (_cookie.isEmpty) return const [];
+    final cookies = <Cookie>[];
+    for (final part in _cookie.split(';')) {
+      final index = part.indexOf('=');
+      if (index <= 0) continue;
+      final name = part.substring(0, index).trim();
+      final value = part.substring(index + 1).trim();
+      if (name.isEmpty) continue;
+      cookies.add(Cookie(name, value));
+    }
+    return cookies;
+  }
+
+  static Map<String, String> _headersOf(HttpHeaders headers) {
+    final map = <String, String>{};
+    headers.forEach((name, values) {
+      map[name] = values.join(',');
+    });
+    return map;
+  }
+
+  // builds a `dart:io` request with the session cookie attached, then hands the
+  // response back through the `http` style the rest of the client uses
+  Future<http.StreamedResponse> _send(http.BaseRequest request) async {
+    final ioRequest = await _ioClient.openUrl(request.method, request.url);
+    ioRequest.followRedirects = false;
+    for (final entry in request.headers.entries) {
+      ioRequest.headers.set(entry.key, entry.value);
+    }
+    for (final cookie in _jarCookies) {
+      ioRequest.cookies.add(cookie);
+    }
+    final body = await request.finalize().toBytes();
+    ioRequest.contentLength = body.length;
+    ioRequest.add(body);
+    final response = await ioRequest.close();
+    return http.StreamedResponse(
+      response,
+      response.statusCode,
+      contentLength: response.contentLength >= 0 ? response.contentLength : null,
+      request: request,
+      // `HttpHeaders` has no map view; fold it into a plain map for `http`
+      headers: _headersOf(response.headers),
+      isRedirect: response.isRedirect,
+      reasonPhrase: response.reasonPhrase,
+    );
+  }
 
   // A cheap probe of the session. `/files/index_info` carries space and device
   // info, not a login flag: the reference client validates its cookie with
@@ -232,9 +285,9 @@ class Pan115Client implements CloudClient {
       int status;
       Uint8List bytes;
       if (method == 'GET') {
-        final response = await _client.get(uri, headers: {..._cookies, 'User-Agent': userAgent}).timeout(const Duration(seconds: 45));
+        final response = await _send(http.Request('GET', uri)..headers.addAll({'User-Agent': userAgent})).timeout(const Duration(seconds: 45));
         status = response.statusCode;
-        bytes = response.bodyBytes;
+        bytes = await response.stream.toBytes();
         _absorbCookies(response.statusCode, response.headers);
       } else {
         // 115's download API rejects a form body encoded with `%20` for spaces
@@ -243,15 +296,14 @@ class Pan115Client implements CloudClient {
         // body is encoded the same way here.
         final request = http.Request('POST', uri)
           ..headers.addAll({
-            ..._cookies,
             'User-Agent': userAgent,
             'Content-Type': 'application/x-www-form-urlencoded',
-            if (accept != null) 'Accept': accept,
+            'Accept': ?accept,
           })
           ..body = (form ?? const {}).entries.map((e) => '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}').join('&');
-        final response = await _client.send(request).timeout(const Duration(seconds: 45));
+        final response = await _sendFollowingRedirects(request).timeout(const Duration(seconds: 45));
         status = response.statusCode;
-        bytes = await response.stream.toBytes();
+        bytes = response.bodyBytes;
         _absorbCookies(response.statusCode, response.headers);
       }
       return _decode(status, bytes);
@@ -262,6 +314,38 @@ class Pan115Client implements CloudClient {
     } finally {
       cloudTraffic.finish(transfer);
     }
+  }
+
+  // Some 115 endpoints answer `302` to a signed CDN address that then carries
+  // the real answer (the download API does this). `package:http` follows a
+  // GET's redirects on its own, but a POST's redirect is not followed, so the
+  // hop is done here; cookies and the UA travel with it.
+  Future<http.Response> _sendFollowingRedirects(http.Request request) async {
+    var current = request;
+    for (var hop = 0; hop < 5; hop++) {
+      final streamed = await _send(current);
+      final location = streamed.headers['location'];
+      final body = await streamed.stream.toBytes();
+      final response = http.Response.bytes(body, streamed.statusCode, headers: streamed.headers, request: current);
+      if (!const {301, 302, 303, 307, 308}.contains(response.statusCode) || location == null || location.isEmpty) {
+        return response;
+      }
+      final target = current.url.resolve(location);
+      // `http.Request.headers` keeps the values set on it; the cookie was set
+      // there when the original request was built
+      // `http.Request.headers` normalises names differently from the map we
+      // built, so the cookie is looked up case-insensitively
+      final headers = <String, String>{for (final entry in current.headers.entries) entry.key.toLowerCase(): entry.value};
+      if (!_isProviderHost(target.host)) headers.remove('cookie');
+      // `dl302` is a download endpoint that only accepts GET; the signed URL
+      // carries its authorization in the query, so the hop becomes a plain GET
+      current = http.Request('GET', target)..headers.addAll(headers);
+    }
+    throw const CloudException('115 重定向次数过多');
+  }
+
+  static bool _isProviderHost(String host) {
+    return host == '115.com' || host.endsWith('.115.com') || host == '115cdn.net' || host.endsWith('.115cdn.net');
   }
 
   // 115 rotates the session cookie occasionally; keeping the newest one means a
