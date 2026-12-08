@@ -64,10 +64,9 @@ class CloudStreamProxy {
   // it needs; it is called again whenever the cached link has gone stale or the
   // provider rejects it.
   //
-  // `initial` is a link the caller resolved just before calling this (the page
-  // resolves once up front so a provider that refuses one is reported before
-  // the player opens); it seeds the cache instead of being thrown away and
-  // asked for a second time.
+  // `initial` seeds the cache with a link the caller already resolved (a caller
+  // that wants to fail early can still pass one); when it is omitted the link
+  // is resolved lazily, the moment the player first requests the stream.
   //
   // The port is opened lazily, so a WebDAV-only setup never starts a server.
   // The token itself is a short opaque id: the storage URL contains slashes and
@@ -186,6 +185,16 @@ class CloudStreamProxy {
     throw const HttpException('too many redirects');
   }
 
+  // Why resolving this video's link last failed, or null. The page has no link
+  // to resolve itself any more (the proxy does it lazily), so this is what lets
+  // a player error report the provider's real reason instead of a bare
+  // "failed to open".
+  String? lastResolveError(String key) {
+    final token = _tokens[key];
+    if (token == null) return null;
+    return _targets[token]?.lastError;
+  }
+
   // The service was removed: its videos must not keep answering through the
   // local port from a resolver that can no longer reach it.
   void forgetServer(String serverId) {
@@ -232,6 +241,8 @@ class _ProxyTarget {
   CloudPlaybackSource? _link;
   DateTime? _resolvedAt;
   Future<CloudPlaybackSource>? _resolving;
+  // the last resolve failure, for the page's error text
+  String? lastError;
 
   new(this.resolve);
 
@@ -268,7 +279,13 @@ class _ProxyTarget {
       final source = await resolve();
       _link = source;
       _resolvedAt = DateTime.now();
+      lastError = null;
       return source;
+    } catch (error) {
+      // the page shows this under the player's error, so it keeps the
+      // provider's own wording ("登录失效" etc.) instead of a generic failure
+      lastError = cloudErrorText(error);
+      rethrow;
     } finally {
       _resolving = null;
     }

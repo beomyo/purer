@@ -338,6 +338,10 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
         _loadWatchdog = null;
         setState(() {
           _failed = true;
+          // The link is resolved by the proxy now, so the reason a stream
+          // could not open (an expired login, a restricted file) is not in the
+          // player's message: the proxy records the provider's own wording.
+          _failureDetail = cloudStreamProxy.lastResolveError(_storageUri) ?? _failureDetail;
           // the controls hide during playback; the error screen must keep its
           // back button reachable
           _showControls = true;
@@ -560,11 +564,12 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     final base = entry ?? _entry;
     final server = cloudRegistry.serverForUrl(storageUri);
     if (server != null && !server.isWebDav) {
-      // resolve once here so a provider that refuses a link fails the page at
-      // once, with the player's retry, instead of showing up as a stream error
-      // seconds later. The proxy still gets the resolver, because it has to ask
-      // again when the link expires during playback.
-      final source = await cloudRegistry.playbackSource(storageUri);
+      // Do NOT resolve the provider link here. Asking the provider is one or
+      // more paced API calls (115 holds a 2/s budget), and waiting for them left
+      // the page on a blank spinner for about a second before any player
+      // existed. The proxy resolves the link itself the moment the player opens
+      // the stream, so the player and its UI appear at once; a provider that
+      // refuses the link still surfaces through the player's own error event.
       final localUrl = await cloudStreamProxy.urlFor(
         storageUri,
         // the provider's own link cache lives longer than the proxy's: dropping
@@ -574,7 +579,6 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
           cloudRegistry.invalidatePlaybackLink(storageUri);
           return cloudRegistry.playbackSource(storageUri);
         },
-        initial: source,
       );
       _playbackHeaders = const {};
       return base.copyWith(uri: localUrl);
