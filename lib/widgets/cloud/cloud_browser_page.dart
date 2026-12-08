@@ -1012,6 +1012,10 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     unawaited(_applyFolderCache(url, snapshot.media));
     // re-insert so a folder that is revisited often is not the first evicted
     _rememberSnapshot(url, snapshot);
+    // a cached folder never goes through `_fetch`, which is where the backend
+    // warm-up lived: without this, the very first video opened in a re-visited
+    // folder paid MediaKit's start-up on the tap
+    if (snapshot.media.any((e) => e.isVideo)) _warmUpVideoBackend();
     if (!_startAtTop) _verifyScrollOffset(url);
     _startAtTop = false;
     _revealCurrentCrumb();
@@ -2573,7 +2577,11 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     if (_videoBackendLoaded) return;
     _videoBackendLoaded = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      Future.delayed(const Duration(milliseconds: 600), videoControllerFactory.init);
+      // off the first paint of the folder, but well before a user can scroll to
+      // and tap a video: MediaKit's start-up (libmpv load) then happens during
+      // idle time instead of on the tap, which is what made the first video of
+      // a session slow to start
+      Future.delayed(const Duration(milliseconds: 300), videoControllerFactory.init);
     });
   }
 

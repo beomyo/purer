@@ -185,6 +185,15 @@ class CloudStreamProxy {
     throw const HttpException('too many redirects');
   }
 
+  // Starts resolving this video's link in the background, so the player's
+  // first byte does not wait for the provider's paced API calls. A no-op when
+  // the link is already resolved or being resolved, or (WebDAV) when the URL
+  // needs no resolution.
+  void prefetch(String key, {bool needed = true}) {
+    if (!needed) return;
+    _targets[_tokens[key]]?.prefetch();
+  }
+
   // Why resolving this video's link last failed, or null. The page has no link
   // to resolve itself any more (the proxy does it lazily), so this is what lets
   // a player error report the provider's real reason instead of a bare
@@ -254,6 +263,18 @@ class _ProxyTarget {
     _resolvedAt = DateTime.now();
   }
 
+  // Starts resolving now, so the link is ready by the time the player first
+  // asks for bytes. Called when the page opens; a failure is kept in
+  // `lastError` and shown if the player then fails, so it is not lost.
+  void prefetch() {
+    if (_link != null && _resolvedAt != null) return;
+    // Nobody awaits this one, so its failure must not surface as an unhandled
+    // error: it is kept in `lastError` (for the page's error text) and the next
+    // `link()` call starts a fresh resolve.
+    _resolving ??= _resolveNow();
+    _resolving?.ignore();
+  }
+
   Future<CloudPlaybackSource> link(Duration ttl, {bool force = false}) {
     final cached = _link;
     final resolvedAt = _resolvedAt;
@@ -264,14 +285,16 @@ class _ProxyTarget {
       // The provider rejected the link: whatever resolve is in flight was
       // started from the same stale state, so joining it would hand back a link
       // that was just refused. Wait for it (it may be the one that failed), then
-      // resolve again.
+      // resolve again. A prefetch that merely *failed* must not block this: it
+      // only leaves `_resolving` null, and the next line starts a fresh one.
       final running = _resolving;
       if (running == null) return _resolving = _resolveNow();
       return running.then((_) => _resolving = _resolveNow(), onError: (_) => _resolving = _resolveNow());
     }
     // one resolve at a time: when a link expires the player may already have
-    // several requests in flight, and each of them would ask the provider
-    return _resolving = _resolveNow();
+    // several requests in flight, and each of them would ask the provider.
+    // A prefetch already in flight is shared.
+    return _resolving ??= _resolveNow();
   }
 
   Future<CloudPlaybackSource> _resolveNow() async {

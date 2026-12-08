@@ -185,6 +185,39 @@ void main() {
     expect(cdn.requests.map((r) => r['path']), ['/stale.mp4', '/file.mp4']);
   });
 
+  test('a prefetch is shared with the player\'s first request', () async {
+    var resolves = 0;
+    final url = await proxy.urlFor('purer115://prefetch', () async {
+      resolves++;
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      return CloudPlaybackSource('${cdn.base}/file.mp4', headers: {'User-Agent': 'ua'});
+    });
+    // the page starts the resolve before the player asks for bytes
+    proxy.prefetch('purer115://prefetch');
+    final response = await get(url, range: 'bytes=0-9');
+    await response.drain<void>();
+    expect(response.statusCode, 206);
+    // the player's request joined the prefetch instead of resolving again
+    expect(resolves, 1);
+  });
+
+  test('a prefetch that fails is retried when the player asks', () async {
+    var resolves = 0;
+    final url = await proxy.urlFor('purer115://prefetch-fail', () async {
+      resolves++;
+      if (resolves == 1) throw const CloudException('登录失效', statusCode: 401);
+      return CloudPlaybackSource('${cdn.base}/file.mp4', headers: {'User-Agent': 'ua'});
+    });
+    proxy.prefetch('purer115://prefetch-fail');
+    // let the failing prefetch settle before the player asks
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    final response = await get(url);
+    await response.drain<void>();
+    expect(response.statusCode, 200);
+    expect(resolves, 2);
+    expect(proxy.lastResolveError('purer115://prefetch-fail'), isNull);
+  });
+
   test('an initial link is used instead of resolving again', () async {
     var resolves = 0;
     final url = await proxy.urlFor(

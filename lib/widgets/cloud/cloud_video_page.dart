@@ -1,6 +1,9 @@
 import 'dart:async';
+import 'dart:ui' show ImageFilter;
 
 import 'package:purer/model/entry/cache.dart';
+import 'package:purer/model/entry/extensions/images.dart';
+import 'package:purer/image_providers/thumbnail_provider.dart';
 import 'package:purer/model/entry/entry.dart';
 import 'package:purer/model/settings/settings.dart';
 import 'package:purer/model/source/cloud/cloud_entry.dart';
@@ -138,6 +141,9 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
   Future<void> _resolveThenCreate() async {
     final generation = ++_openGeneration;
     try {
+      // WebDAV resolves synchronously (the URL already carries the credentials),
+      // a native service just binds a loopback URL: nothing here may wait on the
+      // network, or the player is built late
       final resolved = await _resolvePlayback(_storageUri);
       if (!mounted || generation != _openGeneration) return;
       setState(() => _entry = resolved);
@@ -581,6 +587,13 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
         },
       );
       _playbackHeaders = const {};
+      // Resolve in the background while the player is still starting up. The
+      // player builds its video output before it opens the stream (a native
+      // surface, tens of milliseconds), which is time the provider's paced
+      // API calls (115: about three requests at 2/s) can spend on the link
+      // instead of adding to the first byte. Issued and not awaited: the proxy
+      // shares an in-flight resolve, so the player's first request joins it.
+      cloudStreamProxy.prefetch(storageUri);
       return base.copyWith(uri: localUrl);
     }
     // WebDAV: the URL embeds the credentials (the player parses them), so no
@@ -904,6 +917,11 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     );
   }
 
+  // The already-decoded thumbnail of this video, if the grid left one behind.
+  // `bestCachedThumbnail` would fall back to asking for one (a video frame
+  // extraction), which is exactly the work the player is about to do itself.
+  ThumbnailProvider? get _loadingPreview => _entry.cachedThumbnails.firstOrNull;
+
   @override
   Widget build(BuildContext context) {
     final controller = _controller;
@@ -961,6 +979,20 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
                   controller.play();
                   _scheduleHideControls();
                 },
+              ),
+            ),
+          // The thumbnail the grid already decoded, blurred, behind the
+          // spinner: a player that still has to resolve the link and decode a
+          // first frame otherwise shows a plain black page, which reads as
+          // "nothing happened". It is a cached bitmap, so it costs no network.
+          if (!ready && !hasError && !_resumePromptOpen && _loadingPreview != null)
+            Center(
+              child: Opacity(
+                opacity: .45,
+                child: ImageFiltered(
+                  imageFilter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                  child: Image(image: _loadingPreview!, fit: BoxFit.contain, errorBuilder: (context, error, stack) => const SizedBox.shrink()),
+                ),
               ),
             ),
           // waiting for the user (the resume prompt) is not loading: a spinner
