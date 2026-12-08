@@ -247,9 +247,6 @@ class SettingKeys {
   static const cloudDecodeMemoryLimitKey = 'cloud_decode_memory_limit';
   // disk cache budget in MB (256..4096)
   static const cloudDiskCacheSizeMbKey = 'cloud_disk_cache_size_mb';
-  // store a small JPEG of each displayed cloud thumbnail, so revisiting a
-  // folder decodes locally instead of downloading the originals again
-  static const cloudThumbnailDiskCacheKey = 'cloud_thumbnail_disk_cache';
   // diagnostic operation log (network, thumbnails, scraping)
   static const cloudLogEnabledKey = 'cloud_log_enabled';
 

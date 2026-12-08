@@ -507,6 +507,7 @@ final Set<String> _thumbCopyQueued = {};
 final List<_ThumbCopyJob> _thumbCopyJobs = [];
 Timer? _thumbCopyIdleTimer;
 bool _thumbCopyDraining = false;
+int _thumbCopyGeneration = 0;
 
 class _ThumbCopyJob {
   final String uri;
@@ -514,8 +515,11 @@ class _ThumbCopyJob {
   // as it is replaced, while this copy is only read when the queue drains
   final ui.Image image;
   final int targetDim;
+  // bumped by a cache clear: an encode that finishes afterwards must not write
+  // its copy back into the cache the user just emptied
+  final int generation;
 
-  new(this.uri, this.image, this.targetDim);
+  new(this.uri, this.image, this.targetDim, this.generation);
 }
 
 String _thumbCopyDataKey(String uri) => '$_thumbCopyDataPrefix$uri';
@@ -573,7 +577,6 @@ Future<int> _thumbCopyDim(String uri) async {
 }
 
 Future<Uint8List?> _smallThumbnailOf(String uri, int maxDim) async {
-  if (!settings.cloudThumbnailDiskCacheEnabled) return null;
   final known = _thumbCopyDims[uri];
   // the memoized size is only a hint (and saves the file read when the copy is
   // known to be too small); the payload itself decides
@@ -603,7 +606,7 @@ Future<Uint8List?> _smallThumbnailOf(String uri, int maxDim) async {
 // encoded after a short idle period, in a separate isolate, so it never blocks
 // a frame or competes with the tiles of a scroll.
 Future<void> cacheCloudThumbnailCopy(String uri, ui.Image image) async {
-  if (!isCloudUri(uri) || !settings.cloudThumbnailDiskCacheEnabled) return;
+  if (!isCloudUri(uri)) return;
   final width = image.width;
   final height = image.height;
   final longest = math.max(width, height);
@@ -629,7 +632,7 @@ Future<void> cacheCloudThumbnailCopy(String uri, ui.Image image) async {
     dropped.image.dispose();
     _thumbCopyQueued.remove(dropped.uri);
   }
-  _thumbCopyJobs.add(_ThumbCopyJob(uri, copy, targetDim));
+  _thumbCopyJobs.add(_ThumbCopyJob(uri, copy, targetDim, _thumbCopyGeneration));
   _scheduleThumbCopyDrain();
 }
 
@@ -694,9 +697,9 @@ Future<void> _encodeThumbCopy(_ThumbCopyJob job) async {
     if (jpeg == null || jpeg.isEmpty) return;
     final encodedDim = math.max(targetWidth, targetHeight);
     if ((_thumbCopyDims[job.uri] ?? 0) >= encodedDim) return;
-    // the user can turn the disk cache off (or clear it) while the isolate
-    // encodes: writing the copy back then would resurrect what was dropped
-    if (!settings.cloudThumbnailDiskCacheEnabled) return;
+    // the user can clear the cache while the isolate encodes: writing the copy
+    // back then would resurrect what was dropped
+    if (job.generation != _thumbCopyGeneration) return;
     // size header + JPEG in one payload, so the size can never disagree with
     // the bytes it describes
     final payload = Uint8List(jpeg.length + _thumbCopyHeaderBytes);
@@ -723,6 +726,9 @@ Future<void> evictCloudThumbnailCopy(String uri) async {
 // been written this session, otherwise the in-memory dimensions would keep
 // skipping the copy that no longer exists.
 void resetCloudThumbnailCaches() {
+  // invalidates the encodes already running: they would otherwise write their
+  // copies back into the cache this reset just emptied
+  _thumbCopyGeneration++;
   _thumbCopyDims.clear();
   _thumbCopyQueued.clear();
   _thumbCopyIdleTimer?.cancel();

@@ -23,10 +23,12 @@ class CloudOptionsSheet extends StatelessWidget {
   Widget build(BuildContext context) {
     return SafeArea(
       top: false,
-      // the sheet follows its content instead of always filling the route's
-      // maximum height: with every group collapsed it is a short card
+      // The sheet fills the height the route offers instead of hugging its
+      // content: a bottom-anchored sheet that grows with its content moves its
+      // own top edge up whenever a group is expanded, so every row above the
+      // tapped one jumps. With a fixed height only the rows below the tapped
+      // group move, and the groups scroll inside the sheet.
       child: Column(
-        mainAxisSize: MainAxisSize.min,
         children: [
           Padding(
             padding: const EdgeInsetsDirectional.fromSTEB(16, 0, 8, 0),
@@ -42,7 +44,7 @@ class CloudOptionsSheet extends StatelessWidget {
             ),
           ),
           const Divider(height: 1),
-          Flexible(
+          Expanded(
             child: LayoutBuilder(
               builder: (context, constraints) {
                 final headerWidget = header;
@@ -53,7 +55,6 @@ class CloudOptionsSheet extends StatelessWidget {
                 // height, so only the tapped column moves.
                 final half = (children.length + 1) ~/ 2;
                 return ListView(
-                  shrinkWrap: true,
                   padding: const EdgeInsets.only(bottom: 24),
                   children: [
                     ?headerWidget,

@@ -44,10 +44,6 @@ class CloudSettingsPage extends StatelessWidget {
       VideoResumptionMode.ask => l10n.settingsAskEverytime,
       VideoResumptionMode.always => l10n.videoResumptionModeAlways,
     };
-    // the mirror folder name of the 115/UC accounts: it is part of the remote
-    // path, so it is shown (not edited) next to the cache folder
-    final mirrorDirectory = _mirrorDirectoryName();
-
     return PurerScaffold(
       appBar: AppBar(
         title: Text(l10n.settingsPageTitle),
@@ -119,11 +115,10 @@ class CloudSettingsPage extends StatelessWidget {
               _SectionHeader(text: l10n.cloudThumbnailCacheAndScrapeSection),
               // browsing without thumbnails downloads nothing until a file is
               // opened: the option that a metered connection or a huge folder
-              // needs. Its explanation is too important to hide behind the "i"
+              // needs
               SwitchListTile(
                 secondary: const Icon(Icons.image_outlined),
-                title: Text(l10n.cloudShowThumbnails),
-                subtitle: _description(context, l10n.cloudShowThumbnailsDescription),
+                title: _titleWithInfo(l10n.cloudShowThumbnails, l10n.cloudShowThumbnailsDescription),
                 value: settings.cloudShowThumbnails,
                 onChanged: (value) => settings.cloudShowThumbnails = value,
               ),
@@ -134,12 +129,11 @@ class CloudSettingsPage extends StatelessWidget {
                 onChanged: (value) => settings.cloudVideoThumbnails = value,
               ),
               // the caveat that 115 cannot host the cache (its upload is a
-              // separate protocol) decides whether this can be turned on at all,
-              // so it belongs on the row instead of in the "i" bubble
+              // separate protocol) and what 115/UC browsing gets from it are part
+              // of the explanation behind the "i", like every other row's
               SwitchListTile(
                 secondary: const Icon(Icons.cloud_upload_outlined),
-                title: Text(l10n.cloudThumbnailCacheEnable),
-                subtitle: _description(context, l10n.cloudThumbnailCacheEnableDescription),
+                title: _titleWithInfo(l10n.cloudThumbnailCacheEnable, l10n.cloudThumbnailCacheEnableDescription),
                 value: settings.cloudThumbnailCacheEnabled,
                 onChanged: (value) async {
                   if (!value) {
@@ -163,26 +157,7 @@ class CloudSettingsPage extends StatelessWidget {
                   subtitle: Text(_cacheFolderText(context)),
                   onTap: () => _pickCacheFolder(context),
                 ),
-                // the folder the mirror is written into inside the cache
-                // folder: the desktop scrapers use the same name, and a name
-                // that differs means the two sides never share a frame
-                if (mirrorDirectory != null)
-                  ListTile(
-                    leading: const Icon(Icons.account_tree_outlined),
-                    title: _titleWithInfo(l10n.cloudThumbnailCacheMirrorDirectory, l10n.cloudThumbnailCacheMirrorDirectoryDescription),
-                    subtitle: Text(l10n.cloudThumbnailCacheMirrorDirectoryValue(mirrorDirectory)),
-                  ),
               ],
-              // 115/UC browsing shows what the shared cache already holds; only
-              // videos missing from it are extracted on the phone
-              if (settings.cloudServers.any((server) => !server.isWebDav))
-                Padding(
-                  padding: const EdgeInsetsDirectional.fromSTEB(16, 0, 16, 8),
-                  child: Text(
-                    l10n.cloudNativeThumbnailSource,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
-                  ),
-                ),
               ValueListenableBuilder<CloudScrapeProgress>(
                 valueListenable: cloudThumbnailScraper.progress,
                 builder: (context, progress, child) {
@@ -225,19 +200,14 @@ class CloudSettingsPage extends StatelessWidget {
               ),
               // the budget shared by originals, video frames, sprite sheets and
               // thumbnail copies: what it counts and what happens at "no limit"
-              // is the explanation people need before lowering it
+              // is the explanation people need before lowering it. The small
+              // thumbnail copies are always written, so a revisit decodes
+              // locally; the budget is what bounds them
               ListTile(
                 leading: const Icon(Icons.sd_storage_outlined),
-                title: Text(l10n.cloudDiskCacheSize),
-                subtitle: _description(context, l10n.cloudDiskCacheSizeDescription),
+                title: _titleWithInfo(l10n.cloudDiskCacheSize, l10n.cloudDiskCacheSizeDescription),
                 trailing: Text(_sizeLabel(context, settings.cloudDiskCacheSizeMb)),
                 onTap: () => _pickDiskCacheSize(context),
-              ),
-              SwitchListTile(
-                secondary: const Icon(Icons.photo_size_select_large_outlined),
-                title: _titleWithInfo(l10n.cloudThumbnailDiskCache, l10n.cloudThumbnailDiskCacheDescription),
-                value: settings.cloudThumbnailDiskCacheEnabled,
-                onChanged: (value) => settings.cloudThumbnailDiskCacheEnabled = value,
               ),
               const _CacheUsageTile(),
               const Divider(),
@@ -250,8 +220,7 @@ class CloudSettingsPage extends StatelessWidget {
               _SectionHeader(text: l10n.cloudDiagnosticsSection),
               ListTile(
                 leading: const Icon(Icons.receipt_long_outlined),
-                title: Text(l10n.cloudLogTitle),
-                subtitle: Text(l10n.cloudLogEntrySubtitle),
+                title: _titleWithInfo(l10n.cloudLogTitle, l10n.cloudLogEntrySubtitle),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () => Navigator.push(
                   context,
@@ -277,27 +246,6 @@ class CloudSettingsPage extends StatelessWidget {
         InfoTooltip(description),
       ],
     );
-  }
-
-  // An explanation important enough to be read without hunting for the "i".
-  // bodySmall keeps it visually below the row title it belongs to.
-  static Widget _description(BuildContext context, String text) {
-    return Text(
-      text,
-      style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
-    );
-  }
-
-  // The folder name the shared cache mirrors a native account under, for the
-  // accounts configured right now (they can differ, e.g. two unnamed 115
-  // accounts). Null with no 115/UC service: a WebDAV service is mirrored by its
-  // own path, so there is no single name to show.
-  static String? _mirrorDirectoryName() {
-    final names = <String>{
-      for (final server in settings.cloudServers)
-        if (!server.isWebDav) CloudMediaCache.mirrorRootName(server),
-    };
-    return names.isEmpty ? null : names.join(' / ');
   }
 
   // one line for the settings entry: what the last run ended up as, or what is

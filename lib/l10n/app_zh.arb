@@ -216,7 +216,7 @@
   "cloudThumbnailRate": "抽帧速率（次/秒）",
   "cloudThumbnailRatePerFolder": "仅对当前文件夹生效",
   "cloudThumbnailCacheEnable": "启用共用缩略图缓存",
-  "cloudThumbnailCacheEnableDescription": "缩略图与雪碧图按原目录结构保存到所选文件夹，文件名包含视频时长；换设备或清理本地缓存后可直接复用。缓存可放在 WebDAV 或 UC 账号上（115 的写入是另一套上传协议，暂不支持）；没有该缓存时，手机只在需要时现场抽帧",
+  "cloudThumbnailCacheEnableDescription": "缩略图与雪碧图按原目录结构保存到所选文件夹，文件名包含视频时长；换设备或清理本地缓存后可直接复用。缓存可放在 WebDAV 或 UC 账号上（115 的写入是另一套上传协议，暂不支持）。没有该缓存时，手机只在需要时现场抽帧；使用 115 / UC 时，缩略图与雪碧图优先来自这里的共用缓存，已在桌面生成的无需再跑，只有缓存中缺失的视频才由手机现场抽帧",
   "cloudThumbnailCacheFolder": "缓存文件夹",
   "cloudThumbnailCacheFolderUnset": "未选择",
   "cloudThumbnailCachePickFolder": "选择缓存文件夹（WebDAV 或 UC）",
@@ -425,7 +425,7 @@
   },
   "cloudLocalCacheSection": "本地缓存",
   "cloudDiskCacheSize": "磁盘缓存上限",
-  "cloudDiskCacheSizeDescription": "下载的原图、视频帧、雪碧图和小图副本占用的本地空间上限；选择「不限制」会一直增长，请确认存储空间充足",
+  "cloudDiskCacheSizeDescription": "下载的原图、视频帧、雪碧图和看过的图片的小尺寸副本共用的本地空间上限。小尺寸副本会自动保存，再次打开文件夹时直接本地显示、不再重新下载；选择「不限制」会一直增长，请确认存储空间充足",
   "cloudDiskCacheUnlimited": "不限制",
   "cloudDiskCacheUsage": "已用 {size}",
   "@cloudDiskCacheUsage": {
@@ -435,8 +435,6 @@
       }
     }
   },
-  "cloudThumbnailDiskCache": "缓存缩略图副本",
-  "cloudThumbnailDiskCacheDescription": "把看过的图片保存为小尺寸副本，再次打开文件夹时直接本地显示，节省流量",
   "cloudClearCacheConfirmation": "确定清理本地缓存？下载的原图、视频帧和雪碧图都需要重新下载。",
   "cloudTaskCancelled": "已取消，已处理 {done} / {total} 项",
   "@cloudTaskCancelled": {
@@ -505,7 +503,6 @@
   "cloudNativeBrowseOnly": "115 账号仅用于浏览，不承载共用缩略图缓存（UC 可以承载）",
   "cloudNativeSignInHint": "登录 115 / UC 网页版，从开发者工具或其他地方复制请求里的完整 Cookie 粘贴到这里",
   "cloudTestConnectionNeedsCookie": "请先填写 Cookie",
-  "cloudNativeThumbnailSource": "使用 115 / UC 时，缩略图与雪碧图优先来自上方的共用缓存（已在桌面生成的无需再跑）；只有缓存中缺失的视频才会由手机现场抽帧",
   "cloudVideoTitleScrollSetting": "播放页标题滚动",
   "cloudMosaicNameScrollSetting": "马赛克文件名滚动",
   "settingsAppearanceSection": "外观",
@@ -540,15 +537,5 @@
     }
   },
   "cloudLayoutAffectsAllImages": "图片",
-  "cloudLayoutAffectsAllVideos": "视频",
-  "cloudThumbnailCacheMirrorDirectory": "镜像目录名",
-  "cloudThumbnailCacheMirrorDirectoryValue": "{name}",
-  "@cloudThumbnailCacheMirrorDirectoryValue": {
-    "placeholders": {
-      "name": {
-        "type": "String"
-      }
-    }
-  },
-  "cloudThumbnailCacheMirrorDirectoryDescription": "桌面刮削器按这个名字写入镜像目录；账号名与它不同时两边不会互相复用"
+  "cloudLayoutAffectsAllVideos": "视频"
 }

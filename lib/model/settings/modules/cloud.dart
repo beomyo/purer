@@ -1348,13 +1348,6 @@ mixin CloudSettings on SettingsAccess {
     set(SettingKeys.cloudDiskCacheSizeMbKey, value);
   }
 
-  // Stores a small JPEG of every displayed cloud thumbnail, so that opening a
-  // folder again decodes from a local copy instead of downloading the original
-  // files again. The cache holds many more images than originals would.
-  bool get cloudThumbnailDiskCacheEnabled => getBool(SettingKeys.cloudThumbnailDiskCacheKey) ?? true;
-
-  set cloudThumbnailDiskCacheEnabled(bool newValue) => set(SettingKeys.cloudThumbnailDiskCacheKey, newValue);
-
   // Whether the browser draws thumbnails at all. Turning it off turns the grid
   // into a file list that downloads nothing until a file is opened, which is
   // what a metered connection or a huge folder needs.

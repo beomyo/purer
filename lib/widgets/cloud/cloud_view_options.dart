@@ -225,12 +225,12 @@ class CloudViewOptionsSheet extends StatelessWidget {
   // layout choice and column count, kept visible above the collapsible groups
   Widget _layoutQuickBlock(BuildContext context) {
     final l10n = context.l10n;
-    final theme = Theme.of(context);
     final currentLayout = settings.cloudLayoutFor(_url, video: video);
     // with per-folder layouts off the switcher does not change this folder: it
     // writes the global default of the current media kind, so it also changes
-    // every other folder showing that kind
-    final affectsAll = settings.cloudLayoutPerFolder
+    // every other folder showing that kind. That consequence is part of the
+    // switch's explanation instead of a line under the switcher.
+    final perFolderInfo = settings.cloudLayoutPerFolder
         ? null
         : l10n.cloudLayoutAffectsAllFolders(video ? l10n.cloudLayoutAffectsAllVideos : l10n.cloudLayoutAffectsAllImages);
     final columns = settings.cloudColumns;
@@ -296,19 +296,16 @@ class CloudViewOptionsSheet extends StatelessWidget {
               );
             },
           ),
-          if (affectsAll != null)
-            Padding(
-              padding: const EdgeInsetsDirectional.fromSTEB(4, 2, 0, 0),
-              child: Text(
-                affectsAll,
-                style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
-              ),
-            ),
           // the switch sits next to the choice it modifies, so it stays
           // reachable when the "默认视图" group below is hidden
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
-            title: Text(l10n.cloudLayoutPerFolder),
+            title: Row(
+              children: [
+                Flexible(child: Text(l10n.cloudLayoutPerFolder)),
+                if (perFolderInfo != null) InfoTooltip(perFolderInfo),
+              ],
+            ),
             value: settings.cloudLayoutPerFolder,
             onChanged: (v) => settings.cloudLayoutPerFolder = v,
           ),
