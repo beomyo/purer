@@ -505,7 +505,6 @@ class ImageRequest extends Equatable {
   final int? pageId;
   final int? sizeBytes;
   final BytesReceivedCallback? onBytesReceived;
-
   @override
   List<Object?> get props => [uri, mimeType, rotationDegrees, isFlipped, isAnimated, pageId, sizeBytes, onBytesReceived];
 

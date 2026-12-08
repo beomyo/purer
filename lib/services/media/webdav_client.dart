@@ -82,7 +82,11 @@ class WebDavClient implements CloudClient {
   void close() => _client.close();
 
   // a WebDAV path is its own address: nothing is cached that a move could make
-  // stale
+  // stale, and its URL carries the credentials, so there is no resolved link to
+  // forget either
+  @override
+  void invalidatePlaybackLink(String url) {}
+
   @override
   void invalidate(String url) {}
 
@@ -187,6 +191,18 @@ class WebDavClient implements CloudClient {
 
   // A transient server answer (rate limit or a gateway failure) is what the
   // retry wrapper exists for; `Retry-After` is carried along when present.
+  // A failure status on an operation whose exception carries the operation name
+  // ("下载失败") rather than the reason. 401/403 are the one pair whose meaning
+  // the status itself knows and the user has to act on, so they get their own
+  // wording; the operation name is kept for everything else.
+  static CloudException _statusError(int status, String operation) {
+    return switch (status) {
+      401 => const CloudException('认证失败，请检查用户名和密码', statusCode: 401),
+      403 => const CloudException('没有访问权限', statusCode: 403),
+      _ => CloudException(operation, statusCode: status),
+    };
+  }
+
   static void _throwIfRetryable(int status, Uri uri, http.BaseResponse response) {
     if (status == 429 || (status >= 500 && status <= 504)) {
       throw _TransportError(
@@ -354,7 +370,7 @@ class WebDavClient implements CloudClient {
       // finish sending an error page nobody wants
       _discard(response);
       _throwIfRetryable(response.statusCode, requestUrl, response);
-      throw CloudException('下载失败', statusCode: response.statusCode);
+      throw _statusError(response.statusCode, '下载失败');
     }
 
     final builder = BytesBuilder(copy: false);
@@ -404,7 +420,7 @@ class WebDavClient implements CloudClient {
           _log('DELETE', requestUrl.toString(), status: response.statusCode, elapsed: DateTime.now().difference(started));
           _throwIfRetryable(response.statusCode, requestUrl, response);
           if (response.statusCode >= 400 && response.statusCode != 404) {
-            throw CloudException('删除失败', statusCode: response.statusCode);
+            throw _statusError(response.statusCode, '删除失败');
           }
         })
         .catchError((Object error) {
@@ -449,7 +465,7 @@ class WebDavClient implements CloudClient {
               retryAfter: _retryAfterOf(response),
             );
           }
-          throw CloudException('移动失败', statusCode: status);
+          throw _statusError(status, '移动失败');
         })
         .catchError((Object error) {
           _log('MOVE', sourceUrl.toString(), elapsed: DateTime.now().difference(started), error: error);
@@ -489,13 +505,22 @@ class WebDavClient implements CloudClient {
               retryAfter: _retryAfterOf(response),
             );
           }
-          throw CloudException('上传失败', statusCode: status);
+          throw _statusError(status, '上传失败');
         })
         .catchError((Object error) {
           _log('PUT', requestUrl.toString(), bytes: bytes.length, elapsed: DateTime.now().difference(started), error: error);
           throw error;
         })
         .whenComplete(() => cloudTraffic.finish(transfer));
+  }
+
+  // WebDAV has no batch MOVE, but each move is a single request already: the
+  // loop the base class runs is what it would do anyway.
+  @override
+  Future<void> moveMany(List<(String, String)> moves, {bool overwrite = false}) async {
+    for (final (from, to) in moves) {
+      await move(from, to, overwrite: overwrite);
+    }
   }
 
   // creates a collection. WebDAV answers 405 when it already exists on many

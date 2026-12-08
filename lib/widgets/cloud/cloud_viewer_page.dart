@@ -127,11 +127,18 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
     _indexNotifier = ValueNotifier(_initialIndex);
     _blockPaging.addListener(_onBlockPagingChanged);
     _indexNotifier.addListener(_onIndexChangedForPrefetch);
+    // a full-size decode learns the file's real pixel size (the bitmap it
+    // decodes is capped): the caption re-reads it instead of showing the cap
+    cloudImageDimensionsVersion.addListener(_onDimensionLearned);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _prefetchNeighbors(_initialIndex);
       _prefetchNextAlbum();
     });
+  }
+
+  void _onDimensionLearned() {
+    if (mounted) _imageInfoVersion.value++;
   }
 
   void _onBlockPagingChanged() {
@@ -222,27 +229,6 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
     final remaining = _entries.length - 1 - _indexNotifier.value;
     if (remaining > 2) return;
     _prefetchNextAlbum();
-  }
-
-  // A listing rarely carries the pixel dimensions: they are learned when the
-  // picture decodes, so the top bar updates as soon as one page reports them.
-  void _onPageImageInfo(PurerEntry entry, ImageInfo info) {
-    final width = info.image.width;
-    final height = info.image.height;
-    if (width <= 0 || height <= 0) return;
-    if (entry.width == width && entry.height == height) return;
-    entry.width = width;
-    entry.height = height;
-    settings.setCloudImageDimensions(entry.uri, width, height);
-    // the image stream can answer synchronously while a page builds, so the
-    // counter must not rebuild in the middle of that build
-    if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _imageInfoVersion.value++;
-      });
-    } else {
-      _imageInfoVersion.value++;
-    }
   }
 
   // While the scrubber is dragged the picture under the handle is fetched once
@@ -336,6 +322,7 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
     _prefetchingFullImageUris.clear();
     _imageInfoVersion.dispose();
     _indexNotifier.removeListener(_onIndexChangedForPrefetch);
+    cloudImageDimensionsVersion.removeListener(_onDimensionLearned);
     _nextAlbumSpinnerTimer?.cancel();
     _blockPaging.removeListener(_onBlockPagingChanged);
     _blockHold?.cancel();
@@ -768,7 +755,12 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
   // has decoded or the grid learned it, its pixel size
   String _captionOf(PurerEntry entry) {
     final name = entry.sourceTitle ?? entry.bestTitle ?? '';
-    final size = (entry.width > 0 && entry.height > 0) ? '${entry.width} × ${entry.height}' : null;
+    // the stored size is the original's, learned when its bytes decoded; the
+    // entry's own width/height can still be empty until then
+    final stored = settings.cloudImageDimensions(entry.uri);
+    final width = stored?.$1 ?? entry.width;
+    final height = stored?.$2 ?? entry.height;
+    final size = (width > 0 && height > 0) ? '$width × $height' : null;
     if (name.isEmpty) return size ?? '';
     if (size == null) return name;
     return '$name · $size';
@@ -1339,7 +1331,6 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
                                   key: ValueKey(entry.uri),
                                   entry: entry,
                                   onBlockPaging: (value) => _blockPaging.value = value,
-                                  onImageInfo: (info) => _onPageImageInfo(entry, info),
                                   onTap: _onImmersiveTapScreen,
                                   onUserInteractionStart: _onUserInteractionStart,
                                   onUserInteractionEnd: _onUserInteractionEnd,
@@ -1918,14 +1909,15 @@ class _ContinuousStripViewState extends State<_ContinuousStripView> with TickerP
     return (entry.isVideo ? 16 / 9 : 1.0);
   }
 
+  // continuous mode: the tile decoded. Only the layout aspect is taken from
+  // the bitmap; the persisted pixel size comes from the decode itself (it
+  // reports the original, the bitmap here is capped).
   void _onImageInfo(PurerEntry entry, ImageInfo info) {
     final w = info.image.width;
     final h = info.image.height;
     if (w > 0 && h > 0) {
-      entry.width = w;
-      entry.height = h;
-      settings.setCloudImageDimensions(entry.uri, w, h);
-      final aspect = (w / h).clamp(0.2, 5.0);
+      final stored = settings.cloudImageDimensions(entry.uri);
+      final aspect = (stored != null && stored.$1 > 0 && stored.$2 > 0 ? stored.$1 / stored.$2 : w / h).clamp(0.2, 5.0);
       if (_aspects[entry.uri] != aspect) {
         _aspects[entry.uri] = aspect;
         _aspectsVersion++;
@@ -2283,7 +2275,7 @@ class _StripTile extends StatelessWidget {
 // bytes cannot be decoded (instead of leaving the user with a bare error icon).
 class _CloudFullImage extends StatefulWidget {
   final PurerEntry entry;
-  // reports the decoded dimensions (continuous mode lays items out from them)
+  // the decoded bitmap, for continuous mode's aspect ratio
   final ValueChanged<ImageInfo>? onImageInfo;
 
   const new({required this.entry, this.onImageInfo});
@@ -2336,7 +2328,6 @@ class _CloudFullImageState extends State<_CloudFullImage> {
         // the first frame means the bytes arrived: the ring and the slow hint
         // have nothing left to say
         _slowTimer?.cancel();
-        widget.onImageInfo?.call(info);
       },
       onChunk: (event) => _progress.value = event,
       onError: (error, stack) => _slowTimer?.cancel(),
@@ -2521,8 +2512,6 @@ class _ViewerPageScrollPhysics extends PageScrollPhysics {
 class _RemoteImagePage extends StatefulWidget {
   final PurerEntry entry;
   final ValueChanged<bool> onBlockPaging;
-  // reports the decoded dimensions, which the listing usually does not know
-  final ValueChanged<ImageInfo>? onImageInfo;
   final VoidCallback? onTap;
   final VoidCallback? onUserInteractionStart;
   final VoidCallback? onUserInteractionEnd;
@@ -2531,7 +2520,6 @@ class _RemoteImagePage extends StatefulWidget {
     super.key,
     required this.entry,
     required this.onBlockPaging,
-    this.onImageInfo,
     this.onTap,
     this.onUserInteractionStart,
     this.onUserInteractionEnd,
@@ -2701,7 +2689,7 @@ class _RemoteImagePageState extends State<_RemoteImagePage> with SingleTickerPro
                 gaplessPlayback: true,
                 errorBuilder: (context, error, stack) => const SizedBox.shrink(),
               ),
-              _CloudFullImage(entry: widget.entry, onImageInfo: widget.onImageInfo),
+              _CloudFullImage(entry: widget.entry),
             ],
           ),
         ),

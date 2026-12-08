@@ -74,6 +74,11 @@ class UcClient implements CloudClient {
   void close() => _client.close();
 
   @override
+  void invalidatePlaybackLink(String url) {
+    _links.remove(url);
+  }
+
+  @override
   void invalidate(String url) {
     final folder = url.endsWith('/') ? url : '$url/';
     _links.removeWhere((key, _) => key == url || key.startsWith(folder));
@@ -927,58 +932,74 @@ class UcClient implements CloudClient {
   }
 
   @override
-  Future<void> move(String fromUrl, String toUrl, {bool overwrite = false}) async {
-    final fromPath = _pathOf(fromUrl);
-    final toPath = _pathOf(toUrl);
-    if (fromPath == toPath) return;
-    final fromName = _nameOf(fromPath);
-    final toName = _nameOf(toPath);
-    final sameFolder = _parentOf(fromPath) == _parentOf(toPath);
-    final entry = await _entryFor(fromUrl);
+  Future<void> move(String fromUrl, String toUrl, {bool overwrite = false}) => moveMany([(fromUrl, toUrl)], overwrite: overwrite);
 
-    final conflicting = await _existingDestination(toPath, fromPath);
-    if (conflicting != null) {
-      if (!overwrite) throw const CloudException('目标位置已存在同名文件', statusCode: 412);
-      // UC never overwrites: the cache's move replaces a stale file, so the
-      // old one is deleted first
-      await _request('/file/delete', method: 'POST', body: {
-        'action_type': 1,
-        'exclude_fids': <String>[],
-        'filelist': [conflicting.id],
-      });
-      _entries.remove(_urlForPath(toPath));
-    }
+  // Moves several entries, checking each destination folder with ONE listing.
+  //
+  // UC never overwrites a name: a colliding move silently becomes `name(1)`,
+  // which the caller would read as a successful move, so the destination has to
+  // be checked first. The shared cache renames a whole folder's mirror file by
+  // file, so the check is taken once per destination folder here instead of
+  // once per file.
+  @override
+  Future<void> moveMany(List<(String, String)> moves, {bool overwrite = false}) async {
+    final folders = <String, _DestinationListing>{};
+    for (final (fromUrl, toUrl) in moves) {
+      final fromPath = _pathOf(fromUrl);
+      final toPath = _pathOf(toUrl);
+      if (fromPath == toPath) continue;
+      final fromName = _nameOf(fromPath);
+      final toName = _nameOf(toPath);
+      final sameFolder = _parentOf(fromPath) == _parentOf(toPath);
+      final entry = await _entryFor(fromUrl);
 
-    if (!sameFolder) {
-      final targetFid = await _fidForPath(_parentOf(toPath));
-      await _request('/file/move', method: 'POST', body: {
-        'action_type': 1,
-        'exclude_fids': <String>[],
-        'filelist': [entry.id],
-        'to_pdir_fid': targetFid,
-      });
-    }
-    if (fromName != toName) {
-      await _request('/file/rename', method: 'POST', body: {'fid': entry.id, 'file_name': toName});
-    }
+      final destination = folders[_parentOf(toPath)] ??= await _listDestination(_parentOf(toPath));
+      final conflicting = destination.find(toName, entry.id);
+      if (conflicting != null) {
+        if (!overwrite) throw const CloudException('目标位置已存在同名文件', statusCode: 412);
+        // UC never overwrites: the cache's move replaces a stale file, so the
+        // old one is deleted first
+        await _request('/file/delete', method: 'POST', body: {
+          'action_type': 1,
+          'exclude_fids': <String>[],
+          'filelist': [conflicting],
+        });
+        destination.remove(toName);
+        _entries.remove(_urlForPath(toPath));
+      }
 
-    final movedUrl = toUrl.endsWith('/') ? toUrl.substring(0, toUrl.length - 1) : toUrl;
-    invalidate(fromUrl);
-    _entries[movedUrl] = entry;
-    if (entry.isFolder) _fids[toPath] = entry.id;
-    purerLog.info(PurerLogCategory.network, 'UC MOVE ${PurerLog.redactUrl(fromUrl)} -> ${PurerLog.redactUrl(toUrl)}');
+      if (!sameFolder) {
+        final targetFid = await _fidForPath(_parentOf(toPath));
+        folders.remove(_parentOf(fromPath));
+        await _request('/file/move', method: 'POST', body: {
+          'action_type': 1,
+          'exclude_fids': <String>[],
+          'filelist': [entry.id],
+          'to_pdir_fid': targetFid,
+        });
+      }
+      if (fromName != toName) {
+        await _request('/file/rename', method: 'POST', body: {'fid': entry.id, 'file_name': toName});
+      }
+      // a same-folder rename frees the old name for a later entry in the batch
+      if (fromName != toName && sameFolder) destination.remove(fromName);
+      destination.add(toName, entry.id);
+
+      final movedUrl = toUrl.endsWith('/') ? toUrl.substring(0, toUrl.length - 1) : toUrl;
+      invalidate(fromUrl);
+      _entries[movedUrl] = entry;
+      if (entry.isFolder) _fids[toPath] = entry.id;
+      purerLog.info(PurerLogCategory.network, 'UC MOVE ${PurerLog.redactUrl(fromUrl)} -> ${PurerLog.redactUrl(toUrl)}');
+    }
   }
 
-  // whether another entry already has the destination name, and its id. The
-  // move's own source is not counted, so a pure rename never deletes itself.
-  Future<_UcEntry?> _existingDestination(String toPath, String fromPath) async {
-    final parentPath = _parentOf(toPath);
-    final name = _nameOf(toPath);
+  // Every entry of a destination folder, by name. The name can sit on any page:
+  // stopping at the first one would miss a conflict and let UC rename the move
+  // to `name(1)`, which the caller would read as a successful move.
+  Future<_DestinationListing> _listDestination(String path) async {
+    final listing = _DestinationListing();
     try {
-      final parentFid = await _fidForPath(parentPath);
-      // the destination name can sit on any page: stopping at the first one
-      // would miss the conflict and let the provider rename the move to
-      // `name(1)`, which the caller would read as a successful move
+      final parentFid = await _fidForPath(path);
       var page = 1;
       const size = 100;
       while (true) {
@@ -990,25 +1011,20 @@ class UcClient implements CloudClient {
         final list = data is Map && data['list'] is List ? data['list'] as List : const [];
         for (final raw in list) {
           if (raw is! Map) continue;
-          if (htmlUnescape('${raw['file_name'] ?? ''}') != name) continue;
+          final name = htmlUnescape('${raw['file_name'] ?? ''}');
           final id = '${raw['fid'] ?? raw['cid'] ?? ''}';
-          if (id.isEmpty) continue;
-          // the source itself (same entry, same folder or a move that keeps the
-          // name) is not a conflict
-          if (_parentOf(toPath) == _parentOf(fromPath) && _nameOf(fromPath) == name && _entries[_urlForPath(fromPath)]?.id == id) {
-            return null;
-          }
-          return _UcEntry(id: id, isFolder: _isFolder(raw));
+          if (name.isEmpty || id.isEmpty) continue;
+          listing.add(name, id);
         }
         final metadata = body is Map ? body['metadata'] : null;
         final total = metadata is Map ? int.tryParse('${metadata['_total'] ?? ''}') ?? 0 : 0;
         if (!_hasMorePages(page: page, size: size, returned: list.length, total: total)) break;
         page++;
       }
-    } catch (_) {
-      // an unreadable destination is left to the move call itself
+    } catch (error) {
+      purerLog.debug(PurerLogCategory.network, 'UC 读取目标目录失败 ${PurerLog.redactUrl(path)} error=$error');
     }
-    return null;
+    return listing;
   }
 
   // UC escapes `&`, `<` and the like in names; the bytes are valid UTF-8
@@ -1020,6 +1036,22 @@ class UcClient implements CloudClient {
         .replaceAll('&quot;', '"')
         .replaceAll('&#39;', "'")
         .replaceAll('&amp;', '&');
+  }
+}
+
+// names of a destination folder, for the collision check `moveMany` performs
+class _DestinationListing {
+  final Map<String, String> _ids = {};
+
+  void add(String name, String id) => _ids[name] = id;
+
+  void remove(String name) => _ids.remove(name);
+
+  // the id of the entry under `name`, unless it is the source itself
+  String? find(String name, String sourceId) {
+    final id = _ids[name];
+    if (id == null || id == sourceId) return null;
+    return id;
   }
 }
 

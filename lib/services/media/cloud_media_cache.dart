@@ -227,17 +227,21 @@ class CloudMediaCache {
   // mirrored under the mirror root name: the account "115" shows the same tree
   // at `<cache>/115/f1/` as the OpenList mount of that account does, which
   // keeps the cache built by the desktop scraper reusable.
-  static String _relativePathOf(String url) => _relativePathOfWith(url, mirrorRootName);
+  static String _relativePathOf(String url) => _relativePathOfWith(url, mirrorRootName, pin: true);
 
   // the same path under the naming the app used before the mirror root became
   // the bare kind name (see `_legacyDirUrlFor`)
-  static String _legacyRelativePathOf(String url) => _relativePathOfWith(url, _legacyMirrorRootName);
+  static String _legacyRelativePathOf(String url) => _relativePathOfWith(url, _legacyMirrorRootName, pin: false);
 
-  static String _relativePathOfWith(String url, String Function(CloudServer server) rootNameOf) {
+  static String _relativePathOfWith(String url, String Function(CloudServer server) rootNameOf, {required bool pin}) {
     final path = Uri.tryParse(url)?.path ?? url;
     final server = cloudRegistry.serverForUrl(url);
     if (server != null) {
       if (!server.isWebDav) {
+        // the root is pinned the first time this account is mirrored, so a
+        // later account of the same kind cannot move it out from under the
+        // frames already written (the legacy read must not pin anything)
+        if (pin) _rememberMirrorRoot(server);
         final name = Uri.encodeComponent(rootNameOf(server));
         final rest = path.replaceFirst(RegExp(r'^/+'), '');
         return rest.isEmpty ? '$name/' : '$name/$rest';
@@ -265,11 +269,26 @@ class CloudMediaCache {
   // folder does the account id come back as a suffix, keeping them apart; that
   // is also the only case where the name still matches the legacy one.
   static String mirrorRootName(CloudServer server) {
+    // once chosen, the name is stored: deriving it from the account list again
+    // would move the root as soon as another account of the kind was added or
+    // removed, orphaning every frame already written under the old name
+    final stored = server.mirrorRoot.trim();
+    if (stored.isNotEmpty) return stored;
     final name = server.name.trim();
     if (name.isNotEmpty) return name;
     final base = server.type.label;
     if (_unnamedCountOf(server.type) > 1) return '$base-${server.id}';
     return base;
+  }
+
+  // Stores the mirror root an account is using, before anything is written
+  // under it. A no-op when the name is already stored (or for WebDAV, whose
+  // mirror follows its own path).
+  static void _rememberMirrorRoot(CloudServer server) {
+    if (server.isWebDav) return;
+    final name = mirrorRootName(server);
+    if (server.mirrorRoot == name) return;
+    settings.updateCloudServer(server.copyWith(mirrorRoot: name));
   }
 
   // The mirror root written before `mirrorRootName` dropped the id suffix: an
@@ -314,6 +333,27 @@ class CloudMediaCache {
     final legacy = _legacyRelativePathOf(sourceFolderUrl);
     if (legacy == _relativePathOf(sourceFolderUrl)) return null;
     return '$root${legacy.endsWith('/') ? legacy : '$legacy/'}';
+  }
+
+  // Whether `url` is the chosen cache folder itself, or a folder inside it.
+  // The mirror is written there, so renaming or moving such a folder would nest
+  // the cache inside itself (or point the setting at a path that no longer
+  // exists in a way no migration can express). A *parent* of the cache folder
+  // is fine: its setting is migrated along with it.
+  bool coversCacheFolder(String url) {
+    final root = _chosenFolder();
+    if (root == null) return false;
+    return CloudSettings.cloudFolderKey(url).startsWith(CloudSettings.cloudFolderKey(root));
+  }
+
+  // The chosen cache folder's URL after `url` was renamed to `toUrl`, or null
+  // when the cache folder is not inside that subtree.
+  static String? movedCacheFolder(String cacheFolderUrl, String url, String toUrl) {
+    final from = CloudSettings.cloudFolderKey(url);
+    final key = CloudSettings.cloudFolderKey(cacheFolderUrl);
+    if (key == from || !key.startsWith(from)) return null;
+    // the setting keeps a trailing slash: the prefix already ends with one
+    return '${CloudSettings.cloudFolderKey(toUrl)}${key.substring(from.length)}';
   }
 
   // ---- folder index ----
@@ -781,10 +821,21 @@ class CloudMediaCache {
     if (byFolder.isEmpty) return;
     final touched = <String>{};
     var moved = 0;
+    var failed = 0;
+    // every file to move, with its destination, collected first: the backend
+    // checks each destination folder once for the whole batch (115/UC would
+    // otherwise list it once per file), and one failed file does not stop the
+    // others
+    final batch = <(String, String)>[];
     for (final item in byFolder.entries) {
       final sourceFolder = item.key;
       final listing = await this.listing(sourceFolder, refresh: true);
-      if (listing.unavailable) continue;
+      if (listing.unavailable) {
+        // the mirror could not be read: its files stay under the old name, so
+        // the caller is told to warn instead of leaving a silent mismatch
+        failed++;
+        continue;
+      }
       for (final move in item.value.entries) {
         final oldName = nameFor(move.key);
         final newName = nameFor(move.value);
@@ -800,7 +851,7 @@ class CloudMediaCache {
         if (frame != null) {
           final base = _withoutJpg(frame.name);
           final renamed = _renamedBase(base, oldName, newName);
-          if (await _moveCacheFile(client, frame.url, targetDir, '$renamed.jpg')) moved++;
+          batch.add((frame.url, '$targetDir${Uri.encodeComponent('$renamed.jpg')}'));
         }
         final sprite = listing.sprites[oldName];
         if (sprite != null) {
@@ -808,35 +859,104 @@ class CloudMediaCache {
           final tag = _spriteTag.firstMatch(base);
           if (tag != null) {
             final renamed = _renamedBase(base.substring(0, tag.start), oldName, newName);
-            if (await _moveCacheFile(client, sprite.url, targetDir, '$renamed${base.substring(tag.start)}.jpg')) moved++;
+            batch.add((sprite.url, '$targetDir${Uri.encodeComponent('$renamed${base.substring(tag.start)}.jpg')}'));
           }
         }
         final failure = listing.failures[oldName];
         if (failure != null) {
           final suffix = failure.name.startsWith(oldName) ? failure.name.substring(oldName.length) : _failureSuffix;
-          if (await _moveCacheFile(client, failure.url, targetDir, '$newName$suffix')) moved++;
+          batch.add((failure.url, '$targetDir${Uri.encodeComponent('$newName$suffix')}'));
         }
         touched.add(sourceFolder);
         touched.add(targetFolder);
       }
     }
+    if (batch.isNotEmpty) {
+      // the cache is derived data: replacing a stale file with the moved one is
+      // exactly what a rename/move should do
+      final result = await _moveCacheFiles(client, batch);
+      moved = result.moved;
+      failed += result.failed;
+    }
     _invalidateListings(touched);
     if (moved > 0) {
       purerLog.info(PurerLogCategory.cache, '已移动共用缩略图 count=$moved');
     }
+    if (failed > 0) {
+      // a mirror that did not follow the source is re-scraped next time: the
+      // frames are still there under the old name, and nothing tells the user
+      purerLog.warn(PurerLogCategory.cache, '共用缩略图未能全部跟随重命名 failed=$failed');
+      throw CloudException('缩略图缓存未能同步（$failed 项）');
+    }
   }
 
-  // The mirror of a native account is rooted at `mirrorRootName` (chosen so a
-  // cache written by the desktop scraper, which mounts the same account under
-  // its name, stays reusable). Renaming the service would move that root out
-  // from under the cache, so the existing folder is renamed to match before the
-  // new name is used anywhere.
-  Future<void> renameAccountMirror(String fromName, String toName) async {
+  // Moves already-resolved (source, destination) pairs, creating each missing
+  // destination folder first. One destination folder is created once, and the
+  // backend gets the whole batch, so a native service checks it once.
+  Future<({int moved, int failed})> _moveCacheFiles(CloudClient client, List<(String, String)> pairs) async {
+    final ensured = <String>{};
+    var moved = 0;
+    var failed = 0;
+    final runnable = <(String, String)>[];
+    for (final (from, to) in pairs) {
+      if (from == to) continue;
+      final dir = to.substring(0, to.lastIndexOf('/') + 1);
+      if (ensured.add(dir)) {
+        try {
+          await _ensureDirectory(client, dir);
+        } catch (error) {
+          ensured.remove(dir);
+          purerLog.warn(PurerLogCategory.cache, '创建缓存目录失败 ${PurerLog.redactUrl(dir)} error=$error');
+          failed++;
+          continue;
+        }
+      }
+      runnable.add((from, to));
+    }
+    try {
+      await client.moveMany(runnable, overwrite: true);
+      moved = runnable.length;
+      for (final (from, to) in runnable) {
+        purerLog.debug(PurerLogCategory.cache, '缓存已移动 ${PurerLog.redactUrl(from)} -> ${PurerLog.redactUrl(to)}');
+      }
+    } on CloudException catch (error) {
+      // a batch that failed halfway cannot say which file it stopped at: fall
+      // back to moving them one by one, so the rest still follows the source
+      for (final (from, to) in runnable) {
+        try {
+          await client.move(from, to, overwrite: true);
+          moved++;
+        } on CloudException catch (single) {
+          // a source that does not exist any more has nothing to move
+          if (single.statusCode != 404) {
+            failed++;
+            purerLog.warn(PurerLogCategory.cache, '移动缓存文件失败 ${PurerLog.redactUrl(from)} error=$single');
+          }
+        } catch (single) {
+          failed++;
+          purerLog.warn(PurerLogCategory.cache, '移动缓存文件失败 ${PurerLog.redactUrl(from)} error=$single');
+        }
+      }
+      if (failed > 0) purerLog.warn(PurerLogCategory.cache, '批量移动缓存文件失败，已逐个重试 error=$error');
+    }
+    return (moved: moved, failed: failed);
+  }
+
+  // The mirror of a native account is rooted at its stored `mirrorRoot`
+  // (`mirrorRootName`; chosen so a cache written by the desktop scraper, which
+  // mounts the same account under its name, stays reusable). Renaming the
+  // service would move that root out from under the cache, so the existing
+  // folder is renamed to match before the new name is used anywhere.
+  //
+  // `fromRoot` is the account's stored root when it has one: without it the
+  // move would look for the display name and leave a root pinned under an
+  // older name behind.
+  Future<void> renameAccountMirror(String fromName, String toName, {String fromRoot = ''}) async {
     if (!isReady || fromName.isEmpty || toName.isEmpty || fromName == toName) return;
     final root = _rootUrl();
     final client = _client();
     if (root == null || client == null) return;
-    final moved = await _moveAccountRoot(client, root, fromName, toName);
+    final moved = await _moveAccountRoot(client, root, fromRoot.isEmpty ? fromName : fromRoot, toName);
     // An account that was unnamed before is mirrored under the legacy root
     // (`115-<id>/`), so naming it has to move that folder as well. Only when
     // nothing was found under the current name: a WebDAV MOVE onto a folder
@@ -930,28 +1050,6 @@ class CloudMediaCache {
     if (base == oldName) return newName;
     if (base.endsWith(oldName)) return '${base.substring(0, base.length - oldName.length)}$newName';
     return newName;
-  }
-
-  Future<bool> _moveCacheFile(CloudClient client, String fromUrl, String targetDir, String fileName) async {
-    final targetUrl = '$targetDir${Uri.encodeComponent(fileName)}';
-    if (targetUrl == fromUrl) return false;
-    try {
-      await _ensureFolder(client, targetUrl);
-      // the cache is derived data: replacing a stale file with the moved one is
-      // exactly what a rename/move should do
-      await client.move(fromUrl, targetUrl, overwrite: true);
-      purerLog.debug(PurerLogCategory.cache, '缓存已移动 ${PurerLog.redactUrl(fromUrl)} -> ${PurerLog.redactUrl(targetUrl)}');
-      return true;
-    } on CloudException catch (error) {
-      // no cached file for this video: nothing to move
-      if (error.statusCode != 404) {
-        purerLog.warn(PurerLogCategory.cache, '移动缓存文件失败 ${PurerLog.redactUrl(fromUrl)} error=$error');
-      }
-      return false;
-    } catch (error) {
-      purerLog.warn(PurerLogCategory.cache, '移动缓存文件失败 ${PurerLog.redactUrl(fromUrl)} error=$error');
-      return false;
-    }
   }
 
   void _invalidateListings(Iterable<String> folderUrls) {

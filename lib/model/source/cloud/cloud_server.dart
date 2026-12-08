@@ -49,6 +49,14 @@ class CloudServer extends Equatable {
 
   final bool ignoreTlsErrors;
 
+  // Folder the shared thumbnail cache mirrors this account under, chosen once
+  // (see `CloudMediaCache.mirrorRootName`) and then stored. Deriving it from
+  // the account list every time made it change when another account of the same
+  // kind was added or removed, which orphaned every frame already written.
+  // Empty for a WebDAV service and for an account that has not used the shared
+  // cache yet.
+  final String mirrorRoot;
+
   // base URL of a native backend: identifies the account, and its path is the
   // folder path inside that account
   static String nativeBaseUrl(CloudServerType type, String id) => switch (type) {
@@ -66,10 +74,11 @@ class CloudServer extends Equatable {
     this.password = '',
     this.cookie = '',
     this.ignoreTlsErrors = false,
+    this.mirrorRoot = '',
   }) : url = type == CloudServerType.webDav ? url : nativeBaseUrl(type, id);
 
   @override
-  List<Object?> get props => [id, name, type, url, username, password, cookie, ignoreTlsErrors];
+  List<Object?> get props => [id, name, type, url, username, password, cookie, ignoreTlsErrors, mirrorRoot];
 
   Uri? get uri => Uri.tryParse(url);
 
@@ -94,6 +103,7 @@ class CloudServer extends Equatable {
     String? password,
     String? cookie,
     bool? ignoreTlsErrors,
+    String? mirrorRoot,
   }) {
     return CloudServer(
       id: id ?? this.id,
@@ -104,6 +114,7 @@ class CloudServer extends Equatable {
       password: password ?? this.password,
       cookie: cookie ?? this.cookie,
       ignoreTlsErrors: ignoreTlsErrors ?? this.ignoreTlsErrors,
+      mirrorRoot: mirrorRoot ?? this.mirrorRoot,
     );
   }
 
@@ -116,6 +127,7 @@ class CloudServer extends Equatable {
     'password': password,
     'cookie': cookie,
     'ignoreTlsErrors': ignoreTlsErrors,
+    if (mirrorRoot.isNotEmpty) 'mirrorRoot': mirrorRoot,
   };
 
   String toJsonString() => jsonEncode(toJsonMap());
@@ -142,6 +154,7 @@ class CloudServer extends Equatable {
           password: (jsonMap['password'] as String?) ?? '',
           cookie: (jsonMap['cookie'] as String?) ?? '',
           ignoreTlsErrors: (jsonMap['ignoreTlsErrors'] as bool?) ?? false,
+          mirrorRoot: (jsonMap['mirrorRoot'] as String?) ?? '',
         );
       }
     } catch (_) {

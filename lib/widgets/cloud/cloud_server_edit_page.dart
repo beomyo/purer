@@ -4,6 +4,7 @@ import 'package:purer/model/settings/settings.dart';
 import 'package:purer/model/source/cloud/cloud_server.dart';
 import 'package:purer/services/common/cloud_registry.dart';
 import 'package:purer/services/media/cloud_client.dart';
+import 'package:purer/services/media/cloud_fetch_service.dart';
 import 'package:purer/services/media/cloud_media_cache.dart';
 import 'package:purer/widgets/common/action_mixins/feedback.dart';
 import 'package:purer/widgets/common/basic/scaffold.dart';
@@ -289,18 +290,25 @@ class _CloudServerEditPageState extends State<CloudServerEditPage> with Feedback
     // normal action, not a validation error
     if (_type == CloudServerType.webDav) _fillWebDavDefaults();
     if (!(_formKey.currentState?.validate() ?? false)) return;
-    final server = _buildServer();
+    var server = _buildServer();
     if (_isEditing) {
       final previous = widget.server;
       // The shared cache mirrors a native account under its display name, so a
       // rename would orphan every cached frame. Move the mirror first (while
       // the old name still resolves), then store the new configuration.
       if (previous != null && !previous.isWebDav && !server.isWebDav && previous.displayName != server.displayName) {
-        await cloudMediaCache.renameAccountMirror(previous.displayName, server.displayName);
+        await cloudMediaCache.renameAccountMirror(previous.displayName, server.displayName, fromRoot: previous.mirrorRoot);
       }
+      // the account is mirrored under the name it now has, whatever the stored
+      // root was before
+      if (!server.isWebDav) server = server.copyWith(mirrorRoot: server.name.trim());
       // drop the pooled connections and mirror listings of the old
       // configuration, so the new URL/credentials apply immediately
       cloudRegistry.closeServer(server.id);
+      // and the failures the old account produced: without this, every picture
+      // that answered 401 stays refused for up to ten minutes after a login
+      // that just succeeded
+      cloudImageLoader.clearHealth(serverId: server.id);
       cloudMediaCache.reset();
       settings.updateCloudServer(server);
     } else {

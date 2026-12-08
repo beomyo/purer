@@ -187,6 +187,8 @@
   "cloudMoveSameFolder": "文件已经在该文件夹中",
   "cloudMoveSameServerOnly": "只能移动到同一个服务内",
   "cloudMoveIntoItself": "不能移动到自身或其子文件夹",
+  "cloudMirrorMoveFailed": "已移动，但缩略图缓存未能同步，下次刮削会重新生成",
+  "cloudMoveCacheFolder": "该文件夹是共用缩略图缓存的位置，不能移动或重命名",
   "cloudMoveDone": "已移动 {moved} 项，失败 {failed} 项",
   "@cloudMoveDone": {
     "placeholders": {

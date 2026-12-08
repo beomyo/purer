@@ -196,7 +196,7 @@ class CloudServerListPage extends StatelessWidget with FeedbackMixin {
     if (!confirmed) return;
     final hostedCache = settings.cloudThumbnailCacheServerId == server.id;
     settings.removeCloudServer(server.id);
-    cloudRegistry.closeServer(server.id);
+    cloudRegistry.forgetServer(server.id);
     cloudMediaCache.reset();
     if (!hostedCache) return;
     // the shared thumbnail cache cannot point at a service that is gone: with

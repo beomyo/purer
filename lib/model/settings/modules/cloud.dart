@@ -804,6 +804,109 @@ mixin CloudSettings on SettingsAccess {
     }
   }
 
+  // A folder was renamed or moved on the server: everything that is keyed by
+  // its URL follows it, so progress, the per-folder layout and rate, the last
+  // scroll offset and the playback positions of the files below it do not
+  // silently fall back to the defaults (which looked like "renaming reset the
+  // folder").
+  void moveCloudFolder(String fromUrl, String toUrl) {
+    final from = cloudFolderKey(fromUrl);
+    final to = cloudFolderKey(toUrl);
+    if (from == to) return;
+    String? moved(String url) {
+      if (!url.startsWith(from)) return null;
+      return '$to${url.substring(from.length)}';
+    }
+
+    // folder progress (and the "already opened" mark)
+    final map = _folderStatsMap();
+    final movedStats = <String, CloudFolderStats>{};
+    for (final entry in map.entries.toList()) {
+      final target = moved(entry.key);
+      if (target == null) continue;
+      movedStats[target] = entry.value;
+      map.remove(entry.key);
+      _folderStatsRows.remove(entry.key);
+      _folderStatsDirtyKeys.remove(entry.key);
+    }
+    for (final entry in movedStats.entries) {
+      map[entry.key] = entry.value;
+      _folderStatsDirtyKeys.add(entry.key);
+    }
+    if (movedStats.isNotEmpty) {
+      _folderStatsDirty = true;
+      _scheduleFolderStatsFlush();
+    }
+    final visited = <String>[];
+    var visitedChanged = false;
+    for (final url in cloudVisited) {
+      final target = moved(url);
+      visitedChanged |= target != null;
+      visited.add(target ?? url);
+    }
+    if (visitedChanged) cloudVisited = visited;
+
+    // per-folder layout and thumbnail rate
+    final layouts = _cloudFolderLayouts;
+    final movedLayouts = <String, String>{};
+    for (final entry in layouts.entries.toList()) {
+      final target = moved(entry.key);
+      if (target == null) continue;
+      movedLayouts[target] = layouts.remove(entry.key)!;
+    }
+    if (movedLayouts.isNotEmpty) _setCloudFolderLayouts({...layouts, ...movedLayouts});
+    final rates = _folderRate;
+    final movedRates = <String, int>{};
+    for (final entry in rates.entries.toList()) {
+      final target = moved(entry.key);
+      if (target == null) continue;
+      movedRates[target] = rates.remove(entry.key)!;
+    }
+    if (movedRates.isNotEmpty) {
+      _folderRateCache = {...rates, ...movedRates};
+      set(SettingKeys.cloudThumbnailFolderRateKey, [for (final e in _folderRateCache!.entries) '${e.key}\t${e.value}']);
+    }
+
+    // last scroll offset
+    final scrolls = _scrollPositions;
+    final movedScrolls = <String, double>{};
+    for (final entry in scrolls.entries.toList()) {
+      final target = moved(entry.key);
+      if (target == null) continue;
+      movedScrolls[target] = scrolls.remove(entry.key)!;
+    }
+    if (movedScrolls.isNotEmpty) {
+      scrolls.addAll(movedScrolls);
+      _scrollPositionsDirty = true;
+      _scrollPositionsFlushTimer ??= Timer(const Duration(seconds: 2), flushCloudFolderScrolls);
+    }
+
+    // playback positions and learned dimensions of the files below it
+    final positions = _cloudVideoPositions;
+    final movedPositions = <String, (int, int)>{};
+    for (final entry in positions.entries.toList()) {
+      final target = moved(entry.key);
+      if (target == null) continue;
+      movedPositions[target] = positions.remove(entry.key)!;
+    }
+    if (movedPositions.isNotEmpty) {
+      positions.addAll(movedPositions);
+      _scheduleVideoPositionsFlush();
+    }
+    final dimensions = _cloudImageDimensions;
+    final movedDimensions = <String, (int, int)>{};
+    for (final entry in dimensions.entries.toList()) {
+      final target = moved(entry.key);
+      if (target == null) continue;
+      movedDimensions[target] = dimensions.remove(entry.key)!;
+    }
+    if (movedDimensions.isNotEmpty) {
+      dimensions.addAll(movedDimensions);
+      _imageDimensionsDirty = true;
+      _imageDimensionsFlushTimer ??= Timer(const Duration(seconds: 3), flushCloudImageDimensions);
+    }
+  }
+
   int get cloudProgressFolderCount => _folderStatsMap().length;
 
   int get cloudProgressImageCount => _folderStatsMap().values.fold(

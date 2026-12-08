@@ -397,6 +397,47 @@ void main() {
       expect(api.requests.any((r) => r.startsWith('POST /api/files/move')), isTrue);
     });
 
+    test('a batch lists each destination folder once', () async {
+      // the shared cache renames a whole folder's mirror: one destination
+      // listing per folder, not per file (115 is paced at 2 requests/s)
+      final c = client();
+      addTearDown(c.close);
+      api.addFolder('0', '目标', '30');
+      api.registerPath('目标', '30');
+      for (final name in ['a.jpg', 'b.jpg', 'c.jpg']) {
+        api.addFile('10', name, '3$name', 'PC$name');
+      }
+      await c.list('purer115://n115/%E7%9B%B8%E5%86%8C/');
+      api.requests.clear();
+
+      await c.moveMany([
+        ('purer115://n115/%E7%9B%B8%E5%86%8C/a.jpg', 'purer115://n115/%E7%9B%AE%E6%A0%87/a.jpg'),
+        ('purer115://n115/%E7%9B%B8%E5%86%8C/b.jpg', 'purer115://n115/%E7%9B%AE%E6%A0%87/b.jpg'),
+        ('purer115://n115/%E7%9B%B8%E5%86%8C/c.jpg', 'purer115://n115/%E7%9B%AE%E6%A0%87/c.jpg'),
+      ]);
+
+      final listings = api.requests.where((r) => r.startsWith('GET /api/files') && r.contains('cid=30')).length;
+      expect(listings, 1, reason: 'the destination folder is listed once for the batch');
+      expect(api.requests.where((r) => r.startsWith('POST /api/files/move')).length, 3);
+    });
+
+    test('a batch still refuses a name the destination already has', () async {
+      final c = client();
+      addTearDown(c.close);
+      api.addFolder('0', '目标', '30');
+      api.registerPath('目标', '30');
+      api.addFile('30', 'b.jpg', '300', 'PC300');
+      await c.list('purer115://n115/%E7%9B%B8%E5%86%8C/');
+
+      await expectLater(
+        c.moveMany([
+          ('purer115://n115/%E7%9B%B8%E5%86%8C/a.jpg', 'purer115://n115/%E7%9B%AE%E6%A0%87/a.jpg'),
+          ('purer115://n115/%E7%9B%B8%E5%86%8C/a.jpg', 'purer115://n115/%E7%9B%AE%E6%A0%87/b.jpg'),
+        ]),
+        throwsA(isA<CloudException>().having((e) => e.statusCode, 'status', 412)),
+      );
+    });
+
     test('a cross-folder rename is done before the move', () async {
       // the reverse order left a failed rename at the new path, where nothing
       // could put it back

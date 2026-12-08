@@ -108,6 +108,11 @@ class Pan115Client implements CloudClient {
   // a direct link is tied to the path it was resolved for: a move or rename
   // makes it stale, and so does deleting the file
   @override
+  void invalidatePlaybackLink(String url) {
+    _links.remove(url);
+  }
+
+  @override
   void invalidate(String url) {
     final folder = url.endsWith('/') ? url : '$url/';
     _links.removeWhere((key, _) => key == url || key.startsWith(folder));
@@ -787,81 +792,102 @@ class Pan115Client implements CloudClient {
   // successful move. WebDAV and UC report 412 instead, so the destination is
   // checked here before anything is touched and the same answer is produced.
   @override
-  Future<void> move(String fromUrl, String toUrl, {bool overwrite = false}) async {
-    final fromPath = _pathOf(fromUrl);
-    final toPath = _pathOf(toUrl);
-    if (fromPath == toPath) return;
-    final fromName = _nameOf(fromPath);
-    final toName = _nameOf(toPath);
-    final sameFolder = _parentOf(fromPath) == _parentOf(toPath);
-    final entry = await _entryFor(fromUrl);
+  Future<void> move(String fromUrl, String toUrl, {bool overwrite = false}) => moveMany([(fromUrl, toUrl)], overwrite: overwrite);
 
-    // the destination folder is resolved first: a path that does not exist must
-    // fail without having renamed the source already
-    final targetCid = sameFolder ? null : await _cidForPath(_parentOf(toPath));
+  // Moves several entries, checking each destination folder with ONE listing.
+  //
+  // The check itself cannot be skipped: 115 renames a colliding move to
+  // `name(1)` without saying so, so the caller has to be told 412 instead. But
+  // the shared cache renames a whole folder's mirror file by file, and listing
+  // the destination for each of them is what made a rename of a few hundred
+  // cached frames take minutes. The listing is therefore taken once per
+  // destination folder and reused; the entries moved into it are added as they
+  // go, so a second file colliding with a just-moved one is still caught.
+  @override
+  Future<void> moveMany(List<(String, String)> moves, {bool overwrite = false}) async {
+    // destination folders (their ids) and the names already in them
+    final folders = <String, _DestinationListing>{};
+    for (final (fromUrl, toUrl) in moves) {
+      final fromPath = _pathOf(fromUrl);
+      final toPath = _pathOf(toUrl);
+      if (fromPath == toPath) continue;
+      final fromName = _nameOf(fromPath);
+      final toName = _nameOf(toPath);
+      final sameFolder = _parentOf(fromPath) == _parentOf(toPath);
+      final entry = await _entryFor(fromUrl);
 
-    final conflicting = await _existingDestination(toPath, entry);
-    if (conflicting != null) {
-      if (!overwrite) throw const CloudException('目标位置已存在同名文件', statusCode: 412);
-      // 115 has no overwrite option on move, so the existing entry has to go
-      // before the move. Its delete endpoint is the recycle bin one (`/rb/…`,
-      // the call `delete` uses), so an entry removed for an overwrite that then
-      // fails at a later step is still recoverable by the user.
-      await _retryWhilePending(() async {
-        final body = await _requestJson('POST', '$_web/rb/delete', form: {'fid[0]': conflicting.id});
-        _checkState(body, '删除失败');
-      });
-      invalidate(_urlForPath(toPath));
-    }
+      // the destination folder is resolved first: a path that does not exist
+      // must fail without having renamed the source already
+      final targetCid = sameFolder ? null : await _cidForPath(_parentOf(toPath));
 
-    // The rename goes before the move: a rename failure then still leaves the
-    // entry where the caller's tree expects it. The other order left a failed
-    // rename at the new path under the old name, and nothing could put it back.
-    final renamed = fromName != toName;
-    if (renamed) {
-      await _retryWhilePending(() async {
-        final body = await _requestJson(
-          'POST',
-          '$_web/files/batch_rename',
-          form: {'fid': entry.id, 'file_name': toName, 'files_new_name[${entry.id}]': toName},
-        );
-        _checkState(body, '重命名失败');
-      });
-    }
-    if (targetCid != null) {
-      try {
+      final destination = folders[_parentOf(toPath)] ??= await _listDestination(_parentOf(toPath));
+      final conflicting = destination.find(toName, entry.id);
+      if (conflicting != null) {
+        if (!overwrite) throw const CloudException('目标位置已存在同名文件', statusCode: 412);
+        // 115 has no overwrite option on move, so the existing entry has to go
+        // before the move. Its delete endpoint is the recycle bin one
+        // (`/rb/…`, the call `delete` uses), so an entry removed for an
+        // overwrite that then fails at a later step is still recoverable.
         await _retryWhilePending(() async {
-          final body = await _requestJson('POST', '$_web/files/move', form: {'pid': targetCid, 'fid[0]': entry.id});
-          _checkState(body, '移动失败');
+          final body = await _requestJson('POST', '$_web/rb/delete', form: {'fid[0]': conflicting});
+          _checkState(body, '删除失败');
         });
-      } catch (error) {
-        // the rename already went through, so undo it: the source is then
-        // exactly where and as it was. The failure is still reported, because a
-        // move that did not happen must never come back as success.
-        if (renamed) await _restoreName(entry.id, fromName);
-        invalidate(fromUrl);
-        rethrow;
+        destination.remove(toName);
+        invalidate(_urlForPath(toPath));
       }
-    }
 
-    // the moved subtree now answers at the new path
-    final movedPrefix = toUrl.endsWith('/') ? toUrl.substring(0, toUrl.length - 1) : toUrl;
-    invalidate(fromUrl);
-    _entries[movedPrefix] = entry;
-    if (entry.isFolder) _cids[toPath] = entry.id;
-    purerLog.info(PurerLogCategory.network, '115 MOVE ${PurerLog.redactUrl(fromUrl)} -> ${PurerLog.redactUrl(toUrl)}');
+      // The rename goes before the move: a rename failure then still leaves the
+      // entry where the caller's tree expects it. The other order left a failed
+      // rename at the new path under the old name, and nothing could put it
+      // back.
+      final renamed = fromName != toName;
+      if (renamed) {
+        await _retryWhilePending(() async {
+          final body = await _requestJson(
+            'POST',
+            '$_web/files/batch_rename',
+            form: {'fid': entry.id, 'file_name': toName, 'files_new_name[${entry.id}]': toName},
+          );
+          _checkState(body, '重命名失败');
+        });
+      }
+      if (targetCid != null) {
+        // the source leaves its old folder either way
+        folders.remove(_parentOf(fromPath));
+        try {
+          await _retryWhilePending(() async {
+            final body = await _requestJson('POST', '$_web/files/move', form: {'pid': targetCid, 'fid[0]': entry.id});
+            _checkState(body, '移动失败');
+          });
+        } catch (error) {
+          // the rename already went through, so undo it: the source is then
+          // exactly where and as it was. The failure is still reported, because
+          // a move that did not happen must never come back as success.
+          if (renamed) await _restoreName(entry.id, fromName);
+          invalidate(fromUrl);
+          rethrow;
+        }
+      }
+      // a same-folder rename frees the old name for a later entry in the batch
+      if (renamed && sameFolder) destination.remove(fromName);
+      destination.add(toName, entry.id);
+
+      // the moved subtree now answers at the new path
+      final movedPrefix = toUrl.endsWith('/') ? toUrl.substring(0, toUrl.length - 1) : toUrl;
+      invalidate(fromUrl);
+      _entries[movedPrefix] = entry;
+      if (entry.isFolder) _cids[toPath] = entry.id;
+      purerLog.info(PurerLogCategory.network, '115 MOVE ${PurerLog.redactUrl(fromUrl)} -> ${PurerLog.redactUrl(toUrl)}');
+    }
   }
 
-  // Whether another entry already carries the destination name, and its id.
-  //
-  // This is the check the provider does not offer, so it is built from the same
-  // listing `list` uses. The source itself is excluded, so a pure rename never
-  // deletes what it is about to rename.
-  Future<_Entry?> _existingDestination(String toPath, _Entry source) async {
-    final parentPath = _parentOf(toPath);
-    final name = _nameOf(toPath);
+  // Every entry of a destination folder, by name. This is the check 115 does
+  // not offer, built from the same listing `list` uses. An unreadable folder
+  // answers empty, and the move call itself reports the real failure.
+  Future<_DestinationListing> _listDestination(String path) async {
+    final listing = _DestinationListing();
     try {
-      final parentCid = await _cidForPath(parentPath);
+      final parentCid = await _cidForPath(path);
       var offset = 0;
       const limit = 1000;
       while (true) {
@@ -872,22 +898,22 @@ class Pan115Client implements CloudClient {
         );
         final list = body is Map && body['data'] is List ? body['data'] as List : const [];
         for (final raw in list) {
-          if (raw is! Map || '${raw['n'] ?? ''}' != name) continue;
+          if (raw is! Map) continue;
+          final name = '${raw['n'] ?? ''}';
           final fid = '${raw['fid'] ?? ''}';
           final isFolder = fid.isEmpty || fid == '0';
           final id = isFolder ? '${raw['cid'] ?? ''}' : fid;
-          if (id.isEmpty) continue;
-          if (id == source.id) return null;
-          return _Entry(id: id, pickCode: isFolder ? '' : '${raw['pc'] ?? ''}', isFolder: isFolder);
+          if (name.isEmpty || id.isEmpty) continue;
+          listing.add(name, id);
         }
         final total = int.tryParse('${body is Map ? body['count'] : ''}') ?? 0;
         if (!_hasMorePages(offset: offset, limit: limit, returned: list.length, total: total)) break;
         offset += limit;
       }
-    } catch (_) {
-      // an unreadable destination is left to the move call itself
+    } catch (error) {
+      purerLog.debug(PurerLogCategory.network, '115 读取目标目录失败 ${PurerLog.redactUrl(path)} error=$error');
     }
-    return null;
+    return listing;
   }
 
   // Best effort undo of the rename that preceded a failed move. A failure here
@@ -932,6 +958,22 @@ class Pan115Client implements CloudClient {
       final message = '${body['error'] ?? body['msg'] ?? ''}';
       throw CloudException(message.isEmpty ? failure : message);
     }
+  }
+}
+
+// names of a destination folder, for the collision check `moveMany` performs
+class _DestinationListing {
+  final Map<String, String> _ids = {};
+
+  void add(String name, String id) => _ids[name] = id;
+
+  void remove(String name) => _ids.remove(name);
+
+  // the id of the entry under `name`, unless it is the source itself
+  String? find(String name, String sourceId) {
+    final id = _ids[name];
+    if (id == null || id == sourceId) return null;
+    return id;
   }
 }
 

@@ -565,7 +565,17 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
       // seconds later. The proxy still gets the resolver, because it has to ask
       // again when the link expires during playback.
       final source = await cloudRegistry.playbackSource(storageUri);
-      final localUrl = await cloudStreamProxy.urlFor(storageUri, () => cloudRegistry.playbackSource(storageUri), initial: source);
+      final localUrl = await cloudStreamProxy.urlFor(
+        storageUri,
+        // the provider's own link cache lives longer than the proxy's: dropping
+        // it is what makes a re-resolve after a rejection actually ask again
+        // instead of handing back the link the CDN just refused
+        () {
+          cloudRegistry.invalidatePlaybackLink(storageUri);
+          return cloudRegistry.playbackSource(storageUri);
+        },
+        initial: source,
+      );
       _playbackHeaders = const {};
       return base.copyWith(uri: localUrl);
     }

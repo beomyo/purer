@@ -3,6 +3,8 @@ import 'package:flutter/foundation.dart';
 import 'package:purer/model/source/cloud/cloud_server.dart';
 import 'package:purer/services/log/purer_log.dart';
 import 'package:purer/services/media/cloud_client.dart';
+import 'package:purer/services/media/cloud_fetch_service.dart';
+import 'package:purer/services/media/cloud_stream_proxy.dart';
 import 'package:purer/services/media/pan115_client.dart';
 import 'package:purer/services/media/uc_client.dart';
 import 'package:purer/services/media/webdav_client.dart';
@@ -122,6 +124,15 @@ class CloudRegistry {
     _clients.remove(serverId)?.$2.close();
   }
 
+  // The service disappeared entirely (it was removed): nothing about it may be
+  // answered from memory any more, including the refusals its last requests
+  // produced.
+  void forgetServer(String serverId) {
+    closeServer(serverId);
+    cloudImageLoader.clearHealth(serverId: serverId);
+    cloudStreamProxy.forgetServer(serverId);
+  }
+
   // verifies a configuration without registering a client in the cache: a test
   // of a not-yet-saved service must not leave a connection behind
   Future<void> testConnection(CloudServer server) async {
@@ -152,6 +163,12 @@ class CloudRegistry {
   // so a later request resolves the new location instead of reusing the old
   void invalidate(String url) {
     clientForUrl(url)?.invalidate(url);
+  }
+
+  // forgets only the resolved direct link of a path, for the video proxy's
+  // re-resolve after the CDN refused the cached one
+  void invalidatePlaybackLink(String url) {
+    clientForUrl(url)?.invalidatePlaybackLink(url);
   }
 }
 

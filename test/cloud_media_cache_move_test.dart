@@ -205,6 +205,53 @@ void main() {
     expect(dav.files, isEmpty);
   });
 
+  test('a batch lists each destination folder once', () async {
+    dav.addDir('/dav/115/f1/');
+    dav.addDir('/dav/115/f2/');
+    // three cached files moving into the same folder
+    dav.addFile('/dav/UC/cache/115/f1/00.10.00_a.mp4.jpg');
+    dav.addFile('/dav/UC/cache/115/f1/00.10.00_b.mp4.jpg');
+    dav.addFile('/dav/UC/cache/115/f1/00.10.00_c.mp4.jpg');
+    dav.received.clear();
+
+    await cloudMediaCache.moveEntries({
+      '${dav.root}115/f1/a.mp4': '${dav.root}115/f2/a.mp4',
+      '${dav.root}115/f1/b.mp4': '${dav.root}115/f2/b.mp4',
+      '${dav.root}115/f1/c.mp4': '${dav.root}115/f2/c.mp4',
+    });
+
+    expect(dav.files, containsAll(['/dav/UC/cache/115/f2/00.10.00_a.mp4.jpg', '/dav/UC/cache/115/f2/00.10.00_b.mp4.jpg', '/dav/UC/cache/115/f2/00.10.00_c.mp4.jpg']));
+    // WebDAV never lists a MOVE destination (115/UC do, and check it once per
+    // folder — see the native client tests); the batch must not add one here
+    final props = dav.received.where((line) => line == 'PROPFIND /dav/UC/cache/115/f2/').length;
+    expect(props, 0, reason: 'the batch does not list the mirror destination per file');
+  });
+
+  test('a folder move carries the per-folder settings and progress with it', () {
+    final from = '${dav.root}115/f1/';
+    final to = '${dav.root}115/renamed/';
+    settings.cloudLayoutPerFolder = true;
+    settings.setCloudLayoutFor(from, 'list', video: false);
+    settings.recordCloudFolder(from, imageCount: 3, folderCount: 0);
+    settings.setCloudFolderScroll(from, 120);
+    settings.cloudThumbnailRatePerFolder = true;
+    settings.setCloudThumbnailRateForFolder(from, 7);
+    settings.setCloudVideoProgress('${from}x.mp4', 4200, 90000);
+
+    settings.moveCloudFolder(from, to);
+
+    expect(settings.cloudLayoutFor(to, video: false), 'list');
+    expect(settings.cloudLayoutFor(from, video: false), isNot('list'));
+    expect(settings.cloudFolderScroll(to), 120);
+    expect(settings.cloudFolderScroll(from), isNull);
+    expect(settings.cloudThumbnailRateOverride(to), 7);
+    expect(settings.cloudThumbnailRateOverride(from), isNull);
+    expect(settings.cloudFolderProgressText(to), isNotNull);
+    expect(settings.cloudFolderProgressText(from), isNull);
+    expect(settings.cloudVideoPosition('${to}x.mp4'), 4200);
+    expect(settings.cloudVideoPosition('${from}x.mp4'), isNull);
+  });
+
   test('moving the same video again follows it instead of leaving a copy', () async {
     dav.addDir('/dav/115/f1/');
     dav.addDir('/dav/115/f2/');

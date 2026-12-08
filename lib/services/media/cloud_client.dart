@@ -105,6 +105,17 @@ abstract class CloudClient {
   // inside the same parent.
   Future<void> move(String fromUrl, String toUrl, {bool overwrite = false});
 
+  // Moves several files at once. The shared thumbnail cache renames a whole
+  // folder's mirror this way, and a backend that checks the destination itself
+  // (115 and UC have to: they rename a colliding move to `name(1)` silently)
+  // can then list that destination folder once instead of once per file.
+  // The default implementation is the per-file loop every backend used to run.
+  Future<void> moveMany(List<(String, String)> moves, {bool overwrite = false}) async {
+    for (final (from, to) in moves) {
+      await move(from, to, overwrite: overwrite);
+    }
+  }
+
   // creates a folder and its missing parents. Already existing levels are not
   // an error (the desired state is reached). A backend without write support
   // reports 501 so the shared cache can tell "cannot host it" from "failed".
@@ -124,6 +135,12 @@ abstract class CloudClient {
   // forgets anything cached about a path that was moved/renamed/deleted
   // outside this client (e.g. a resolved direct link)
   void invalidate(String url);
+
+  // forgets only the resolved direct link of a path. The video proxy calls this
+  // before asking again after the CDN refused the link: the link cache inside
+  // the client outlives the proxy's own TTL, so without it the "fresh" resolve
+  // handed back the same rejected URL. Listing caches are kept.
+  void invalidatePlaybackLink(String url) => invalidate(url);
 
   // makes a folder URL addressable right away. WebDAV needs nothing; a native
   // backend maps the path to an account id, and after a restart that id is

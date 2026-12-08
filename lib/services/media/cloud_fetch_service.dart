@@ -157,6 +157,21 @@ class CloudImageLoader {
 
   static bool _isTerminal(int status) => status == 401 || status == 403 || status == 404 || status == 405;
 
+  // Forgets every failure remembered for a service (or for every service when
+  // none is given). The negative entries and the breaker are what stop requests
+  // after a run of refusals; a user who re-entered the credentials or changed
+  // the account has fixed exactly that, and waiting out a ten-minute negative
+  // TTL would look like the login did not take.
+  void clearHealth({String? serverId}) {
+    if (serverId == null) {
+      _negative.clear();
+      _hosts.clear();
+      return;
+    }
+    _negative.removeWhere((url, _) => hostKeyFor(url) == serverId);
+    _hosts.remove(serverId);
+  }
+
   // `cancelable: false` marks a download another caller cannot lose (the
   // viewer); `abandon` then leaves it running even if the thumbnail side does
   // not need it any more.
@@ -205,8 +220,19 @@ class CloudImageLoader {
   void _reportProgress(String url, int cumulativeBytes, int? totalBytes) {
     final listeners = _progressOf[url];
     if (listeners == null || listeners.isEmpty) return;
+    // a listener belongs to a page that may have closed between two chunks: its
+    // stream is gone, and throwing here would fail the transfer itself
+    List<void Function(int, int?)>? dead;
     for (final listener in listeners) {
-      listener(cumulativeBytes, totalBytes);
+      try {
+        listener(cumulativeBytes, totalBytes);
+      } catch (_) {
+        (dead ??= []).add(listener);
+      }
+    }
+    if (dead != null) {
+      listeners.removeWhere(dead.contains);
+      if (listeners.isEmpty) _progressOf.remove(url);
     }
   }
 
@@ -222,6 +248,11 @@ class CloudImageLoader {
       final abort = _aborts.remove(url);
       if (abort == null) continue;
       _inflight.remove(url);
+      // the aborted future completes without matching `_inflight`, so its own
+      // cleanup never runs: dropping the listeners here is what keeps a later
+      // download of the same URL from reporting progress into the chunk stream
+      // of the page that was closed (which then throws "add after close")
+      _progressOf.remove(url);
       _protected.remove(url);
       abort.abort();
     }
@@ -375,7 +406,20 @@ class CloudImageLoader {
         // a large original instead of an indeterminate spinner for ten seconds
         final bytes = await bytesFor(request.uri, cancelable: false, onProgress: request.onBytesReceived);
         try {
-          return await decodeBounded(bytes, decode, maxDim);
+          return await decodeBounded(
+            bytes,
+            decode,
+            maxDim,
+            // the intrinsic pixel size, not the bounded decode size: the viewer
+            // caption and the persisted dimensions must describe the original,
+            // and decoding at 4096/6144 must not rewrite it as "6144 × 4608"
+            onDimensions: (width, height) {
+              settings.setCloudImageDimensions(request.uri, width, height);
+              // tells the open viewer to re-read the caption (the decoded
+              // bitmap it holds is the bounded one)
+              _fullImageDimensionsVersion.value++;
+            },
+          );
         } catch (_) {
           // a truncated/corrupt download must not stay cached: the viewer's
           // retry would otherwise decode the same bad bytes forever
@@ -417,6 +461,15 @@ class _HostHealth {
   new();
 }
 
+// Bumped whenever a full-size decode learns a file's original pixel size. The
+// viewer listens to it to refresh its caption: the bitmap it displays is
+// bounded, so its own size cannot be shown.
+final ValueNotifier<int> _fullImageDimensionsVersion = ValueNotifier(0);
+
+// A listenable the viewer cannot reach directly (it is private to this
+// library); the loader exposes it read-only.
+ValueListenable<int> get cloudImageDimensionsVersion => _fullImageDimensionsVersion;
+
 final cloudImageLoader = CloudImageLoader();
 
 // ---- small thumbnail copies ----
@@ -433,10 +486,13 @@ const String _thumbCopyMetaPrefix = 'thumb-copy-meta:';
 //
 // It has to stay above the largest decode a tile can ask for, though: a tile no
 // longer keeps the original on disk (only this copy), so a copy smaller than
-// the tile's decode size would make every revisit download the file again. 2048
-// covers the 'standard' and 'high' qualities at any tile size; only a
-// full-width tile at the 'original' quality can still be larger.
-const int _thumbCopyMaxDim = 2048;
+// the tile's decode size would make every revisit download the file again.
+// A full-width tile at the 'original' quality can ask for up to 3072, so the
+// copy follows the quality: 3072 for 'original', 2048 for the other two (whose
+// own caps never exceed that).
+const int _thumbCopyAbsoluteMaxDim = 3072;
+
+int _thumbCopyMaxDimForQuality() => settings.cloudThumbnailQuality == 'original' ? _thumbCopyAbsoluteMaxDim : 2048;
 // at most this many copies wait for the next idle moment, so browsing a large
 // folder never holds hundreds of decoded images (or encodes) at once
 const int _thumbCopyMaxPending = 3;
@@ -476,7 +532,7 @@ const int _thumbCopyHeaderBytes = 4;
 int _thumbCopyDimOf(Uint8List? data) {
   if (data == null || data.length < _thumbCopyHeaderBytes + 2) return 0;
   final dim = ByteData.sublistView(data).getUint32(0);
-  return (dim > 0 && dim <= _thumbCopyMaxDim * 2) ? dim : 0;
+  return (dim > 0 && dim <= _thumbCopyAbsoluteMaxDim * 2) ? dim : 0;
 }
 
 // `_thumbCopyDims` is an LRU, not a FIFO: a copy that keeps being read must not
@@ -552,7 +608,7 @@ Future<void> cacheCloudThumbnailCopy(String uri, ui.Image image) async {
   final height = image.height;
   final longest = math.max(width, height);
   if (longest < 96) return;
-  final targetDim = math.min(longest, _thumbCopyMaxDim);
+  final targetDim = math.min(longest, _thumbCopyMaxDimForQuality());
   final known = await _thumbCopyDim(uri);
   if (known >= targetDim * 0.9) return;
   if (!_thumbCopyQueued.add(uri)) return;
@@ -1018,6 +1074,21 @@ Future<void> evictCloudThumbnailLocal(PurerEntry entry) async {
   await evictCloudThumbnailCopy(uri);
   _forgetDecodedSpriteSheets(uri);
   EntryCache.evict(uri);
+}
+
+// Drops the local payloads under a folder subtree. A folder rename or move
+// changes every URL below it; the browser only dropped its in-memory snapshots,
+// so the old URLs' frames, sheets and copies stayed on disk until the budget
+// evicted them. `uris` are the entries the page knew about.
+Future<void> evictCloudThumbnailLocalForUris(Iterable<String> uris) async {
+  for (final uri in uris) {
+    await cloudDiskCache.remove('${CloudAwareMediaFetchService._videoThumbnailCachePrefix}$uri');
+    await cloudDiskCache.remove(_spriteSheetKey(uri));
+    await cloudDiskCache.remove(uri);
+    await evictCloudThumbnailCopy(uri);
+    _forgetDecodedSpriteSheets(uri);
+    EntryCache.evict(uri);
+  }
 }
 
 // Drops the shared-cache entries of several videos with one mirror listing per

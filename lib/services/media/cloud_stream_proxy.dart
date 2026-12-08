@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:purer/services/log/purer_log.dart';
+import 'package:purer/services/common/cloud_registry.dart';
 import 'package:purer/services/media/cloud_client.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
@@ -185,6 +186,17 @@ class CloudStreamProxy {
     throw const HttpException('too many redirects');
   }
 
+  // The service was removed: its videos must not keep answering through the
+  // local port from a resolver that can no longer reach it.
+  void forgetServer(String serverId) {
+    _tokens.removeWhere((key, token) {
+      final server = cloudRegistry.serverForUrl(key);
+      final drop = server?.id == serverId;
+      if (drop) _targets.remove(token);
+      return drop;
+    });
+  }
+
   Future<void> dispose() async {
     _targets.clear();
     _tokens.clear();
@@ -237,9 +249,18 @@ class _ProxyTarget {
     if (!force && cached != null && resolvedAt != null && DateTime.now().difference(resolvedAt) < ttl) {
       return Future.value(cached);
     }
+    if (force) {
+      // The provider rejected the link: whatever resolve is in flight was
+      // started from the same stale state, so joining it would hand back a link
+      // that was just refused. Wait for it (it may be the one that failed), then
+      // resolve again.
+      final running = _resolving;
+      if (running == null) return _resolving = _resolveNow();
+      return running.then((_) => _resolving = _resolveNow(), onError: (_) => _resolving = _resolveNow());
+    }
     // one resolve at a time: when a link expires the player may already have
     // several requests in flight, and each of them would ask the provider
-    return _resolving ??= _resolveNow();
+    return _resolving = _resolveNow();
   }
 
   Future<CloudPlaybackSource> _resolveNow() async {

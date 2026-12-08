@@ -2042,18 +2042,31 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       await cloudMediaCache.moveEntries(moves);
     } catch (error) {
       purerLog.warn(PurerLogCategory.cache, '同步移动后的缩略图缓存失败 error=$error');
+      // the source moved but the mirror did not: the next scrape re-creates the
+      // frames, so this is a warning and not a failure of the rename itself
+      if (mounted) _showMessage(context.l10n.cloudMirrorMoveFailed, type: FeedbackType.warn);
     }
   }
 
   Future<void> _syncFolderMove(String fromFolderUrl, String toFolderUrl) async {
+    final fromBase = CloudSettings.cloudFolderKey(fromFolderUrl);
+    // the local payloads of everything below the old path: the URLs all change,
+    // so those frames, sheets and copies would otherwise sit on disk unused
+    // until the budget evicted them
+    final movedUris = {
+      for (final entry in _media.value)
+        if (entry.uri.startsWith(fromBase)) entry.uri,
+    };
+    await evictCloudThumbnailLocalForUris(movedUris);
+    // the old URLs are gone whether or not the mirror followed
+    _spriteUris.removeWhere((uri) => uri.startsWith(fromBase));
+    _knownSpriteUris.removeWhere((uri) => uri.startsWith(fromBase));
     try {
       await cloudMediaCache.moveFolder(fromFolderUrl, toFolderUrl);
     } catch (error) {
       purerLog.warn(PurerLogCategory.cache, '同步移动后的缩略图缓存失败 error=$error');
+      if (mounted) _showMessage(context.l10n.cloudMirrorMoveFailed, type: FeedbackType.warn);
     }
-    final fromBase = CloudSettings.cloudFolderKey(fromFolderUrl);
-    _spriteUris.removeWhere((uri) => uri.startsWith(fromBase));
-    _knownSpriteUris.removeWhere((uri) => uri.startsWith(fromBase));
   }
 
   Future<void> _moveSelectedEntries() async {
@@ -2157,6 +2170,12 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     }
     final client = cloudRegistry.clientForServer(widget.server);
     if (client == null) return;
+    if (cloudMediaCache.coversCacheFolder(folder.url)) {
+      // the shared cache lives inside this folder: moving it would point the
+      // setting at a path that no longer exists
+      _showMessage(context.l10n.cloudMoveCacheFolder, type: FeedbackType.warn);
+      return;
+    }
     try {
       await client.move(folder.url, targetUrl);
     } catch (error) {
@@ -2164,6 +2183,8 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       _showMessage('${context.l10n.cloudMoveFailed}: ${cloudErrorText(error)}', type: FeedbackType.warn);
       return;
     }
+    settings.moveCloudFolder(folder.url, targetUrl);
+    _moveCacheFolderSetting(folder.url, targetUrl);
     await _syncFolderMove(folder.url, targetUrl);
     _purgeFolderSubtree(folder.url);
     await _refreshAfterMutation([folder.url, parent, targetParent]);
@@ -2177,6 +2198,10 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     final targetUrl = _folderUrlIn(parent, newName);
     final client = cloudRegistry.clientForServer(widget.server);
     if (client == null) return;
+    if (cloudMediaCache.coversCacheFolder(folder.url)) {
+      _showMessage(context.l10n.cloudMoveCacheFolder, type: FeedbackType.warn);
+      return;
+    }
     try {
       await client.move(folder.url, targetUrl);
     } catch (error) {
@@ -2184,10 +2209,29 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       _showMessage('${context.l10n.cloudRenameFailed}: ${cloudErrorText(error)}', type: FeedbackType.warn);
       return;
     }
+    // progress, per-folder layout/rate and scroll offsets are keyed by URL: a
+    // rename that did not carry them reset the folder to its defaults
+    settings.moveCloudFolder(folder.url, targetUrl);
+    _moveCacheFolderSetting(folder.url, targetUrl);
     await _syncFolderMove(folder.url, targetUrl);
     _purgeFolderSubtree(folder.url);
     await _refreshAfterMutation([folder.url, parent]);
     if (mounted) _showMessage(context.l10n.cloudRenameDone);
+  }
+
+  // The shared cache folder is a setting of its own: when the folder move or
+  // rename took it (or a parent of it) along, the setting has to follow, or
+  // every later upload goes to a path that no longer exists.
+  void _moveCacheFolderSetting(String fromUrl, String toUrl) {
+    final current = settings.cloudThumbnailCacheFolderUrl;
+    if (current == null || current.isEmpty) return;
+    // the cache folder itself is refused by the caller; only the parents of it
+    // get here, and the setting has to follow them
+    final moved = CloudMediaCache.movedCacheFolder(current, fromUrl, toUrl);
+    if (moved == null || moved == current) return;
+    settings.cloudThumbnailCacheFolderUrl = moved;
+    cloudMediaCache.reset();
+    purerLog.info(PurerLogCategory.cache, '共用缓存文件夹跟随移动 ${PurerLog.redactUrl(current)} -> ${PurerLog.redactUrl(moved)}');
   }
 
   // long press on a folder row: pick one of the folder operations
