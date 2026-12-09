@@ -804,6 +804,68 @@ mixin CloudSettings on SettingsAccess {
     }
   }
 
+  // A folder was deleted on the server together with everything below it:
+  // drop the progress, the "already opened" marks and every per-folder/per-file
+  // value keyed under it. Deleting only the folder itself used to leave the
+  // entries of its subfolders behind, so a folder created again at the same
+  // path (or a renamed one) inherited progress of files that no longer exist.
+  //
+  // Files are keyed by their own URL and folders by the canonical key (with a
+  // trailing slash), so the subtree is matched on the folder key plus `/`, and
+  // on the bare folder key itself.
+  void forgetCloudSubtree(String url) {
+    final folderKey = cloudFolderKey(url);
+    final bare = folderKey.substring(0, folderKey.length - 1);
+    bool isFolder(String key) => key == folderKey || key == bare;
+    bool inside(String key) => isFolder(key) || key.startsWith(folderKey);
+
+    final stats = _folderStatsMap();
+    final removedKeys = stats.keys.where(inside).toList();
+    if (removedKeys.isNotEmpty) {
+      for (final key in removedKeys) {
+        final removed = stats.remove(key);
+        if (removed != null) _loadedHashes = math.max(0, _loadedHashes - removed.loaded.length);
+        _folderStatsRows.remove(key);
+        _folderStatsDirtyKeys.remove(key);
+      }
+      _scheduleFolderStatsFlush();
+    }
+
+    final visited = cloudVisited;
+    if (visited.any(inside)) cloudVisited = visited.where((key) => !inside(key)).toList();
+
+    final layouts = _cloudFolderLayouts;
+    if (layouts.keys.any(inside)) {
+      _setCloudFolderLayouts({for (final entry in layouts.entries) if (!inside(entry.key)) entry.key: entry.value});
+    }
+
+    final rates = _folderRate;
+    if (rates.keys.any(inside)) {
+      rates.removeWhere((key, _) => inside(key));
+      set(SettingKeys.cloudThumbnailFolderRateKey, [for (final entry in rates.entries) '${entry.key}\t${entry.value}']);
+    }
+
+    final scrolls = _scrollPositions;
+    if (scrolls.keys.any(inside)) {
+      scrolls.removeWhere((key, _) => inside(key));
+      _scrollPositionsDirty = true;
+      _scrollPositionsFlushTimer ??= Timer(const Duration(seconds: 2), flushCloudFolderScrolls);
+    }
+
+    final positions = _cloudVideoPositions;
+    if (positions.keys.any(inside)) {
+      positions.removeWhere((key, _) => inside(key));
+      _scheduleVideoPositionsFlush();
+    }
+
+    final dimensions = _cloudImageDimensions;
+    if (dimensions.keys.any(inside)) {
+      dimensions.removeWhere((key, _) => inside(key));
+      _imageDimensionsDirty = true;
+      _imageDimensionsFlushTimer ??= Timer(const Duration(seconds: 3), flushCloudImageDimensions);
+    }
+  }
+
   // A folder was renamed or moved on the server: everything that is keyed by
   // its URL follows it, so progress, the per-folder layout and rate, the last
   // scroll offset and the playback positions of the files below it do not

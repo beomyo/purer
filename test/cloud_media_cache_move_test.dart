@@ -75,6 +75,13 @@ class _FakeDav {
         }
         request.response.statusCode = 201;
         await request.response.close();
+      case 'DELETE':
+        // a collection is removed with everything below it, like a real server
+        final key = _key(path);
+        dirs.removeWhere((d, _) => d == key || d.startsWith(key));
+        files.removeWhere((f) => f == path || f.startsWith(key));
+        request.response.statusCode = 204;
+        await request.response.close();
       case 'MKCOL':
         addDir(path);
         request.response.statusCode = 201;
@@ -250,6 +257,23 @@ void main() {
     expect(settings.cloudFolderProgressText(from), isNull);
     expect(settings.cloudVideoPosition('${to}x.mp4'), 4200);
     expect(settings.cloudVideoPosition('${from}x.mp4'), isNull);
+  });
+
+  test('deleting a folder removes the whole mirrored subtree of its frames and sprites', () async {
+    dav.addDir('/dav/115/f1/');
+    dav.addDir('/dav/115/f1/sub/');
+    dav.addDir('/dav/115/f2/');
+    dav.addFile('/dav/UC/cache/115/f1/00.10.00_vid.mp4.jpg');
+    dav.addFile('/dav/UC/cache/115/f1/00.10.00_vid.mp4~5x5.jpg');
+    dav.addFile('/dav/UC/cache/115/f1/sub/00.20.00_deep.mp4.jpg');
+    dav.addFile('/dav/UC/cache/115/f1/sub/00.20.00_deep.mp4.failed-server');
+    // a sibling folder whose mirror must stay
+    dav.addFile('/dav/UC/cache/115/f2/00.10.00_other.mp4.jpg');
+
+    await cloudMediaCache.removeFolder('${dav.root}115/f1/');
+
+    expect(dav.files, ['/dav/UC/cache/115/f2/00.10.00_other.mp4.jpg']);
+    expect(dav.dirs.keys.where((d) => d.startsWith('/dav/UC/cache/115/f1')), isEmpty);
   });
 
   test('moving the same video again follows it instead of leaving a copy', () async {

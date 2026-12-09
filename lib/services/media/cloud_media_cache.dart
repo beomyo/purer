@@ -335,6 +335,19 @@ class CloudMediaCache {
     return '$root${legacy.endsWith('/') ? legacy : '$legacy/'}';
   }
 
+  // The legacy mirror folder `removeFolder` has to delete as well. The read
+  // path skips it for a folder already marked legacy (it is the same directory
+  // as the current name there); here it is kept so a subtree that was listed
+  // under the old name is removed with the source folder. The set below drops
+  // the duplicate when the two names are the same URL.
+  String? _legacyDirUrlToDelete(String sourceFolderUrl) {
+    final root = _rootUrl();
+    if (root == null) return null;
+    final legacy = _legacyRelativePathOf(sourceFolderUrl);
+    if (legacy == _relativePathOf(sourceFolderUrl)) return null;
+    return '$root${legacy.endsWith('/') ? legacy : '$legacy/'}';
+  }
+
   // Whether `url` is the chosen cache folder itself, or a folder inside it.
   // The mirror is written there, so renaming or moving such a folder would nest
   // the cache inside itself (or point the setting at a path that no longer
@@ -1070,6 +1083,12 @@ class CloudMediaCache {
     _missingMirrors.removeWhere((k, _) => k.startsWith(key));
   }
 
+  // the mirror directories of a source folder, for tests: the current path and
+  // the legacy one `removeFolder` deletes as well
+  String? mirrorDirForTest(String folderUrl) => _dirUrlFor(folderUrl);
+
+  String? legacyMirrorDirForTest(String folderUrl) => _legacyDirUrlToDelete(folderUrl);
+
   // Removes the mirrored subtree of a source folder when that folder (and
   // everything in it) is deleted, so the cache does not keep frames and
   // failure markers of files that no longer exist. The mirror folder follows
@@ -1078,19 +1097,25 @@ class CloudMediaCache {
     if (!isReady || folderUrl.isEmpty) return;
     final client = _client();
     final dir = _dirUrlFor(folderUrl);
-    if (client == null || dir == null) return;
-    try {
-      await client.delete(dir).timeout(_deleteTimeout);
-      // the memoized listings are keyed by the *source* folder URL, not by the
-      // mirror directory (`dir` carries the cache root in its path), so the
-      // subtree is dropped through the source key
-      _invalidateSubtree(folderUrl);
-      _ensured.removeWhere((url) => url.startsWith(dir));
-      _ensuring.removeWhere((url, _) => url.startsWith(dir));
-      purerLog.info(PurerLogCategory.cache, '已删除共用缩略图文件夹 ${PurerLog.redactUrl(dir)}');
-    } catch (error) {
-      purerLog.warn(PurerLogCategory.cache, '删除共用缩略图文件夹失败 ${PurerLog.redactUrl(dir)} error=$error');
+    // Frames written by an older version sit under the legacy root, and a
+    // descendant of this folder may have been listed there (which is what marks
+    // it legacy): deleting only the current path would leave that copy behind.
+    final legacyDir = _legacyDirUrlToDelete(folderUrl);
+    if (client == null || (dir == null && legacyDir == null)) return;
+    for (final target in {dir, legacyDir}.nonNulls) {
+      try {
+        await client.delete(target).timeout(_deleteTimeout);
+        purerLog.info(PurerLogCategory.cache, '已删除共用缩略图文件夹 ${PurerLog.redactUrl(target)}');
+      } catch (error) {
+        purerLog.warn(PurerLogCategory.cache, '删除共用缩略图文件夹失败 ${PurerLog.redactUrl(target)} error=$error');
+      }
+      _ensured.removeWhere((url) => url.startsWith(target));
+      _ensuring.removeWhere((url, _) => url.startsWith(target));
     }
+    // the memoized listings are keyed by the *source* folder URL, not by the
+    // mirror directory (`dir` carries the cache root in its path), so the
+    // subtree is dropped through the source key
+    _invalidateSubtree(folderUrl);
   }
 
   // ---- recorded failures ----

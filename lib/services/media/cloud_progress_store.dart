@@ -43,6 +43,16 @@ class CloudProgressStore {
 
   List<String>? rows(String key) => _rows[key];
 
+  // Replaces the whole in-memory store without touching the file, and marks it
+  // ready: a test sets up the rows it needs without the app's storage
+  // services.
+  void replaceRowsForTest(Map<String, List<String>> rows) {
+    _rows
+      ..clear()
+      ..addAll(rows);
+    _ready = true;
+  }
+
   // replaces the rows of one key. `null` removes the key.
   void setRows(String key, List<String>? rows) {
     if (rows == null) {

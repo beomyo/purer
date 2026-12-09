@@ -94,6 +94,27 @@ class _FakeUc {
         _json(request, {'code': 0, 'data': {'auth_key': 'key'}});
       case '/api/file/upload/finish':
         _json(request, {'code': 0, 'data': {}});
+      case '/api/file/delete':
+        // removes the given fids and everything below them, like the real
+        // recycle-bin call
+        final decoded = jsonDecode(body) as Map;
+        final ids = (decoded['filelist'] as List?)?.map((v) => '$v').toSet() ?? const <String>{};
+        final removed = <String>{};
+        void drop(String fid) {
+          for (final child in folders.remove(fid) ?? const <Map<String, Object?>>[]) {
+            if (child['file'] == false) drop('${child['fid']}');
+          }
+          removed.add(fid);
+        }
+
+        for (final fid in ids) {
+          drop(fid);
+        }
+        for (final children in folders.values) {
+          children.removeWhere((item) => removed.contains('${item['fid']}'));
+        }
+        files.removeWhere((key, _) => removed.contains(key));
+        _json(request, {'code': 0, 'data': {}});
       case '/api/file/sort':
         final fid = request.uri.queryParameters['pdir_fid'] ?? '0';
         _json(request, {

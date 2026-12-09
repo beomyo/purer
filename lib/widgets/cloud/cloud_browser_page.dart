@@ -133,6 +133,9 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
   // user last stopped at in it
   bool _startAtTop = false;
   bool _advancingToNextFolder = false;
+  // true while the address bar's delete action runs: a second tap must not
+  // delete the folder that replaced the first one
+  bool _deletingCurrentFolder = false;
   // a folder that was just swapped in has no layout yet (maxScrollExtent is 0),
   // which would look like 'already at the end': ignore end detection briefly
   DateTime _endGuardUntil = DateTime.fromMillisecondsSinceEpoch(0);
@@ -2415,6 +2418,270 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     }
   }
 
+  // The address bar's delete button: removes the folder it names, together
+  // with everything below it, and opens the next folder of the parent in the
+  // same breath, so a run of unwanted folders can be worked through without
+  // going up and down between each of them.
+  Future<void> _deleteCurrentFolder() async {
+    if (_deletingCurrentFolder) return;
+    final folderUrl = _currentUrl;
+    final parent = _parentOf(folderUrl);
+    if (parent == null || !mounted) return;
+    final name = _folderName;
+    final confirmed = await _confirm(
+      title: context.l10n.entryActionDelete,
+      message: context.l10n.cloudDeleteCurrentFolderConfirmation(name),
+    );
+    if (!confirmed || !mounted) return;
+    _deletingCurrentFolder = true;
+    try {
+      await _runDeleteCurrentFolder(folderUrl, parent, name);
+    } finally {
+      _deletingCurrentFolder = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<void> _runDeleteCurrentFolder(String folderUrl, String parent, String name) async {
+    final client = cloudRegistry.clientForServer(widget.server);
+    if (client == null) return;
+    // The shared thumbnail cache may live in this very folder (or below it):
+    // its setting would then point at a path that no longer exists, so it is
+    // dropped with the folder. A folder *inside* the cache mirror is ordinary
+    // data of the cache and can be deleted like any other.
+    final cacheFolder = settings.cloudThumbnailCacheFolderUrl;
+    final cacheKey = cacheFolder == null || cacheFolder.isEmpty ? null : CloudSettings.cloudFolderKey(cacheFolder);
+    final folderKey = CloudSettings.cloudFolderKey(folderUrl);
+    final removesCacheFolder = cacheKey != null && (cacheKey == folderKey || cacheKey.startsWith(folderKey));
+
+    // The next folder is chosen before anything is removed: it is the sibling
+    // after this one in the parent's listing. That listing is also what the
+    // prefetch of the next folder needs, and a failure to read it must not stop
+    // the deletion.
+    final next = _nextSiblingIn(await _siblingFoldersFor(parent), folderUrl);
+    if (!mounted) return;
+    // the files the page knows about, before the folder is gone
+    final uris = _media.value.map((e) => e.uri).toList();
+    // The next folder is listed while the deletion request runs, so opening it
+    // afterwards does not wait for its own listing: the point of the action is
+    // to work through a run of folders without a pause between each.
+    final prefetch = next == null ? null : _startPrefetchOf(next.url);
+
+    final dialogContext = await _showDeletingDialog(name);
+    var failed = false;
+    Object? failure;
+    try {
+      await client.delete(folderUrl);
+    } catch (error) {
+      failed = true;
+      failure = error;
+    } finally {
+      // closed here, before the early return below: popping from a `finally`
+      // that runs after a `return` in `catch` would leave the dialog open
+      if (dialogContext != null && dialogContext.mounted) Navigator.of(dialogContext).pop();
+    }
+    if (!mounted) return;
+    if (failed) {
+      _showMessage('${context.l10n.cloudDeleteFailed}: ${cloudErrorText(failure!)}', type: FeedbackType.warn);
+      return;
+    }
+
+    // The folder is gone from the source. Everything the page and the
+    // settings remember about it (and about the files below it) follows here,
+    // while the remote frames and sprite sheets are cleaned in the background:
+    // `removeFolder` deletes the whole mirrored subtree (thumbnail and sprite
+    // sheets of every video it held) with one recursive DELETE, and the local
+    // copies are dropped for the files this session knew. Waiting for the
+    // cache server would hold the switch to the next folder for its timeout.
+    _forgetLocalFolder(folderUrl, uris);
+    // The parent's cached listing still holds the deleted folder: drop it
+    // there too, so going back shows the parent without it (and without a
+    // listing), and the sibling list the over-scroll gesture uses does not
+    // offer a folder that is gone.
+    final parentKey = _asFolderUrl(parent);
+    final parentSnapshot = _folderSnapshots[parentKey];
+    final parentFolders = _folderLists[parentKey] ?? parentSnapshot?.folders;
+    if (parentFolders != null) {
+      final remaining = parentFolders.where((folder) => !_sameFolder(folder.url, folderUrl)).toList();
+      if (parentSnapshot != null) {
+        _rememberSnapshot(parent, _FolderSnapshot(remaining, parentSnapshot.media));
+        // the parent's own progress ("opened/total") follows its folder count;
+        // without a snapshot of it the count is all that is known, and the
+        // stored totals are left alone rather than reset by a zero
+        settings.recordCloudFolder(
+          parent,
+          imageCount: parentSnapshot.media.where((e) => e.isImage).length,
+          folderCount: remaining.length,
+        );
+      } else {
+        _rememberFolderList(parent, remaining);
+      }
+    }
+    _cacheCleanup = _cacheCleanup
+        .then((_) async {
+          await cloudMediaCache.removeFolder(folderUrl);
+          if (uris.isNotEmpty) await evictCloudThumbnailLocalForUris(uris);
+        })
+        .catchError((Object error) {
+          purerLog.warn(PurerLogCategory.cache, '清理已删除文件夹的缓存失败 error=$error');
+        });
+
+    // The navigation stores this folder's scroll offset on its way out, so
+    // the settings entries of the subtree go after it: progress, the
+    // "opened" marks, the per-folder layout/rate and the per-file entries.
+    //
+    // Waiting for the prefetch is usually free (it started together with the
+    // DELETE); the cap only keeps a slow server from holding the switch, in
+    // which case the folder opens with its own listing instead.
+    if (prefetch != null) await prefetch.timeout(const Duration(seconds: 8), onTimeout: () {});
+    if (!mounted) return;
+    final target = next?.url ?? parent;
+    // a lateral move is not a level deeper, so going back returns to the
+    // parent's folder list rather than to the deleted folder's position
+    _navigateTo(target, lateral: next != null && _parentOf(target) == parent);
+    // the navigation already replaced this folder's stop in the trail (or
+    // moved to the parent, leaving it behind): purge drops whatever is left
+    // of the subtree, its cached listings included
+    _purgeFolderSubtree(folderUrl);
+    settings.forgetCloudSubtree(folderUrl);
+    if (removesCacheFolder) {
+      // the mirror root was inside the deleted folder: nothing is mirrored
+      // any more, so the setting has to be chosen again
+      settings.cloudThumbnailCacheFolderUrl = null;
+      cloudMediaCache.reset();
+      purerLog.info(PurerLogCategory.cache, '共用缓存文件夹随文件夹一起删除 ${PurerLog.redactUrl(folderUrl)}');
+    }
+    _showMessage(context.l10n.cloudDeleteDone(1, 0));
+  }
+
+  // Lists the folders of a parent, reusing the memoized sibling list and the
+  // request `_primeSiblings` may already have in flight, so the next folder is
+  // known without a second listing. A failure answers an empty list: the
+  // deletion itself does not depend on it.
+  Future<List<CloudResource>> _siblingFoldersFor(String parent) async {
+    final known = _folderLists[_asFolderUrl(parent)];
+    if (known != null) return known;
+    final priming = _siblingPrime;
+    if (priming != null) {
+      await priming;
+      if (!mounted) return const [];
+      final primed = _folderLists[_asFolderUrl(parent)];
+      if (primed != null) return primed;
+    }
+    final client = cloudRegistry.clientForServer(widget.server);
+    if (client == null) return const [];
+    try {
+      final resources = await client.list(parent);
+      if (!mounted) return const [];
+      final folders = resources.where((r) => r.isCollection).toList();
+      _rememberFolderList(parent, folders);
+      return folders;
+    } catch (error) {
+      purerLog.warn(PurerLogCategory.network, '读取上级文件夹失败 ${PurerLog.redactUrl(parent)} error=$error');
+      return const [];
+    }
+  }
+
+  // Lists a folder in the background and remembers the listing, unless that
+  // folder is already known or being listed. Its first screen is not warmed:
+  // `_prefetchFolder` only does that when the folder is the next sibling of the
+  // folder on screen, which is not the case before the switch. The request is
+  // returned so the caller can wait for the listing it is about to open.
+  Future<void>? _startPrefetchOf(String url) {
+    final key = _asFolderUrl(url);
+    if (_folderSnapshots.containsKey(key)) return null;
+    final inFlight = _prefetchFutures[key];
+    if (inFlight != null) return inFlight;
+    final client = cloudRegistry.clientForServer(widget.server);
+    if (client == null) return null;
+    late final Future<void> future;
+    future = () async {
+      try {
+        final resources = await client.list(key);
+        if (!mounted) return;
+        _rememberSnapshot(key, _snapshotFrom(resources));
+      } catch (error) {
+        // best effort: the folder opens with its own listing instead
+        purerLog.warn(PurerLogCategory.network, '预取文件夹失败 ${PurerLog.redactUrl(key)} error=$error');
+      }
+    }();
+    _prefetchFutures[key] = future;
+    unawaited(
+      future.whenComplete(() {
+        if (identical(_prefetchFutures[key], future)) _prefetchFutures.remove(key);
+      }),
+    );
+    return future;
+  }
+
+  // The sibling that takes the deleted folder's place: the next one in the
+  // order the folder rows are shown in, or null when it was the last one.
+  CloudResource? _nextSiblingIn(List<CloudResource> siblings, String folderUrl) {
+    if (siblings.length < 2) return null;
+    final sorted = _sortedSiblingsFor(siblings, descending: settings.cloudSort == 'nameDesc');
+    final index = sorted.indexWhere((folder) => _sameFolder(folder.url, folderUrl));
+    if (index < 0) return null;
+    final hideCompleted = settings.cloudHideCompletedFolders;
+    for (var i = index + 1; i < sorted.length; i++) {
+      final folder = sorted[i];
+      if (hideCompleted && settings.cloudFolderProgressComplete(folder.url)) continue;
+      return folder;
+    }
+    return null;
+  }
+
+  // Shows a modal "deleting" dialog and returns its context once it is on
+  // screen, so the caller can close it. There is no cancel button: a DELETE
+  // that was already sent cannot be taken back, and the dialog exists only to
+  // keep the page from looking frozen.
+  Future<BuildContext?> _showDeletingDialog(String name) async {
+    BuildContext? dialogContext;
+    unawaited(
+      showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (context) {
+          dialogContext = context;
+          return PopScope(
+            canPop: false,
+            child: AlertDialog(
+              content: Row(
+                children: [
+                  const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2.5)),
+                  const SizedBox(width: 16),
+                  Expanded(child: Text(context.l10n.cloudDeleteCurrentFolderBusy(name))),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    // the route builds on the next frame: without this the caller would get a
+    // null context and could never close it
+    await WidgetsBinding.instance.endOfFrame;
+    return dialogContext;
+  }
+
+  // Drops what the page remembers about a deleted folder and everything below
+  // it: the sibling lists keyed under it and the in-memory sprite and aspect
+  // knowledge of the files it held. `_purgeFolderSubtree` only walks the
+  // snapshots, which misses a folder that was never opened in this session.
+  void _forgetLocalFolder(String folderUrl, List<String> uris) {
+    final prefix = _asFolderUrl(folderUrl);
+    _folderLists.removeWhere((key, _) => key.startsWith(prefix));
+    _siblingSortSource = null;
+    _spriteUris.removeWhere((uri) => uri.startsWith(prefix));
+    _knownSpriteUris.removeWhere((uri) => uri.startsWith(prefix));
+    for (final uri in uris) {
+      _aspects.remove(uri);
+      _loadedImageUris.remove(uri);
+    }
+    // a prefetch of the folder being deleted is pointless now
+    final prefetchUrl = _prefetchUrl;
+    if (prefetchUrl != null && _asFolderUrl(prefetchUrl).startsWith(prefix)) _endPrefetch();
+  }
+
   // same local/settings cleanup as `_removeFolder`, for a bulk deletion
   void _removeMultipleFolders(Iterable<CloudResource> folders) {
     if (!mounted) return;
@@ -3160,6 +3427,26 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
               ),
             ),
           ),
+          // The delete action belongs to the folder named in the bar: it acts on
+          // exactly that folder and everything below it. It sits here instead of
+          // in the toolbar because the toolbar's action row is already full in
+          // the mosaic layout (back, the two auto motions, the filter, refresh,
+          // selection and the view options), and one more button would overflow
+          // it on a phone. The service root cannot be deleted, so it is hidden
+          // there.
+          if (!_selectionMode && _parentOf(_currentUrl) != null)
+            Padding(
+              padding: const EdgeInsets.only(right: 4),
+              child: IconButton(
+                tooltip: context.l10n.cloudDeleteCurrentFolder,
+                icon: const Icon(Icons.delete_outline, size: 20),
+                // the bar is 42 high: the button keeps the icon's own padding
+                // and size instead of the 48 a toolbar button would ask for
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+                onPressed: _deletingCurrentFolder ? null : _deleteCurrentFolder,
+              ),
+            ),
         ],
       ),
     );

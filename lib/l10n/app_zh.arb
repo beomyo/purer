@@ -168,6 +168,24 @@
     }
   },
   "cloudDeleteFolderConfirmation": "删除文件夹「{name}」及其中的全部内容？此操作无法撤销。",
+  "cloudDeleteCurrentFolder": "删除当前文件夹",
+  "cloudDeleteCurrentFolderConfirmation": "删除当前文件夹「{name}」及其中的全部内容，并清除对应的缩略图与雪碧图缓存？此操作无法撤销。",
+  "@cloudDeleteCurrentFolderConfirmation": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "cloudDeleteCurrentFolderBusy": "正在删除「{name}」…",
+  "@cloudDeleteCurrentFolderBusy": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "cloudDeleteRootFolder": "不能删除服务的根目录",
   "cloudDeleteFailed": "删除失败",
   "cloudBatchSelect": "批量选择",
   "cloudSelectedCount": "已选择 {count} 项",
