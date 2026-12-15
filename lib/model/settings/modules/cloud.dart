@@ -412,6 +412,12 @@ mixin CloudSettings on SettingsAccess {
 
   set cloudSpriteStartPercent(int newValue) => set(SettingKeys.cloudSpriteStartPercentKey, newValue.clamp(minSpriteStartPercent, maxSpriteStartPercent));
 
+  // Manual sprite playback: sheets no longer advance on the clock; the two
+  // buttons in the address bar step every sheet one frame back or forward.
+  bool get cloudSpriteManual => getBool(SettingKeys.cloudSpriteManualKey) ?? false;
+
+  set cloudSpriteManual(bool newValue) => set(SettingKeys.cloudSpriteManualKey, newValue);
+
   // Only list videos that have a sprite sheet, so a folder can be checked at a
   // glance. Off by default: the sheet index comes from the shared cache, so a
   // folder that was never scraped would otherwise look empty.

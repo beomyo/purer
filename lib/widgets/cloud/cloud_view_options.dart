@@ -669,6 +669,17 @@ class CloudViewOptionsSheet extends StatelessWidget {
         value: settings.cloudSpriteOnly,
         onChanged: (v) => settings.cloudSpriteOnly = v,
       ),
+      if (enabled)
+        SwitchListTile(
+          title: Row(
+            children: [
+              Flexible(child: Text(l10n.cloudSpriteManual)),
+              InfoTooltip(l10n.cloudSpriteManualDescription),
+            ],
+          ),
+          value: settings.cloudSpriteManual,
+          onChanged: (v) => settings.cloudSpriteManual = v,
+        ),
       if (enabled) ...[
         CloudNumberStepper(
           label: l10n.cloudSpriteAnimationSpeed,

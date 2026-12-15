@@ -85,6 +85,14 @@ class _CloudSpriteClock {
 
 final _CloudSpriteClock _spriteClock = _CloudSpriteClock();
 
+// Manual playback: the sheets hold still and every step bumps `step.value` by
+// +1 (next) or -1 (previous). Each tile keeps its own frame index, so the
+// buttons move the visible sheets together without forcing them into the same
+// frame (the sheets hold different cell counts and frame orders). The step is
+// cumulative, so a tile scrolled in later starts on the frame the folder has
+// been stepped to instead of frame 0.
+final ValueNotifier<int> cloudSpriteManualStep = ValueNotifier<int>(0);
+
 // A tile-sized looping animation of a cloud video, cut straight from its
 // downloaded sprite sheet (one JPEG holding a `cols x rows` grid of frames).
 //
@@ -107,6 +115,8 @@ class CloudSpriteAnimation extends StatefulWidget {
   // percentage of the sheet to skip before the first played frame (0..100).
   // On a 5x5 sheet, 20 drops the first 5 cells and loops over cells 6-25.
   final int startPercent;
+  // true: the sheet does not advance on the clock, only on a manual step
+  final bool manual;
   final BoxFit fit;
   // called when the sheet cannot be decoded, so the tile can fall back to the
   // static frame
@@ -123,6 +133,7 @@ class CloudSpriteAnimation extends StatefulWidget {
     required this.speed,
     required this.cellDim,
     this.startPercent = 0,
+    this.manual = false,
     this.fit = BoxFit.cover,
     this.onError,
     this.onCellAspect,
@@ -144,6 +155,8 @@ class _CloudSpriteAnimationState extends State<CloudSpriteAnimation> {
   final ValueNotifier<int> _frame = ValueNotifier(0);
   bool _loading = true;
   int _loadToken = 0;
+  // manual playback: the cumulative step this tile last applied
+  int _manualStep = 0;
 
   @override
   void initState() {
@@ -151,9 +164,26 @@ class _CloudSpriteAnimationState extends State<CloudSpriteAnimation> {
     // a tile rebuilt for a revisited video must not show the progress its
     // previous animation happened to stop at
     cloudSpriteProgressNotifier(widget.uri).value = 0;
-    _spriteClock.attach(widget.speed);
-    _spriteClock.tick.addListener(_onClockTick);
+    if (widget.manual) {
+      _manualStep = cloudSpriteManualStep.value;
+      cloudSpriteManualStep.addListener(_onManualStep);
+    } else {
+      _spriteClock.attach(widget.speed);
+      _spriteClock.tick.addListener(_onClockTick);
+    }
     _load();
+  }
+
+  // One press of the prev/next button: this tile moves one frame relative to
+  // the frame it is showing, so sheets with different cell counts stay in step
+  // in the sense that each advances its own sequence once.
+  void _onManualStep() {
+    final delta = cloudSpriteManualStep.value - _manualStep;
+    _manualStep = cloudSpriteManualStep.value;
+    if (_count <= 0 || _usable <= 0 || delta == 0) return;
+    final next = (_frame.value + delta) % _usable;
+    _frame.value = next < 0 ? next + _usable : next;
+    _notifyProgress(_frame.value);
   }
 
   // A shared clock tick, at the animation's rate: a vsync ticker woke every
@@ -213,6 +243,18 @@ class _CloudSpriteAnimationState extends State<CloudSpriteAnimation> {
     super.didUpdateWidget(oldWidget);
     // only reload when the decoded size class changes: a pinch changes the
     // extent continuously, and reloading per frame flashed the placeholder
+    if (oldWidget.manual != widget.manual) {
+      if (widget.manual) {
+        _spriteClock.tick.removeListener(_onClockTick);
+        _spriteClock.detach();
+        _manualStep = cloudSpriteManualStep.value;
+        cloudSpriteManualStep.addListener(_onManualStep);
+      } else {
+        cloudSpriteManualStep.removeListener(_onManualStep);
+        _spriteClock.attach(widget.speed);
+        _spriteClock.tick.addListener(_onClockTick);
+      }
+    }
     if (oldWidget.uri != widget.uri || cloudSpriteCellBucket(oldWidget.cellDim) != cloudSpriteCellBucket(widget.cellDim)) {
       _releaseSheet();
       _loading = true;
@@ -223,7 +265,7 @@ class _CloudSpriteAnimationState extends State<CloudSpriteAnimation> {
         _computeRange();
       }
       if (oldWidget.speed != widget.speed) _spriteClock.setSpeed(widget.speed);
-      _syncToClock();
+      if (!widget.manual) _syncToClock();
     }
   }
 
@@ -249,7 +291,19 @@ class _CloudSpriteAnimationState extends State<CloudSpriteAnimation> {
       _computeRange();
       _loading = false;
     });
-    _syncToClock();
+    if (widget.manual) {
+      // the tile may have been built before this folder was stepped: it joins
+      // the frame the folder is on
+      final step = cloudSpriteManualStep.value;
+      _manualStep = step;
+      if (_usable > 0) {
+        final next = step % _usable;
+        _frame.value = next < 0 ? next + _usable : next;
+      }
+      _notifyProgress(_frame.value);
+    } else {
+      _syncToClock();
+    }
     // one cell's aspect ratio is the video's, as packed by the scraper: report
     // it so the mosaic lays the tile out at the real ratio instead of 16:9
     if (sheet.cols > 0 && sheet.rows > 0 && sheet.image.height > 0) {
@@ -277,8 +331,12 @@ class _CloudSpriteAnimationState extends State<CloudSpriteAnimation> {
   @override
   void dispose() {
     _loadToken++;
-    _spriteClock.tick.removeListener(_onClockTick);
-    _spriteClock.detach();
+    if (widget.manual) {
+      cloudSpriteManualStep.removeListener(_onManualStep);
+    } else {
+      _spriteClock.tick.removeListener(_onClockTick);
+      _spriteClock.detach();
+    }
     _releaseSheet();
     _frame.dispose();
     super.dispose();

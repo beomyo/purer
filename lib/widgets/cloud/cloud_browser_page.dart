@@ -295,6 +295,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
         SettingKeys.cloudSpriteAnimationSpeedKey,
         SettingKeys.cloudSpriteAnimationOrderKey,
         SettingKeys.cloudSpriteStartPercentKey,
+        SettingKeys.cloudSpriteManualKey,
         SettingKeys.cloudSpriteOnlyKey,
       ].contains(event.key)) {
         // No `isCurrent` guard: these options are changed from a modal sheet,
@@ -958,6 +959,8 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       _trail = [..._trail.take(_trailIndex + 1), url];
       _trailIndex = _trail.length - 1;
     }
+    // the manual sprite frame belongs to the folder being left
+    cloudSpriteManualStep.value = 0;
     // progress is recorded once the listing succeeds, never before the request
     setState(() {
       _currentUrl = url;
@@ -979,6 +982,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     _abandonThumbnailsSoon(leaving);
     _resetOverscroll();
     _trailIndex--;
+    cloudSpriteManualStep.value = 0;
     setState(() {
       _currentUrl = _trail[_trailIndex];
       _immersive = false;
@@ -3427,6 +3431,33 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
               ),
             ),
           ),
+          // manual sprite playback: step every sheet in the folder one frame
+          // back / forward. Only shown while the option is on and the folder
+          // has at least one video with a sprite sheet; hidden in selection
+          // mode like the delete action.
+          if (!_selectionMode && settings.cloudSpriteAnimationEnabled && settings.cloudSpriteManual && _spriteUris.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(right: 4),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: context.l10n.cloudSpritePrev,
+                    icon: const Icon(Icons.chevron_left, size: 22),
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+                    onPressed: () => cloudSpriteManualStep.value--,
+                  ),
+                  IconButton(
+                    tooltip: context.l10n.cloudSpriteNext,
+                    icon: const Icon(Icons.chevron_right, size: 22),
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+                    onPressed: () => cloudSpriteManualStep.value++,
+                  ),
+                ],
+              ),
+            ),
           // The delete action belongs to the folder named in the bar: it acts on
           // exactly that folder and everything below it. It sits here instead of
           // in the toolbar because the toolbar's action row is already full in
@@ -4388,7 +4419,7 @@ class _CloudTile extends StatelessWidget {
             durationText: _cloudVideoDurationText(entry, visible: showVideoDuration),
             showPlayIcon: showVideoPlayIcon,
             // with a sheet animation the badge's ring tracks its progress
-            spriteProgressUri: hasSprite && showVideoPlayIcon && context.select<Settings, bool>((s) => s.cloudSpriteAnimationEnabled) ? entry.uri : null,
+            spriteProgressUri: hasSprite && showVideoPlayIcon && context.select<Settings, bool>((s) => s.cloudSpriteAnimationEnabled && !s.cloudSpriteManual) ? entry.uri : null,
           ),
         ],
       );
@@ -4581,11 +4612,12 @@ class _VideoThumbnailState extends State<_VideoThumbnail> {
     if (preferSprite) {
       if (_hasAnimation == true) {
         return CloudSpriteAnimation(
-          key: ValueKey('sprite-$_uri@${settings.cloudSpriteAnimationOrder}@${settings.cloudSpriteAnimationSpeed}@${settings.cloudSpriteStartPercent}'),
+          key: ValueKey('sprite-$_uri@${settings.cloudSpriteAnimationOrder}@${settings.cloudSpriteAnimationSpeed}@${settings.cloudSpriteStartPercent}@${settings.cloudSpriteManual}'),
           uri: _uri,
           order: settings.cloudSpriteAnimationOrder,
           speed: settings.cloudSpriteAnimationSpeed,
           startPercent: settings.cloudSpriteStartPercent,
+          manual: settings.cloudSpriteManual,
           // decode the sheet for the cell size this tile is drawn at
           cellDim: (widget.extent * widget.devicePixelRatio).round().clamp(96, 1024),
           // a fixed tile keeps the video's real ratio; the mosaic tile already

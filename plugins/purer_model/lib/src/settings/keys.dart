@@ -229,6 +229,9 @@ class SettingKeys {
   static const cloudSpriteAnimationOrderKey = 'cloud_sprite_animation_order';
   static const cloudSpritePlaybackZoneKey = 'cloud_sprite_playback_zone';
   static const cloudSpriteStartPercentKey = 'cloud_sprite_start_percent';
+  // manual playback: the sheets hold still and the top-bar prev/next buttons
+  // step them frame by frame
+  static const cloudSpriteManualKey = 'cloud_sprite_manual';
   // only list videos that have a sprite sheet
   static const cloudSpriteOnlyKey = 'cloud_sprite_only';
   // per folder viewing progress (image totals and thumbnail hashes)
