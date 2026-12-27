@@ -17,6 +17,8 @@ import 'package:purer/services/media/cloud_mime.dart';
 import 'package:purer/services/media/cloud_stream_proxy.dart';
 import 'package:purer/theme/format.dart';
 import 'package:purer/theme/icons.dart';
+import 'package:purer/utils/platform_compat.dart';
+import 'package:purer/services/windows/windows_support.dart';
 import 'package:purer/widgets/cloud/cloud_transfer_dialog.dart';
 import 'package:purer/widgets/cloud/cloud_video_browser_sheet.dart';
 import 'package:purer/widgets/common/action_mixins/feedback.dart';
@@ -198,7 +200,7 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     // the player is disposed asynchronously, so a capture in flight can finish
     unawaited(_disposeController());
     // restore the default (unspecified) orientation
-    SystemChrome.setPreferredOrientations(const []);
+    unawaited(setPreferredOrientationsSafely(const []));
     super.dispose();
   }
 
@@ -256,7 +258,7 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
 
   void _toggleOrientation() {
     setState(() => _landscape = !_landscape);
-    SystemChrome.setPreferredOrientations(
+    setPreferredOrientationsSafely(
       _landscape ? const [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight] : const [DeviceOrientation.portraitUp],
     );
     _scheduleHideControls();
@@ -652,7 +654,7 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
         if (!mounted) return;
         final ok = await runCloudTransfer(
           context,
-          title: context.l10n.cloudShare,
+          title: isDesktopPlatform ? context.l10n.cloudRevealInFolder : context.l10n.cloudShare,
           run: (transferId, onProgress) => shareService.shareRemoteFile(
             url: source.url,
             headers: source.headers,
@@ -1175,19 +1177,25 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
                     color: Colors.white,
                     onPressed: _showVideoBrowser,
                   ),
-                  IconButton(
-                    tooltip: _landscape ? context.l10n.webdavOrientationPortrait : context.l10n.webdavOrientationLandscape,
-                    icon: Icon(_landscape ? Icons.stay_current_portrait : Icons.stay_current_landscape),
-                    color: Colors.white,
-                    onPressed: _toggleOrientation,
-                  ),
+                  // the rotate button only exists on a phone/tablet; a desktop
+                  // window is resized freely instead
+                  if (!isDesktopPlatform)
+                    IconButton(
+                      tooltip: _landscape ? context.l10n.webdavOrientationPortrait : context.l10n.webdavOrientationLandscape,
+                      icon: Icon(_landscape ? Icons.stay_current_portrait : Icons.stay_current_landscape),
+                      color: Colors.white,
+                      onPressed: _toggleOrientation,
+                    ),
                   PopupMenuButton<_VideoMenuAction>(
                     tooltip: context.l10n.cloudMoreActions,
                     icon: const Icon(Icons.more_vert, color: Colors.white),
                     onSelected: (action) => unawaited(_onMenuAction(action)),
                     itemBuilder: (context) => [
                       PopupMenuItem(value: _VideoMenuAction.save, child: Text(context.l10n.cloudSaveToPhone)),
-                      PopupMenuItem(value: _VideoMenuAction.share, child: Text(context.l10n.cloudShare)),
+                      PopupMenuItem(
+                        value: _VideoMenuAction.share,
+                        child: Text(isDesktopPlatform ? context.l10n.cloudRevealInFolder : context.l10n.cloudShare),
+                      ),
                       PopupMenuItem(value: _VideoMenuAction.copyLink, child: Text(context.l10n.cloudCopyLink)),
                     ],
                   ),

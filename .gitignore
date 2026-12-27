@@ -50,6 +50,14 @@ app.*.map.json
 /android/app/profile
 /android/app/release
 
+# Windows build output
+/windows/flutter/ephemeral/
+/windows/runner/Release/
+/windows/runner/Debug/
+/windows/runner/Profile/
+# remembered normal-window rectangle next to the built exe
+/windows/runner/**/window_bounds.txt
+
 # screenshot generation
 /test_driver/assets/screenshots/*
 /screenshots/

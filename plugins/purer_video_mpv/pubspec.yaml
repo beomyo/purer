@@ -20,6 +20,11 @@ dependencies:
   material_ui:
   media_kit:
   media_kit_libs_android_video:
+  media_kit_libs_windows_video:
+    git:
+      url: https://github.com/deckerst/media-kit.git
+      path: libs/windows/media_kit_libs_windows_video
+      ref: video_controller_disposal
   media_kit_video:
   path:
 

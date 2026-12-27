@@ -1,11 +1,14 @@
+import 'dart:io' show Platform;
+
 import 'package:purer/services/common/services.dart';
+import 'package:purer/services/windows/windows_support.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 final Device device = Device._private();
 
 class Device {
-  late final String _packageName, _packageVersion, _userAgent, _model, _androidVersion;
+  late final String _packageName, _packageVersion, _userAgent, _model, _osVersion;
   int _sdkInt = 0;
   late final bool _canAuthenticateUser, _canPinShortcut, _showPinShortcutFeedback;
   late final bool _canRenderSubdivisionFlagEmojis, _canRequestMediaManagementPermission, _canRequestNotificationPermission;
@@ -21,7 +24,12 @@ class Device {
   // what a log needs to identify the device a problem was reported on
   String get model => _model;
 
-  String get androidVersion => _androidVersion;
+  String get osName => isWindowsPlatform ? 'Windows' : 'Android';
+
+  String get androidVersion => _osVersion;
+
+  // kept for log lines that used to print "Android <ver> (SDK <n>)"
+  String get osVersion => _osVersion;
 
   int get sdkInt => _sdkInt;
 
@@ -52,10 +60,9 @@ class Device {
   new _private();
 
   Future<void> init() async {
-    // the three platform queries below do not depend on each other: start them
-    // together so the app does not wait for three round trips in a row
+    // the platform queries below do not depend on each other: start them
+    // together so the app does not wait for several round trips in a row
     final packageInfoFuture = PackageInfo.fromPlatform();
-    final androidInfoFuture = DeviceInfoPlugin().androidInfo;
     final capabilitiesFuture = deviceService.getCapabilities();
 
     final packageInfo = await packageInfoFuture;
@@ -63,12 +70,11 @@ class Device {
     _packageVersion = packageInfo.version;
     _userAgent = '$_packageName/$_packageVersion';
 
-    final androidInfo = await androidInfoFuture;
-    _model = '${androidInfo.manufacturer} ${androidInfo.model}'.trim();
-    _androidVersion = androidInfo.version.release;
-    _sdkInt = androidInfo.version.sdkInt;
-    _isPhysicalDevice = androidInfo.isPhysicalDevice;
-    _isTelevision = androidInfo.systemFeatures.contains('android.software.leanback');
+    if (isWindowsPlatform) {
+      await _initWindows();
+    } else {
+      await _initAndroid();
+    }
 
     // the cloud app has no locked vault, so biometric authentication is never used
     _canAuthenticateUser = false;
@@ -83,5 +89,30 @@ class Device {
     _showPinShortcutFeedback = capabilities['showPinShortcutFeedback'] as bool? ?? false;
     _supportEdgeToEdgeUIMode = capabilities['supportEdgeToEdgeUIMode'] as bool? ?? false;
     _supportPictureInPicture = capabilities['supportPictureInPicture'] as bool? ?? false;
+  }
+
+  Future<void> _initAndroid() async {
+    final androidInfo = await DeviceInfoPlugin().androidInfo;
+    _model = '${androidInfo.manufacturer} ${androidInfo.model}'.trim();
+    _osVersion = androidInfo.version.release;
+    _sdkInt = androidInfo.version.sdkInt;
+    _isPhysicalDevice = androidInfo.isPhysicalDevice;
+    _isTelevision = androidInfo.systemFeatures.contains('android.software.leanback');
+  }
+
+  Future<void> _initWindows() async {
+    try {
+      final info = await DeviceInfoPlugin().windowsInfo;
+      _model = info.productName.isNotEmpty ? info.productName : info.computerName;
+      _osVersion = info.displayVersion.isNotEmpty ? info.displayVersion : '${info.majorVersion}.${info.minorVersion}.${info.buildNumber}';
+      _sdkInt = info.buildNumber;
+    } catch (_) {
+      _model = Platform.localHostname;
+      _osVersion = Platform.operatingSystemVersion;
+      _sdkInt = 0;
+    }
+    _isPhysicalDevice = true;
+    // the cloud app has no TV layout on desktop either
+    _isTelevision = false;
   }
 }

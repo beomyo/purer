@@ -24,8 +24,11 @@ import 'package:purer/theme/format.dart';
 import 'package:purer/theme/icons.dart';
 import 'package:purer/utils/cloud_url.dart';
 import 'package:purer/utils/file_utils.dart';
+import 'package:purer/utils/platform_compat.dart';
+import 'package:purer/services/windows/windows_support.dart';
 import 'package:purer/widgets/common/action_mixins/feedback.dart';
 import 'package:purer/widgets/common/basic/draggable_scrollbar/scrollbar.dart';
+import 'package:purer/widgets/common/horizontal_mouse_wheel.dart';
 import 'package:purer/widgets/common/basic/scaffold.dart';
 import 'package:purer/widgets/common/basic/text/scrolling_text.dart';
 import 'package:purer/widgets/common/behaviour/eager_scale_gesture_recognizer.dart';
@@ -42,6 +45,7 @@ import 'package:purer/widgets/cloud/loupe_magnifier.dart';
 import 'package:purer/widgets/dialogs/destructive_confirm.dart';
 import 'package:purer_model/purer_model.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -400,7 +404,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     _magnifierTimer?.cancel();
     _magnifierTimer = Timer(Duration(milliseconds: settings.cloudMosaicMagnifierDelay), () {
       if (!mounted) return;
-      HapticFeedback.selectionClick();
+      hapticSelectionClick();
       if (_scrollController.hasClients) {
         _magnifierHold?.cancel();
         _magnifierHold = _scrollController.position.hold(() {});
@@ -1246,7 +1250,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       _resetOverscroll();
       // the switch is handled: the rest of this drag must not trigger it again
       _overscrollLocked = true;
-      HapticFeedback.mediumImpact();
+      hapticMediumImpact();
       _navigateTo(next.url, lateral: true);
     }
   }
@@ -2837,6 +2841,23 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     if (mounted) setState(() {});
   }
 
+  // Desktop convenience: Ctrl + mouse wheel changes the column count, matching
+  // the two-finger pinch the phone uses. Plain wheel keeps scrolling.
+  void _onPointerSignal(PointerSignalEvent event) {
+    if (!isDesktopPlatform) return;
+    if (event is! PointerScrollEvent) return;
+    if (!HardwareKeyboard.instance.isControlPressed) return;
+    final dy = event.scrollDelta.dy;
+    if (dy == 0) return;
+    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+      final current = settings.cloudColumns;
+      final next = (current + (dy > 0 ? 0.25 : -0.25)).clamp(CloudSettings.minCloudColumns, CloudSettings.maxCloudColumns);
+      if ((next - current).abs() < 0.001) return;
+      settings.cloudColumns = next;
+      if (mounted) setState(() {});
+    });
+  }
+
   static String _mimeForResource(CloudResource resource) => cloudMimeForResource(resource);
 
   // Loading libmpv takes long enough to be felt between the tap and the first
@@ -2914,6 +2935,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     Widget content = PurerScaffold(
       body: Listener(
         behavior: HitTestBehavior.translucent,
+        onPointerSignal: _onPointerSignal,
         onPointerDown: _onMosaicPointerDown,
         onPointerMove: _onMosaicPointerMove,
         onPointerUp: _onMosaicPointerUp,
@@ -3095,25 +3117,28 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
                 // action is the way to reload this folder
                 child: Scrollbar(
                   controller: _scrollController,
-                  child: CustomScrollView(
-                    key: ValueKey<int>(_scrollGeneration),
+                  child: HorizontalMouseWheel(
                     controller: _scrollController,
-                    scrollDirection: Axis.horizontal,
-                    physics: _magnifying ? const NeverScrollableScrollPhysics() : _LockedScrollPhysics(isLocked: () => _magnifying),
-                    scrollCacheExtent: const ScrollCacheExtent.viewport(.5),
-                    slivers: [
-                      ..._buildHorizontalMosaicSlivers(
-                        context,
-                        sortedVisible,
-                        columns,
-                        showNames,
-                        showSizes,
-                        showDimensions,
-                        height: math.max(constraints.maxHeight, 120),
-                      ),
-                      // landscape notches/rounded corners sit on the sides
-                      SliverPadding(padding: EdgeInsets.only(right: MediaQuery.paddingOf(context).right)),
-                    ],
+                    child: CustomScrollView(
+                      key: ValueKey<int>(_scrollGeneration),
+                      controller: _scrollController,
+                      scrollDirection: Axis.horizontal,
+                      physics: _magnifying ? const NeverScrollableScrollPhysics() : _LockedScrollPhysics(isLocked: () => _magnifying),
+                      scrollCacheExtent: const ScrollCacheExtent.viewport(.5),
+                      slivers: [
+                        ..._buildHorizontalMosaicSlivers(
+                          context,
+                          sortedVisible,
+                          columns,
+                          showNames,
+                          showSizes,
+                          showDimensions,
+                          height: math.max(constraints.maxHeight, 120),
+                        ),
+                        // landscape notches/rounded corners sit on the sides
+                        SliverPadding(padding: EdgeInsets.only(right: MediaQuery.paddingOf(context).right)),
+                      ],
+                    ),
                   ),
                 ),
               ),

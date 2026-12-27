@@ -4,10 +4,10 @@
 
 <h1 align="center">Purer</h1>
 
-<p align="center">只保留云服务浏览的 Android 相册应用</p>
+<p align="center">只保留云服务浏览的相册应用（Android / Windows）</p>
 
-Purer 是一款用于浏览 **WebDAV / 115 / UC** 网络相册的独立 Android 应用。应用启动后
-直接进入云服务列表，不扫描本地媒体库。
+Purer 是一款用于浏览 **WebDAV / 115 / UC** 网络相册的独立应用（Android 与 Windows
+共用同一套代码）。应用启动后直接进入云服务列表，不扫描本地媒体库。
 
 ## 功能
 
@@ -73,6 +73,22 @@ flutter pub get
 JAR 放到 `build/media_kit_libs_android_video/v1.1.7/` 再重新构建（`flutter clean`
 会删除该目录）。
 
+## Windows 桌面版
+
+本目录同时提供 Windows 桌面版，与 Android 共用同一套 Dart 业务与 UI 代码，只替换平台
+桥接层。技术架构、组件映射与体积/内存预算见 [`docs/Windows移植说明.md`](docs/Windows移植说明.md)；
+双端开发约定（目录分工、平台判断、兼容层、构建与验证）见 [`docs/双端开发约定.md`](docs/双端开发约定.md)。
+
+两端环境不同，**各自在对应的系统里构建**：**APK 在 WSL（Linux）**里 `./build_release.sh`；
+**Windows exe 在 Windows 本机**用 Windows 版 Flutter（3.47.6）+ Visual Studio 2022 的
+“使用 C++ 的桌面开发”+ Windows SDK + 7-Zip，构建：
+
+```bat
+build_release_windows.bat
+```
+
+产物在 `build\windows\x64\runner\Release\`。首次构建时 CMake 会自动下载 libmpv 与 ANGLE。
+
 ## 项目结构
 
 ```text
@@ -85,7 +101,9 @@ lib/
   l10n/app_zh.arb                 界面文案（仅简体中文）
 plugins/                          Purer 的内部 Dart 包（模型、视频、工具）
 scraper/                          桌面端与浏览器端缩略图刮削辅助脚本
-android/app/src/main/kotlin/      平台通道：解码/缩略图、文件选择、窗口
+android/app/src/main/kotlin/      Android 平台通道：解码/缩略图、文件选择、窗口
+lib/services/windows/             Windows 平台层（纯 Dart + Win32 FFI + runner 窗口通道）
+windows/runner/                   Windows 原生外壳（无边框全屏、窗口位置持久化）
 ```
 
 ## 说明

@@ -5,6 +5,9 @@ import 'package:purer/services/report_service.dart';
 import 'package:purer/services/share_service.dart';
 import 'package:purer/services/storage_service.dart';
 import 'package:purer/services/window_service.dart';
+import 'package:purer/services/windows/windows_media_fetch_service.dart';
+import 'package:purer/services/windows/windows_services.dart';
+import 'package:purer/services/windows/windows_support.dart';
 import 'package:purer_video/purer_video.dart';
 import 'package:purer_video_mpv/purer_video_mpv.dart';
 import 'package:get_it/get_it.dart';
@@ -28,14 +31,29 @@ final WindowService windowService = getIt<WindowService>();
 // relies on: media decoding/thumbnails, file pickers for progress export, the
 // window helpers used while playing a video, and error reporting. Local media
 // library, metadata, wallpaper, search and app-management services are gone.
+//
+// Android keeps its Kotlin method-channel implementations; Windows uses pure
+// Dart implementations from `lib/services/windows/` (path_provider, file_selector,
+// Win32 FFI and the runner's small window channel). The registration is chosen
+// at startup by the platform.
 void initPlatformServices() {
   getIt.registerLazySingleton<p.Context>(p.Context.new);
   getIt.registerLazySingleton<PurerVideoControllerFactory>(MpvVideoControllerFactory.new);
   getIt.registerLazySingleton<PurerVideoMetadataFetcher>(MpvVideoMetadataFetcher.new);
 
+  getIt.registerLazySingleton<ReportService>(DebugReportService.new);
+
+  if (isWindowsPlatform) {
+    getIt.registerLazySingleton<DeviceService>(WindowsDeviceService.new);
+    getIt.registerLazySingleton<MediaFetchService>(() => CloudAwareMediaFetchService(WindowsMediaFetchService()));
+    getIt.registerLazySingleton<ShareService>(WindowsShareService.new);
+    getIt.registerLazySingleton<StorageService>(WindowsStorageService.new);
+    getIt.registerLazySingleton<WindowService>(WindowsWindowService.new);
+    return;
+  }
+
   getIt.registerLazySingleton<DeviceService>(PlatformDeviceService.new);
   getIt.registerLazySingleton<MediaFetchService>(() => CloudAwareMediaFetchService(PlatformMediaFetchService()));
-  getIt.registerLazySingleton<ReportService>(DebugReportService.new);
   getIt.registerLazySingleton<ShareService>(PlatformShareService.new);
   getIt.registerLazySingleton<StorageService>(PlatformStorageService.new);
   getIt.registerLazySingleton<WindowService>(PlatformWindowService.new);

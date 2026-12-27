@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:collection';
-import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -27,6 +26,7 @@ import 'package:purer/services/media/cloud_media_cache.dart';
 import 'package:purer/services/media/cloud_traffic.dart';
 import 'package:purer/services/media/media_fetch_service.dart';
 import 'package:purer/utils/cloud_url.dart';
+import 'package:purer/utils/memory_info.dart';
 import 'package:purer_model/purer_model.dart';
 import 'package:purer_report/purer_report.dart';
 import 'package:collection/collection.dart';
@@ -952,15 +952,10 @@ int get _unlimitedDecodeBudgetBytes => _unlimitedDecodeBudgetCache ??= _resolveU
 
 int _resolveUnlimitedDecodeBudget() {
   const fallback = 1 << 30;
-  try {
-    final text = File('/proc/meminfo').readAsStringSync();
-    final match = RegExp(r'^MemTotal:\s+(\d+)\s+kB', multiLine: true).firstMatch(text);
-    final totalBytes = (match == null ? 0 : int.parse(match.group(1)!)) * 1024;
-    if (totalBytes <= 0) return fallback;
-    return (totalBytes ~/ 4).clamp(512 << 20, 4 << 30);
-  } catch (_) {
-    return fallback;
-  }
+  final totalMb = totalMemoryMb();
+  final totalBytes = totalMb * 1024 * 1024;
+  if (totalBytes <= 0) return fallback;
+  return (totalBytes ~/ 4).clamp(512 << 20, 4 << 30);
 }
 
 // Applies the user's decoded bitmap budget to Flutter's global image cache.

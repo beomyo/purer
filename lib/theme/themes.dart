@@ -1,5 +1,6 @@
 import 'package:purer/theme/styles.dart';
 import 'package:purer/theme/system_ui.dart';
+import 'package:purer/services/windows/windows_support.dart';
 import 'package:purer/widgets/settings/language/locales.dart';
 import 'package:purer_utils/purer_utils.dart';
 import 'package:flutter/services.dart';
@@ -45,7 +46,11 @@ class Themes {
     return Color.alphaBlend(colors.surfaceTint, colors.onSurface).withValues(alpha: .5);
   }
 
-  static final _typography = Typography.material2021(platform: TargetPlatform.android);
+  // The desktop build keeps the same Material 3 typography; the platform
+  // argument only affects a few density/label defaults, so Windows uses its own.
+  static final _typography = Typography.material2021(
+    platform: isDesktopPlatform ? (isWindowsPlatform ? TargetPlatform.windows : TargetPlatform.linux) : TargetPlatform.android,
+  );
 
   static ThemeData _baseTheme(ColorScheme colors, bool deviceInitialized) {
     return ThemeData(

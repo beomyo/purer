@@ -13,6 +13,7 @@ import 'package:purer/services/log/purer_log.dart';
 import 'package:purer/theme/system_ui.dart';
 import 'package:purer/theme/themes.dart';
 import 'package:purer/widgets/cloud/cloud_server_list_page.dart';
+import 'package:purer/widgets/common/desktop_shortcuts.dart';
 import 'package:purer/widgets/common/providers/durations_provider.dart';
 import 'package:purer/widgets/common/providers/media_query_data_provider.dart';
 import 'package:purer/widgets/settings/language/locales.dart';
@@ -207,7 +208,11 @@ class _CloudAppState extends State<CloudApp> with WidgetsBindingObserver {
                     ],
                     supportedLocales: supportedLocales,
                     scrollBehavior: const CloudScrollBehavior(),
-                    builder: (context, child) => MediaQueryDataProvider(child: child!),
+                    // Esc/Backspace go back and F11 toggles the borderless full
+                    // screen on desktop (no system back button there)
+                    builder: (context, child) => DesktopShortcuts(
+                      child: MediaQueryDataProvider(child: child!),
+                    ),
                   );
                 },
               );

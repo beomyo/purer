@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:purer/services/common/services.dart';
+import 'package:purer/services/windows/windows_support.dart';
 import 'package:purer/theme/system_ui.dart';
 import 'package:purer/widgets/cloud_app.dart';
 import 'package:flutter/foundation.dart';
@@ -21,7 +22,12 @@ void main() {
   }
   initPlatformServices();
   // hide the status bar from the very first frame; the stored preference is
-  // applied again once the settings are loaded (see `CloudApp`)
-  unawaited(applyAppSystemUiMode(fullScreen: true));
+  // applied again once the settings are loaded (see `CloudApp`).
+  // On desktop the app opens as a normal window and the stored preference (a
+  // borderless full screen) is applied once loaded, so the window does not
+  // flash fullscreen at launch.
+  if (!isDesktopPlatform) {
+    unawaited(applyAppSystemUiMode(fullScreen: true));
+  }
   runApp(const CloudApp());
 }

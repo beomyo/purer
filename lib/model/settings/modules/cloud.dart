@@ -1,9 +1,10 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:purer/model/source/cloud/cloud_server.dart';
 import 'package:purer/services/media/cloud_progress_store.dart';
+import 'package:purer/services/windows/windows_support.dart';
+import 'package:purer/utils/memory_info.dart';
 import 'package:purer_model/purer_model.dart';
 
 // per folder viewing progress. A folder holding mostly images tracks how many
@@ -1360,27 +1361,28 @@ mixin CloudSettings on SettingsAccess {
   // The default until the user picks a budget follows the device: an eighth of
   // its RAM, between 256 MB and 2 GB. A fixed 512 MB is a lot for a 2-3 GB
   // phone that also has the video player's native buffers alive next to it.
+  //
+  // On desktop (Windows) the budget is capped at 512 MB instead: a desktop has
+  // far more RAM, but the goal here is a low, predictable footprint, not the
+  // most pictures cached, and the user can still raise it deliberately.
   static int? _adaptiveDecodeMemoryLimitMbCache;
 
   static int get _adaptiveDecodeMemoryLimitMb {
     final cached = _adaptiveDecodeMemoryLimitMbCache;
     if (cached != null) return cached;
-    var totalMb = 0;
-    try {
-      final match = RegExp(r'^MemTotal:\s+(\d+)\s+kB', multiLine: true).firstMatch(File('/proc/meminfo').readAsStringSync());
-      if (match != null) totalMb = int.parse(match.group(1)!) ~/ 1024;
-    } catch (_) {
-      // /proc is not readable: fall back to the historical value
-    }
+    final totalMb = totalMemoryMb();
     if (totalMb <= 0) return _adaptiveDecodeMemoryLimitMbCache = defaultCloudDecodeMemoryLimitMb;
     final eighth = totalMb ~/ 8;
-    final value = eighth >= 2048
+    var value = eighth >= 2048
         ? 2048
         : eighth >= 1024
         ? 1024
         : eighth >= 512
         ? 512
         : 256;
+    if (isDesktopPlatform && value > defaultCloudDecodeMemoryLimitMb) {
+      value = defaultCloudDecodeMemoryLimitMb;
+    }
     return _adaptiveDecodeMemoryLimitMbCache = value;
   }
 

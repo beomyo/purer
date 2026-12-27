@@ -3,6 +3,7 @@ import 'dart:ui' as ui;
 
 import 'package:purer/locale/purer_locale.dart';
 import 'package:purer/model/settings/enums/accessibility_animations.dart';
+import 'package:purer/services/windows/windows_support.dart';
 import 'package:purer/model/settings/modules/cloud.dart';
 import 'package:purer/model/settings/store_shared_pref.dart';
 import 'package:purer_model/purer_model.dart';
@@ -63,7 +64,10 @@ class Settings with ChangeNotifier, SettingsAccess, CloudSettings, VideoSettings
 
   // full screen: the Android status bar is hidden and the pages start at the
   // top edge. On by default, but the setting lets the bar be restored.
-  bool get hideSystemStatusBar => getBool(SettingKeys.hideSystemStatusBarKey) ?? true;
+  //
+  // On desktop (Windows) this is instead the window's borderless full screen,
+  // so it defaults to off: a desktop app should open as a normal window.
+  bool get hideSystemStatusBar => getBool(SettingKeys.hideSystemStatusBarKey) ?? !isDesktopPlatform;
 
   set hideSystemStatusBar(bool newValue) => set(SettingKeys.hideSystemStatusBarKey, newValue);
 

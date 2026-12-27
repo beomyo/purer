@@ -1,5 +1,6 @@
 import 'package:purer/model/device.dart';
 import 'package:purer/services/common/services.dart';
+import 'package:purer/utils/platform_compat.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -7,8 +8,12 @@ import 'package:material_ui/material_ui.dart';
 // bar is hidden through the window service: with target SDK 36, Android
 // ignores the legacy fullscreen flags that `SystemUiMode.manual` relies on.
 // The bottom navigation bar is kept, so back/home gestures stay clear.
+//
+// On Windows the same call toggles the window's borderless fullscreen instead
+// (see the platform window service); the edge-to-edge system UI mode is skipped
+// because the desktop engine does not implement it.
 Future<void> applyAppSystemUiMode({required bool fullScreen}) async {
-  await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  await setEnabledSystemUIModeSafely(SystemUiMode.edgeToEdge);
   await windowService.setStatusBarHidden(fullScreen);
 }
 

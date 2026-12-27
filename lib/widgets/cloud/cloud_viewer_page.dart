@@ -13,6 +13,8 @@ import 'package:purer/services/common/services.dart';
 import 'package:purer/services/media/cloud_client.dart';
 import 'package:purer/services/media/cloud_fetch_service.dart';
 import 'package:purer/theme/icons.dart';
+import 'package:purer/utils/platform_compat.dart';
+import 'package:purer/services/windows/windows_support.dart';
 import 'package:purer/widgets/common/action_mixins/feedback.dart';
 import 'package:purer/widgets/common/basic/scaffold.dart';
 import 'package:purer/widgets/common/extensions/build_context.dart';
@@ -388,7 +390,7 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
     _magnifierTimer?.cancel();
     _magnifierTimer = Timer(Duration(milliseconds: settings.cloudViewerMagnifierDelay), () {
       if (!mounted) return;
-      HapticFeedback.selectionClick();
+      hapticSelectionClick();
       _blockPaging.value = true;
       _magnifierPosition.value = event.localPosition;
       // the release must not also toggle the controls
@@ -659,7 +661,7 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
     if (_overscroll >= threshold) {
       _resetOverscroll();
       _overscrollLocked = true;
-      HapticFeedback.mediumImpact();
+      hapticMediumImpact();
       _loadNextAlbum(next);
     }
   }
@@ -814,7 +816,7 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
     // chooser opens, and can cancel a slow download
     final ok = await runCloudTransfer(
       context,
-      title: context.l10n.cloudShare,
+      title: isDesktopPlatform ? context.l10n.cloudRevealInFolder : context.l10n.cloudShare,
       run: (transferId, onProgress) => shareService.shareRemoteFile(
         url: source.url,
         headers: source.headers,
@@ -1449,7 +1451,10 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
                           onSelected: (action) => unawaited(_onViewerAction(action)),
                           itemBuilder: (context) => [
                             PopupMenuItem(value: _ViewerAction.save, child: Text(context.l10n.cloudSaveToPhone)),
-                            PopupMenuItem(value: _ViewerAction.share, child: Text(context.l10n.cloudShare)),
+                            PopupMenuItem(
+                              value: _ViewerAction.share,
+                              child: Text(isDesktopPlatform ? context.l10n.cloudRevealInFolder : context.l10n.cloudShare),
+                            ),
                             PopupMenuItem(value: _ViewerAction.copyLink, child: Text(context.l10n.cloudCopyLink)),
                           ],
                         ),

@@ -375,6 +375,23 @@ class MpvVideoController(
         // frame instead of rendering a vendor surface into the video output.
         hwdec = 'mediacodec';
     }
+
+    // Windows / desktop: media_kit_video renders libmpv through an ANGLE (D3D11)
+    // shared texture, so `vo` stays at the desktop default (`libmpv`) and the
+    // Android `gpu` / surface properties do not apply. `auto-safe` maps to
+    // D3D11VA on Windows and safely falls back to software decoding.
+    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+      final desktopHwdec = switch (hardwareAcceleration) {
+        .disabled => 'no',
+        _ => 'auto-safe',
+      };
+      return VideoControllerConfiguration(
+        vo: 'libmpv',
+        hwdec: desktopHwdec,
+        enableHardwareAcceleration: hardwareAcceleration != .disabled,
+      );
+    }
+
     // as of `media_kit_video` v2.0.1, the following properties are set internally:
     // - 'gpu-context': 'android',
     // - 'hwdec-codecs': 'h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1',
