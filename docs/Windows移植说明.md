@@ -70,8 +70,13 @@ Dart 侧改动（集中在平台分支，不动业务逻辑）：
 | 全屏 | 隐藏状态栏 | runner 无边框全屏（设置/F11），记住窗口位置 |
 | 设备信息 | `androidInfo` + capabilities | `windowsInfo` + 常量能力表 |
 | 内存预算 | `/proc/meminfo` | `GlobalMemoryStatusEx`；桌面默认上限 512 MB |
-| 后退 | 系统返回键 | Esc（`DesktopShortcuts`） |
-| 缩略图列数 | 双指缩放 | Ctrl + 滚轮 |
+| 后退 / 前进 | 系统返回键 | Esc / Alt+← / 鼠标侧键（`DesktopShortcuts`）；Alt+→ 前进，Alt+↑ 上级 |
+| 缩略图列数 | 双指缩放 | Ctrl + 滚轮（或 Ctrl+加减号键） |
+| 浏览页光标 | 触摸点按 | 方向键移动光标、Enter 打开、Space 选择、F2 重命名、Del 删除、Ctrl+A 全选 |
+| 右键菜单 | 长按/更多 | 右键条目/图片/视频弹出操作菜单（带快捷键提示） |
+| 看图翻页/缩放 | 滑动手势/双指 | ←→/PageUp/PageDown/Home/End/滚轮翻页，Space 自动翻页，Ctrl+滚轮 或 +/-/0 缩放 |
+| 视频播放控制 | 点按/滑动 | Space/K 播放、←→ 快退快进、↑↓/滚轮 音量、M 静音、[ ] 倍速、F 全屏、O 播放列表 |
+| 快捷操作总览 | — | F1 或 ?（`showDesktopShortcutsHelp`） |
 
 ## 构建（Windows exe 在 Windows 本机构建；apk 在 WSL 构建）
 

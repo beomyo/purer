@@ -560,5 +560,27 @@
     }
   },
   "cloudLayoutAffectsAllImages": "图片",
-  "cloudLayoutAffectsAllVideos": "视频"
+  "cloudLayoutAffectsAllVideos": "视频",
+  "cloudDesktopOpen": "打开",
+  "cloudDesktopClose": "关闭",
+  "cloudDesktopZoomIn": "放大",
+  "cloudDesktopZoomOut": "缩小",
+  "cloudDesktopZoomFit": "适应屏幕",
+  "cloudDesktopExitImmersive": "退出沉浸视图",
+  "cloudDesktopVolumeUp": "音量 +",
+  "cloudDesktopVolumeDown": "音量 -",
+  "cloudDesktopSpeedUp": "加速",
+  "cloudDesktopSpeedDown": "减速",
+  "cloudDesktopPlayPause": "播放 / 暂停",
+  "cloudDesktopMute": "静音",
+  "cloudDesktopVideoList": "播放列表",
+  "cloudDesktopShortcutsTitle": "桌面端快捷操作",
+  "cloudDesktopHelpGlobalTitle": "通用",
+  "cloudDesktopHelpGlobal": "F11 全屏 / 窗口\nF1 或 ? 显示本帮助\nAlt+← / 鼠标侧键·后退 返回\nAlt+→ / 鼠标侧键·前进 前进\nAlt+↑ 上级文件夹\nEsc 关闭弹层 / 返回",
+  "cloudDesktopHelpBrowserTitle": "浏览",
+  "cloudDesktopHelpBrowser": "方向键 移动焦点\nEnter 打开\nSpace 选择 / 打开\nF2 重命名  Del 删除\nCtrl+滚轮 调整列数\n右键 操作菜单（打开、另存为、重命名、移动、删除、复制链接）\nF5 / Ctrl+R 刷新\nShift+滚轮 横向滚动",
+  "cloudDesktopHelpViewerTitle": "看图",
+  "cloudDesktopHelpViewer": "← → / PageUp PageDown / 滚轮 翻页\nHome End 第一张 / 最后一张\nSpace 自动翻页\nCtrl+滚轮 缩放\n双击 放大 / 还原\nI 沉浸模式\nS 另存为  C 复制链接",
+  "cloudDesktopHelpVideoTitle": "视频",
+  "cloudDesktopHelpVideo": "Space / K 播放 / 暂停\n← → 快退 / 快进（Shift 细调，Ctrl 跳 30 秒）\n↑ ↓ 或滚轮 音量  M 静音\n[ ] 减速 / 加速\nF 全屏  O 播放列表  Esc 退出"
 }

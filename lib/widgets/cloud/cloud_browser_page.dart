@@ -23,6 +23,7 @@ import 'package:purer/services/media/cloud_mime.dart';
 import 'package:purer/theme/format.dart';
 import 'package:purer/theme/icons.dart';
 import 'package:purer/utils/cloud_url.dart';
+import 'package:purer/utils/desktop_input.dart';
 import 'package:purer/utils/file_utils.dart';
 import 'package:purer/utils/platform_compat.dart';
 import 'package:purer/services/windows/windows_support.dart';
@@ -38,6 +39,8 @@ import 'package:purer/widgets/common/identity/scroll_thumb.dart';
 import 'package:purer/widgets/common/thumbnail/image.dart';
 import 'package:purer/widgets/cloud/cloud_folder_picker.dart';
 import 'package:purer/widgets/cloud/cloud_options_sheet.dart';
+import 'package:purer/widgets/cloud/cloud_transfer_dialog.dart';
+import 'package:purer/widgets/common/desktop_shortcuts.dart';
 import 'package:purer/widgets/cloud/cloud_video_page.dart';
 import 'package:purer/widgets/cloud/cloud_view_options.dart';
 import 'package:purer/widgets/cloud/cloud_viewer_page.dart';
@@ -279,6 +282,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     _trailIndex = _trail.length - 1;
     _scrollController.addListener(_onScroll);
     _autoScrollTicker = createTicker(_onMosaicAutoScrollTick);
+    _installDesktopKeys();
     _settingsSub = settings.updateStream.listen((event) {
       if (const [
         SettingKeys.cloudImageLayoutKey,
@@ -348,6 +352,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
 
   @override
   void dispose() {
+    _desktopScope?.detach();
     // the page is going away: stop downloading/generating the thumbnails of
     // this folder
     final leaving = _media.value.map((e) => e.uri).toList();
@@ -969,6 +974,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     setState(() {
       _currentUrl = url;
       _immersive = false;
+      _desktopFocusedUri = null;
     });
     _showFolder(url);
   }
@@ -990,6 +996,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     setState(() {
       _currentUrl = _trail[_trailIndex];
       _immersive = false;
+      _desktopFocusedUri = null;
     });
     _showFolder(_currentUrl);
   }
@@ -2249,6 +2256,347 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     purerLog.info(PurerLogCategory.cache, '共用缓存文件夹跟随移动 ${PurerLog.redactUrl(current)} -> ${PurerLog.redactUrl(moved)}');
   }
 
+  // Desktop context menu (right click) for one media entry: the same actions
+  // the selection bar offers, without having to enter the selection mode first.
+  Future<void> _showEntryContextMenu(PurerEntry entry, Offset globalPosition) async {
+    if (!isDesktopPlatform) return;
+    final l10n = context.l10n;
+    final image = entry.isImage;
+    final action = await showMenu<String>(
+      context: context,
+      position: desktopMenuPosition(context, globalPosition),
+      items: [
+        if (!_selectionMode) desktopMenuItem(value: 'open', leading: Icon(image ? Icons.image_outlined : Icons.play_circle_outline), label: l10n.cloudDesktopOpen, shortcut: 'Enter'),
+        desktopMenuItem(value: 'select', leading: const Icon(Icons.check_box_outlined), label: l10n.cloudBatchSelect),
+        const PopupMenuDivider(height: 8),
+        desktopMenuItem(value: 'save', leading: const Icon(Icons.download_outlined), label: l10n.cloudSaveToPhone),
+        desktopMenuItem(value: 'copy', leading: const Icon(Icons.link), label: l10n.cloudCopyLink),
+        desktopMenuItem(value: 'rename', leading: const Icon(Icons.drive_file_rename_outline), label: l10n.entryActionRename, shortcut: 'F2'),
+        desktopMenuItem(value: 'move', leading: const Icon(Icons.drive_file_move_outline), label: l10n.entryActionMove),
+        desktopMenuItem(value: 'delete', leading: const Icon(Icons.delete_outline), label: l10n.entryActionDelete, shortcut: 'Del'),
+      ],
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'open':
+        await _openEntry(_visibleMedia, entry);
+      case 'select':
+        _startSelectionMode(entry);
+      case 'save':
+        await _saveEntryToDevice(entry);
+      case 'copy':
+        await _copyEntryLink(entry);
+      case 'rename':
+        if (_selectionMode) _exitSelectionMode();
+        _startSelectionMode(entry);
+        await _renameSelectedEntry();
+      case 'move':
+        if (_selectionMode) _exitSelectionMode();
+        _startSelectionMode(entry);
+        await _moveSelectedEntries();
+      case 'delete':
+        if (_selectionMode) _exitSelectionMode();
+        _startSelectionMode(entry);
+        await _deleteSelectedEntries();
+    }
+  }
+
+  // Right click on a folder row: the folder actions that a long press shows on
+  // a touch screen.
+  Future<void> _showFolderContextMenu(CloudResource folder, Offset globalPosition) async {
+    if (!isDesktopPlatform) return;
+    final l10n = context.l10n;
+    final action = await showMenu<String>(
+      context: context,
+      position: desktopMenuPosition(context, globalPosition),
+      items: [
+        desktopMenuItem(value: 'open', leading: const Icon(AIcons.folder), label: l10n.cloudDesktopOpen, shortcut: 'Enter'),
+        desktopMenuItem(value: 'select', leading: const Icon(Icons.check_box_outlined), label: l10n.cloudBatchSelect),
+        const PopupMenuDivider(height: 8),
+        desktopMenuItem(value: 'move', leading: const Icon(Icons.drive_file_move_outline), label: l10n.entryActionMove),
+        desktopMenuItem(value: 'rename', leading: const Icon(Icons.drive_file_rename_outline), label: l10n.entryActionRename),
+        desktopMenuItem(value: 'delete', leading: const Icon(Icons.delete_outline), label: l10n.entryActionDelete),
+      ],
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'open':
+        _openFolder(folder);
+      case 'select':
+        _startSelectionMode();
+        _toggleSelectFolder(folder);
+      case 'move':
+        await _moveFolder(folder);
+      case 'rename':
+        await _renameFolder(folder);
+      case 'delete':
+        await _deleteFolder(folder);
+    }
+  }
+
+  Future<void> _saveEntryToDevice(PurerEntry entry) async {
+    final source = await cloudRegistry.playbackSource(entry.uri);
+    if (!mounted) return;
+    final result = await runCloudTransfer(
+      context,
+      title: context.l10n.cloudSaveToPhone,
+      run: (transferId, onProgress) => storageService.saveRemoteFile(
+        url: source.url,
+        headers: source.headers,
+        name: CloudMediaCache.nameFor(entry.uri),
+        mimeType: entry.mimeType,
+        transferId: transferId,
+        onProgress: onProgress,
+      ),
+      cancel: storageService.cancelSaveTransfer,
+    );
+    if (!mounted) return;
+    if (result == null) {
+      _showMessage(context.l10n.cloudTransferCancelled);
+      return;
+    }
+    _showMessage(result ? context.l10n.genericSuccessFeedback : context.l10n.genericFailureFeedback, type: result ? FeedbackType.info : FeedbackType.warn);
+  }
+
+  Future<void> _copyEntryLink(PurerEntry entry) async {
+    var text = entry.uri;
+    if (!text.startsWith('http://') && !text.startsWith('https://')) {
+      try {
+        text = (await cloudRegistry.playbackSource(entry.uri)).url;
+      } catch (_) {
+        // keep the storage URL when no link can be resolved
+      }
+    }
+    if (!mounted) return;
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    _showMessage(context.l10n.cloudLinkCopied);
+  }
+
+  // Desktop key handler for this page. Only the topmost current page receives
+  // keys (see DesktopKeyScope), so the viewer's own handler wins while it is
+  // open. Returns true when the key was consumed.
+  DesktopKeyScope? _desktopScope;
+
+  void _installDesktopKeys() {
+    if (!isDesktopPlatform) return;
+    final scope = DesktopKeyScope(
+      isCurrent: () => mounted && (_route?.isCurrent ?? true),
+      onKey: _onDesktopKey,
+    );
+    scope
+      ..onRefresh = () {
+        if (_state.value == _LoadState.loading) return true;
+        unawaited(_fetch(keepContent: true));
+        return true;
+      }
+      ..onBack = _desktopBack
+      ..onForward = _desktopForward
+      ..onParent = _desktopParent;
+    scope.attach();
+    _desktopScope = scope;
+  }
+
+  bool _desktopBack() {
+    // selection mode leaves first, then the folder trail, then the route
+    if (_selectionMode) {
+      _exitSelectionMode();
+      return true;
+    }
+    if (_trailIndex > 0) {
+      _goBack();
+      return true;
+    }
+    return false;
+  }
+
+  bool _desktopForward() {
+    if (_trailIndex >= _trail.length - 1) return false;
+    _navigateTo(_trail[_trailIndex + 1]);
+    return true;
+  }
+
+  bool _desktopParent() {
+    final parent = _parentOf(_currentUrl);
+    if (parent == null) return false;
+    _navigateTo(parent);
+    return true;
+  }
+
+  bool _onDesktopKey(KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) return false;
+    // a focused text field owns the keyboard; a focused button (after a click
+    // or Tab) must not swallow the folder's arrow/Enter keys
+    final focused = FocusManager.instance.primaryFocus;
+    final focusContext = focused?.context;
+    if (focusContext != null && focusContext.findAncestorWidgetOfExactType<EditableText>() != null) return false;
+    final keyboard = HardwareKeyboard.instance;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.keyA && keyboard.isControlPressed && !keyboard.isAltPressed) {
+      if (!_selectionMode) _startSelectionMode();
+      final visible = _visibleMedia;
+      final folders = _visibleFolders;
+      final all = (visible.isEmpty || visible.every(_selectedEntries.contains)) && (folders.isEmpty || folders.every(_selectedFolders.contains));
+      if (!all) _toggleSelectAll();
+      return true;
+    }
+    if (keyboard.isControlPressed || keyboard.isAltPressed) return false;
+    if (key == LogicalKeyboardKey.arrowUp || key == LogicalKeyboardKey.arrowDown || key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowRight) {
+      if (event is KeyRepeatEvent) return true;
+      _moveFocusByKey(key);
+      return true;
+    }
+    if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) {
+      _activateFocused();
+      return true;
+    }
+    if (key == LogicalKeyboardKey.space) {
+      // Space toggles the selection of the focused entry in selection mode;
+      // otherwise it does what Enter does
+      final focused = _focusedItem();
+      if (_selectionMode) {
+        if (focused?.entry != null) _toggleSelectEntry(focused!.entry!);
+        if (focused?.folder != null) _toggleSelectFolder(focused!.folder!);
+      } else {
+        _activateFocused();
+      }
+      return true;
+    }
+    if (key == LogicalKeyboardKey.delete) {
+      if (_selectionMode && _selectionCount > 0) {
+        unawaited(_deleteSelectedEntries());
+        return true;
+      }
+      final focused = _focusedItem();
+      if (focused?.entry != null) {
+        _startSelectionMode(focused!.entry);
+        unawaited(_deleteSelectedEntries());
+        return true;
+      }
+      return false;
+    }
+    if (key == LogicalKeyboardKey.f2) {
+      final focused = _focusedItem();
+      final entry = focused?.entry;
+      if (entry != null) {
+        if (!_selectionMode) _startSelectionMode(entry);
+        unawaited(_renameSelectedEntry());
+        return true;
+      }
+      final folder = focused?.folder;
+      if (folder != null) {
+        unawaited(_renameFolder(folder));
+        return true;
+      }
+      return false;
+    }
+    if (key == LogicalKeyboardKey.keyA && keyboard.isControlPressed) return false;
+    return false;
+  }
+
+  // ---- keyboard focus model for the folder contents ----
+  //
+  // The tiles are plain InkWell/list rows, so on a desktop the keyboard needs a
+  // cursor of its own: one item is "focused" (drawn with a ring / row colour),
+  // the arrow keys move it through the visible entries by on-screen geometry
+  // and Enter opens it. Kept by URL, so a rebuild does not lose it.
+
+  String? _desktopFocusedUri;
+  final Map<String, GlobalKey> _tileKeys = {};
+
+  GlobalKey _keyForUri(String uri) => _tileKeys.putIfAbsent(uri, GlobalKey.new);
+
+  // The entries the cursor walks, in reading order: the visible folders first
+  // (their rows come first), then the visible media.
+  List<_DesktopItem> _desktopItems() {
+    return <_DesktopItem>[
+      for (final folder in _visibleFolders) _DesktopItem(key: 'folder:${folder.url}', folder: folder),
+      for (final entry in _visibleMedia) _DesktopItem(key: 'entry:${entry.uri}', entry: entry),
+    ];
+  }
+
+  _DesktopItem? _focusedItem() {
+    final cursor = _desktopFocusedUri;
+    if (cursor == null) return null;
+    for (final item in _desktopItems()) {
+      if (item.key == cursor) return item;
+    }
+    return null;
+  }
+
+  void _setDesktopFocus(String key) {
+    if (_desktopFocusedUri == key) return;
+    setState(() => _desktopFocusedUri = key);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final context = _tileKeys[key]?.currentContext;
+      if (context != null) {
+        unawaited(Scrollable.ensureVisible(context, alignment: .5, duration: const Duration(milliseconds: 120)));
+      }
+    });
+  }
+
+  void _moveFocusByKey(LogicalKeyboardKey key) {
+    final items = _desktopItems();
+    if (items.isEmpty) return;
+    final index = items.indexWhere((item) => item.key == _desktopFocusedUri);
+    if (index < 0) {
+      _setDesktopFocus(items.first.key);
+      return;
+    }
+    var next = index;
+    switch (key) {
+      case LogicalKeyboardKey.arrowRight:
+        next = math.min(items.length - 1, index + 1);
+      case LogicalKeyboardKey.arrowLeft:
+        next = math.max(0, index - 1);
+      case LogicalKeyboardKey.arrowDown:
+        next = _moveVertical(items, index, 1);
+      case LogicalKeyboardKey.arrowUp:
+        next = _moveVertical(items, index, -1);
+    }
+    if (next != index) _setDesktopFocus(items[next].key);
+  }
+
+  // Moves by one visual row/column: compares the on-screen centers of the
+  // tiles, so the cursor walks the mosaic by geometry instead of by list order.
+  int _moveVertical(List<_DesktopItem> items, int index, int direction) {
+    final current = _tileKeys[items[index].key]?.currentContext?.findRenderObject() as RenderBox?;
+    if (current == null || !current.hasSize || !current.attached) return index;
+    final origin = current.localToGlobal(Offset.zero);
+    final center = origin + current.size.center(Offset.zero);
+    int? best;
+    var bestScore = double.infinity;
+    for (var i = 0; i < items.length; i++) {
+      if (i == index) continue;
+      final box = _tileKeys[items[i].key]?.currentContext?.findRenderObject() as RenderBox?;
+      if (box == null || !box.hasSize || !box.attached) continue;
+      final o = box.localToGlobal(Offset.zero);
+      final c = o + box.size.center(Offset.zero);
+      final dy = (c.dy - center.dy) * direction;
+      if (dy <= 1) continue; // must be in the requested direction
+      final dx = (c.dx - center.dx).abs();
+      // prefer the nearest row; within it the closest column
+      final score = dy * 4 + dx;
+      if (score < bestScore) {
+        bestScore = score;
+        best = i;
+      }
+    }
+    return best ?? index;
+  }
+
+  void _activateFocused() {
+    final focused = _focusedItem();
+    if (focused == null) return;
+    final entry = focused.entry;
+    if (entry != null) {
+      unawaited(_openEntry(_visibleMedia, entry));
+      return;
+    }
+    final folder = focused.folder;
+    if (folder != null) _openFolder(folder);
+  }
+
   // long press on a folder row: pick one of the folder operations
   Future<void> _showFolderActions(CloudResource folder) async {
     final action = await showModalBottomSheet<String>(
@@ -2851,7 +3199,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     if (dy == 0) return;
     GestureBinding.instance.pointerSignalResolver.register(event, (_) {
       final current = settings.cloudColumns;
-      final next = (current + (dy > 0 ? 0.25 : -0.25)).clamp(CloudSettings.minCloudColumns, CloudSettings.maxCloudColumns);
+      final next = adjustDesktopColumns(current, dy, min: CloudSettings.minCloudColumns, max: CloudSettings.maxCloudColumns);
       if ((next - current).abs() < 0.001) return;
       settings.cloudColumns = next;
       if (mounted) setState(() {});
@@ -3554,12 +3902,14 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
     final progress = settings.cloudFolderProgressText(folder.url);
     final selected = _selectedFolders.contains(folder);
     final tileExtent = _listTileExtent(context, twoLine: false);
+    final keyboardFocused = _desktopFocusedUri == 'folder:${folder.url}';
     final tile = ListTile(
       // the row has a fixed extent: tell the tile, so it lays out at exactly
       // that height instead of centring a shorter tile inside it
       minTileHeight: tileExtent,
       minLeadingWidth: 56,
       selected: _selectionMode && selected,
+      tileColor: keyboardFocused ? Theme.of(context).colorScheme.primaryContainer.withValues(alpha: .35) : null,
       leading: _selectionMode
           // a folder takes part in selection exactly like a picture; the row
           // itself toggles too, so the whole width is a target
@@ -3598,6 +3948,13 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       onTap: _selectionMode ? () => _toggleSelectFolder(folder) : () => _openFolder(folder),
       onLongPress: _selectionMode ? () => _toggleSelectFolder(folder) : () => _showFolderActions(folder),
     );
+    final interactive = isDesktopPlatform
+        ? GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onSecondaryTapDown: (details) => unawaited(_showFolderContextMenu(folder, details.globalPosition)),
+            child: tile,
+          )
+        : tile;
     // The hairline is part of the row's extent, not an extra child: the first
     // row keeps its half pixel empty, so every row starts and ends at the same
     // place whether or not it draws a divider.
@@ -3617,7 +3974,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
                   )
                 : null,
           ),
-          Expanded(child: tile),
+          Expanded(key: _keyForUri('folder:${folder.url}'), child: interactive),
         ],
       ),
     );
@@ -3910,76 +4267,84 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
         final dimensionText = (showDimensions && entry.width > 0 && entry.height > 0) ? '${entry.width} × ${entry.height}' : null;
         final durationText = _cloudVideoDurationText(entry, visible: showVideoDuration);
         final subtitleText = [?sizeText, ?dimensionText, ?durationText].join('  ·  ');
-        return ListTile(
-          key: ValueKey('${entry.uri}@${settings.cloudThumbnailQuality}@$_thumbnailGeneration'),
-          minTileHeight: rowExtent,
-          selected: isSelected,
-          leading: SizedBox(
-            width: 56,
-            height: 56,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                if (!showThumbnails) _MediaPlaceholder(entry: entry, icon: entry.isVideo ? Icons.video_file_outlined : Icons.image_outlined),
-                // a contained video leaves letterbox bars: keep them plain, a
-                // type placeholder behind would show through the bars
-                if (showThumbnails && entry.isVideo) const ColoredBox(color: Color(0xFF1E222A)),
-                if (showThumbnails && entry.isVideo)
-                  _VideoThumbnail(
-                    entry: entry,
-                    extent: 56,
-                    devicePixelRatio: dpr,
-                    isMosaic: false,
-                    showLoading: settings.cloudVideoThumbnails,
-                    hasSprite: _spriteUris.contains(entry.uri),
-                    onImageInfo: _onTileImageInfo,
-                    onAspect: (aspect) => _onTileAspect(entry.uri, aspect),
-                  )
-                else if (showThumbnails)
-                  ThumbnailImage(
-                    entry: entry,
-                    extent: 56,
-                    devicePixelRatio: dpr,
-                    fit: BoxFit.cover,
-                    showLoadingBackground: false,
-                    showLoadingIndicator: true,
-                    prioritizeOnVisible: true,
-                    onImageInfo: (info) => _onTileImageInfo(entry, info),
-                  ),
-                if (showThumbnails && entry.isVideo && settings.cloudVideoThumbnails) _VideoLoadingOverlay(entry.uri),
-                // selection keeps the picture visible, with the check on top
-                if (_selectionMode)
-                  Align(
-                    alignment: Alignment.topRight,
-                    child: Container(
-                      width: 22,
-                      height: 22,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: isSelected ? Theme.of(context).colorScheme.primary : const Color(0x99000000),
-                        border: Border.all(
-                          color: isSelected ? Theme.of(context).colorScheme.primary : Colors.white,
-                          width: 2,
+        return KeyedSubtree(
+          key: _keyForUri('entry:${entry.uri}'),
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onSecondaryTapDown: isDesktopPlatform ? (details) => unawaited(_showEntryContextMenu(entry, details.globalPosition)) : null,
+            child: ListTile(
+              key: ValueKey('${entry.uri}@${settings.cloudThumbnailQuality}@$_thumbnailGeneration'),
+              minTileHeight: rowExtent,
+              selected: isSelected,
+              tileColor: _desktopFocusedUri == 'entry:${entry.uri}' ? Theme.of(context).colorScheme.primaryContainer.withValues(alpha: .35) : null,
+              leading: SizedBox(
+                width: 56,
+                height: 56,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    if (!showThumbnails) _MediaPlaceholder(entry: entry, icon: entry.isVideo ? Icons.video_file_outlined : Icons.image_outlined),
+                    // a contained video leaves letterbox bars: keep them plain, a
+                    // type placeholder behind would show through the bars
+                    if (showThumbnails && entry.isVideo) const ColoredBox(color: Color(0xFF1E222A)),
+                    if (showThumbnails && entry.isVideo)
+                      _VideoThumbnail(
+                        entry: entry,
+                        extent: 56,
+                        devicePixelRatio: dpr,
+                        isMosaic: false,
+                        showLoading: settings.cloudVideoThumbnails,
+                        hasSprite: _spriteUris.contains(entry.uri),
+                        onImageInfo: _onTileImageInfo,
+                        onAspect: (aspect) => _onTileAspect(entry.uri, aspect),
+                      )
+                    else if (showThumbnails)
+                      ThumbnailImage(
+                        entry: entry,
+                        extent: 56,
+                        devicePixelRatio: dpr,
+                        fit: BoxFit.cover,
+                        showLoadingBackground: false,
+                        showLoadingIndicator: true,
+                        prioritizeOnVisible: true,
+                        onImageInfo: (info) => _onTileImageInfo(entry, info),
+                      ),
+                    if (showThumbnails && entry.isVideo && settings.cloudVideoThumbnails) _VideoLoadingOverlay(entry.uri),
+                    // selection keeps the picture visible, with the check on top
+                    if (_selectionMode)
+                      Align(
+                        alignment: Alignment.topRight,
+                        child: Container(
+                          width: 22,
+                          height: 22,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: isSelected ? Theme.of(context).colorScheme.primary : const Color(0x99000000),
+                            border: Border.all(
+                              color: isSelected ? Theme.of(context).colorScheme.primary : Colors.white,
+                              width: 2,
+                            ),
+                          ),
+                          child: isSelected ? const Icon(Icons.check, size: 14, color: Colors.white) : null,
                         ),
                       ),
-                      child: isSelected ? const Icon(Icons.check, size: 14, color: Colors.white) : null,
-                    ),
-                  ),
-              ],
+                  ],
+                ),
+              ),
+              // one line each: a wrapping title would grow the row beyond its
+              // fixed extent and overflow into the next one
+              title: Text(
+                entry.sourceTitle ?? entry.bestTitle ?? '',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: watched ? TextStyle(color: Theme.of(context).disabledColor) : null,
+              ),
+              subtitle: subtitleText.isEmpty ? null : Text(subtitleText, maxLines: 1, overflow: TextOverflow.ellipsis),
+              trailing: entry.isVideo && showVideoPlayIcon ? const Icon(Icons.play_circle_outline, size: 20) : null,
+              onTap: () => _openEntry(entries, entry),
+              onLongPress: () => _onEntryLongPress(entry),
             ),
           ),
-          // one line each: a wrapping title would grow the row beyond its
-          // fixed extent and overflow into the next one
-          title: Text(
-            entry.sourceTitle ?? entry.bestTitle ?? '',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: watched ? TextStyle(color: Theme.of(context).disabledColor) : null,
-          ),
-          subtitle: subtitleText.isEmpty ? null : Text(subtitleText, maxLines: 1, overflow: TextOverflow.ellipsis),
-          trailing: entry.isVideo && showVideoPlayIcon ? const Icon(Icons.play_circle_outline, size: 20) : null,
-          onTap: () => _openEntry(entries, entry),
-          onLongPress: () => _onEntryLongPress(entry),
         );
       },
     );
@@ -3999,25 +4364,30 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       itemCount: entries.length,
       itemBuilder: (context, index) {
         final entry = entries[index];
-        return _CloudTile(
-          // the quality is part of the identity: changing it recreates the
-          // tile state, which re-resolves its provider at the new decode cap
-          key: ValueKey('${entry.uri}@${settings.cloudThumbnailQuality}@$_thumbnailGeneration'),
-          entry: entry,
-          hasSprite: _spriteUris.contains(entry.uri),
-          extent: width / crossAxisCount,
-          devicePixelRatio: dpr,
-          showName: showNames,
-          showSize: showSizes,
-          showDimensions: showDimensions,
-          watched: entry.isVideo && settings.isCloudVisited(entry.uri),
-          progress: _progressOf(entry),
-          onImageInfo: _onTileImageInfo,
-          onAspect: (aspect) => _onTileAspect(entry.uri, aspect),
-          onTap: () => _openEntry(entries, entry),
-          onLongPress: () => _onEntryLongPress(entry),
-          selectionMode: _selectionMode,
-          isSelected: _selectedEntries.contains(entry),
+        return KeyedSubtree(
+          key: _keyForUri('entry:${entry.uri}'),
+          child: _CloudTile(
+            // the quality is part of the identity: changing it recreates the
+            // tile state, which re-resolves its provider at the new decode cap
+            key: ValueKey('${entry.uri}@${settings.cloudThumbnailQuality}@$_thumbnailGeneration'),
+            entry: entry,
+            hasSprite: _spriteUris.contains(entry.uri),
+            extent: width / crossAxisCount,
+            devicePixelRatio: dpr,
+            showName: showNames,
+            showSize: showSizes,
+            showDimensions: showDimensions,
+            watched: entry.isVideo && settings.isCloudVisited(entry.uri),
+            progress: _progressOf(entry),
+            onImageInfo: _onTileImageInfo,
+            onAspect: (aspect) => _onTileAspect(entry.uri, aspect),
+            onTap: () => _openEntry(entries, entry),
+            onLongPress: () => _onEntryLongPress(entry),
+            selectionMode: _selectionMode,
+            isSelected: _selectedEntries.contains(entry),
+            keyboardFocused: _desktopFocusedUri == 'entry:${entry.uri}',
+            onSecondaryTap: (position) => unawaited(_showEntryContextMenu(entry, position)),
+          ),
         );
       },
     );
@@ -4039,6 +4409,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
             children: [
               for (var k = 0; k < indices.length; k++)
                 SizedBox(
+                  key: _keyForUri('entry:${entries[indices[k]].uri}'),
                   width: _aspectOf(entries[indices[k]]) * height,
                   height: height,
                   child: _CloudTile(
@@ -4060,6 +4431,8 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
                     onLongPress: entries[indices[k]].isVideo ? () => _onEntryLongPress(entries[indices[k]]) : null,
                     selectionMode: _selectionMode,
                     isSelected: _selectedEntries.contains(entries[indices[k]]),
+                    keyboardFocused: _desktopFocusedUri == 'entry:${entries[indices[k]].uri}',
+                    onSecondaryTap: (position) => unawaited(_showEntryContextMenu(entries[indices[k]], position)),
                   ),
                 ),
             ],
@@ -4093,6 +4466,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
             children: [
               for (var k = 0; k < indices.length; k++)
                 SizedBox(
+                  key: _keyForUri('entry:${entries[indices[k]].uri}'),
                   width: colWidth,
                   height: colWidth / (_aspectOf(entries[indices[k]]) > 0 ? _aspectOf(entries[indices[k]]) : 1.0),
                   child: _CloudTile(
@@ -4114,6 +4488,8 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
                     onLongPress: entries[indices[k]].isVideo ? () => _onEntryLongPress(entries[indices[k]]) : null,
                     selectionMode: _selectionMode,
                     isSelected: _selectedEntries.contains(entries[indices[k]]),
+                    keyboardFocused: _desktopFocusedUri == 'entry:${entries[indices[k]].uri}',
+                    onSecondaryTap: (position) => unawaited(_showEntryContextMenu(entries[indices[k]], position)),
                   ),
                 ),
             ],
@@ -4293,6 +4669,10 @@ class _CloudTile extends StatelessWidget {
   final VoidCallback? onImagePointerDown;
   // grid only: long press starts (or extends) a batch selection
   final VoidCallback? onLongPress;
+  // desktop keyboard cursor: the tile the arrow keys currently point at
+  final bool keyboardFocused;
+  // desktop right click
+  final void Function(Offset globalPosition)? onSecondaryTap;
 
   const new({
     super.key,
@@ -4313,6 +4693,8 @@ class _CloudTile extends StatelessWidget {
     this.isSelected = false,
     this.onImagePointerDown,
     this.onLongPress,
+    this.keyboardFocused = false,
+    this.onSecondaryTap,
   });
 
   @override
@@ -4484,7 +4866,29 @@ class _CloudTile extends StatelessWidget {
         ],
       );
     }
-    final tile = InkWell(onTap: onTap, onLongPress: onLongPress, child: content);
+    if (keyboardFocused) {
+      // the desktop cursor: a primary coloured ring drawn over the tile, so
+      // the arrow-key cursor is visible on any picture
+      content = Stack(
+        fit: StackFit.expand,
+        children: [
+          content,
+          IgnorePointer(
+            child: Container(
+              decoration: BoxDecoration(
+                border: Border.all(color: Theme.of(context).colorScheme.primary, width: 3),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+    final tile = InkWell(
+      onTap: onTap,
+      onLongPress: onLongPress,
+      onSecondaryTapDown: onSecondaryTap == null ? null : (details) => onSecondaryTap!(details.globalPosition),
+      child: content,
+    );
     final onDown = onImagePointerDown;
     final body = onDown == null ? tile : Listener(onPointerDown: (_) => onDown(), child: tile);
     // One repaint boundary per tile (not per row): a per-frame animation inside
@@ -4855,6 +5259,14 @@ class _NextFolderHint extends StatelessWidget {
 }
 
 // listing kept in memory so navigating within the trail is instant
+class _DesktopItem {
+  final String key;
+  final CloudResource? folder;
+  final PurerEntry? entry;
+
+  const new({required this.key, this.folder, this.entry});
+}
+
 class _FolderSnapshot {
   final List<CloudResource> folders;
   final List<PurerEntry> media;
@@ -4875,6 +5287,8 @@ class _LockedScrollPhysics extends AlwaysScrollableScrollPhysics {
   @override
   bool shouldAcceptUserOffset(ScrollMetrics position) {
     if (isLocked()) return false;
+    // Ctrl + wheel is the desktop column zoom (handled by the page), not a scroll
+    if (isDesktopPlatform && HardwareKeyboard.instance.isControlPressed) return false;
     return super.shouldAcceptUserOffset(position);
   }
 

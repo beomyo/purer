@@ -181,6 +181,12 @@ abstract class PurerVideoController(
 
   Future<void> mute(bool muted);
 
+  // player volume, 0..100 (the desktop keys change it by steps). Muting is
+  // `mute(true)`, which the backends map to volume 0.
+  double get volume;
+
+  Future<void> setVolume(double volume);
+
   Widget buildPlayerWidget(BuildContext context);
 
   // A one-line description of the decoder/stream state, for the log when the

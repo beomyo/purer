@@ -16,6 +16,7 @@ import 'package:purer/theme/icons.dart';
 import 'package:purer/utils/platform_compat.dart';
 import 'package:purer/services/windows/windows_support.dart';
 import 'package:purer/widgets/common/action_mixins/feedback.dart';
+import 'package:purer/widgets/common/desktop_shortcuts.dart';
 import 'package:purer/widgets/common/basic/scaffold.dart';
 import 'package:purer/widgets/common/extensions/build_context.dart';
 import 'package:purer/widgets/common/thumbnail/image.dart';
@@ -25,6 +26,7 @@ import 'package:purer/widgets/cloud/loupe_magnifier.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -100,6 +102,15 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
   final Map<String, List<PurerEntry>> _prefetchedAlbums = {};
   final Set<String> _prefetchingAlbums = {};
 
+  // desktop keys (registered on the top route, see DesktopKeyScope)
+  DesktopKeyScope? _desktopScope;
+  // Ctrl+wheel zoom on the paged viewer, driven here so the pages stay simple
+  static const double _wheelZoomStep = 1.25;
+  // the paged viewer builds one key per page so the desktop shortcuts can zoom
+  // the picture on screen (and only that one)
+  final Map<int, GlobalKey<_RemoteImagePageState>> _pageKeys = {};
+  ModalRoute<dynamic>? _viewerRoute;
+
   // Auto page flip state
   final ValueNotifier<bool> _autoFlippingNotifier = ValueNotifier(false);
   Timer? _pageFlipTimer;
@@ -127,6 +138,7 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
     _initialIndex = widget.initialIndex.clamp(0, _entries.isEmpty ? 0 : _entries.length - 1);
     _pageController = PageController(initialPage: _initialIndex);
     _indexNotifier = ValueNotifier(_initialIndex);
+    _installViewerDesktopKeys();
     _blockPaging.addListener(_onBlockPagingChanged);
     _indexNotifier.addListener(_onIndexChangedForPrefetch);
     // a full-size decode learns the file's real pixel size (the bitmap it
@@ -141,6 +153,223 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
 
   void _onDimensionLearned() {
     if (mounted) _imageInfoVersion.value++;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _viewerRoute = ModalRoute.of(context);
+  }
+
+  // ---- desktop keys (only while the viewer is the top route) ----
+
+  void _installViewerDesktopKeys() {
+    if (!isDesktopPlatform) return;
+    final scope =
+        DesktopKeyScope(
+            isCurrent: () => mounted && (_viewerRoute?.isCurrent ?? true),
+            onKey: _onViewerDesktopKey,
+          )
+          ..onBack = _viewerDesktopBack
+          ..onRefresh = null;
+    scope.attach();
+    _desktopScope = scope;
+  }
+
+  bool _viewerDesktopBack() {
+    // Esc leaves immersive mode first, then a zoomed picture returns to fit,
+    // then the viewer itself (the root pops the route, which the PopScope
+    // below turns into the folder result)
+    if (_immersive) {
+      _toggleImmersive(false);
+      return true;
+    }
+    final zoomed = settings.cloudViewerLayoutMode == 'continuous' ? (_continuousKey.currentState?.isZoomed ?? false) : (_pageKeys[_indexNotifier.value]?.currentState?.isZoomed ?? false);
+    if (zoomed) {
+      _resetCurrentZoom();
+      return true;
+    }
+    return false;
+  }
+
+  bool _onViewerDesktopKey(KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) return false;
+    // a focused text field owns the keyboard; a focused button (after a click
+    // or Tab) must not swallow the viewer's picture keys
+    final focused = FocusManager.instance.primaryFocus;
+    final focusContext = focused?.context;
+    if (focusContext != null && focusContext.findAncestorWidgetOfExactType<EditableText>() != null) return false;
+    final keyboard = HardwareKeyboard.instance;
+    final key = event.logicalKey;
+    final ctrl = keyboard.isControlPressed;
+    if (ctrl || keyboard.isAltPressed) return false;
+    final repeat = event is KeyRepeatEvent;
+    if (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowUp || key == LogicalKeyboardKey.pageUp) {
+      _stepImage(-1);
+      return true;
+    }
+    if (key == LogicalKeyboardKey.arrowRight || key == LogicalKeyboardKey.arrowDown || key == LogicalKeyboardKey.pageDown) {
+      _stepImage(1);
+      return true;
+    }
+    if (repeat) return false;
+    if (key == LogicalKeyboardKey.home) {
+      _goTo(0, animate: true);
+      return true;
+    }
+    if (key == LogicalKeyboardKey.end) {
+      _goTo(_entries.length - 1, animate: true);
+      return true;
+    }
+    if (key == LogicalKeyboardKey.space) {
+      _toggleAutoPageFlip();
+      return true;
+    }
+    if (key == LogicalKeyboardKey.keyI) {
+      _toggleImmersive(!_immersive);
+      return true;
+    }
+    if (key == LogicalKeyboardKey.keyS) {
+      final entry = _currentEntry;
+      if (entry != null) unawaited(_saveEntry(entry));
+      return true;
+    }
+    if (key == LogicalKeyboardKey.keyO) {
+      final entry = _currentEntry;
+      if (entry != null) unawaited(_shareEntry(entry));
+      return true;
+    }
+    if (key == LogicalKeyboardKey.keyC) {
+      final entry = _currentEntry;
+      if (entry != null) unawaited(_copyEntryLink(entry));
+      return true;
+    }
+    if (key == LogicalKeyboardKey.equal || key == LogicalKeyboardKey.add || key == LogicalKeyboardKey.numpadAdd) {
+      _zoomCurrentBy(_wheelZoomStep);
+      return true;
+    }
+    if (key == LogicalKeyboardKey.minus || key == LogicalKeyboardKey.numpadSubtract) {
+      _zoomCurrentBy(1 / _wheelZoomStep);
+      return true;
+    }
+    if (key == LogicalKeyboardKey.digit0 || key == LogicalKeyboardKey.numpad0) {
+      _resetCurrentZoom();
+      return true;
+    }
+    return false;
+  }
+
+  // Moves to the picture `delta` positions away (clamped to the album).
+  // While the picture is zoomed in, the arrow keys pan it instead of leaving
+  // it, which is what a picture viewer does on a desktop (0 returns to fit).
+  void _stepImage(int delta) {
+    if (_entries.isEmpty) return;
+    if (settings.cloudViewerLayoutMode == 'continuous') {
+      final strip = _continuousKey.currentState;
+      if (strip != null && strip.isZoomed) {
+        strip.panBy(Offset(delta * 80.0, 0));
+        return;
+      }
+    } else {
+      final page = _pageKeys[_indexNotifier.value]?.currentState;
+      if (page != null && page.isZoomed) {
+        page.panBy(Offset(delta * 80.0, 0));
+        return;
+      }
+    }
+    final current = _indexNotifier.value;
+    final target = (current + delta).clamp(0, _entries.length - 1);
+    if (target == current) return;
+    _autoFlippingNotifier.value = false;
+    _cancelPageFlipTimer();
+    _goTo(target, animate: true);
+  }
+
+  // Ctrl + mouse wheel zooms the picture on screen. Handled here on the
+  // viewer's root Listener: the PageView / continuous strip below would
+  // otherwise consume the wheel as paging. The zoom itself is forwarded to the
+  // page under the pointer so the point under the cursor stays put.
+  void _onViewerPointerSignal(PointerSignalEvent event) {
+    if (!isDesktopPlatform || event is! PointerScrollEvent) return;
+    if (!HardwareKeyboard.instance.isControlPressed) return;
+    final dy = event.scrollDelta.dy != 0 ? event.scrollDelta.dy : event.scrollDelta.dx;
+    if (dy == 0) return;
+    // the page under the pointer: the viewer body starts below the top bar, so
+    // pass the position relative to the picture area
+    final focal = event.localPosition - Offset(0, _lastTopInset);
+    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+      _zoomCurrentBy(dy > 0 ? 1 / _wheelZoomStep : _wheelZoomStep, focal: focal);
+    });
+  }
+
+  double _lastTopInset = 0;
+
+  void _zoomCurrentBy(double factor, {Offset? focal}) {
+    if (settings.cloudViewerLayoutMode == 'continuous') {
+      // the strip state is the context that owns the whole viewport: its own
+      // local coordinates start at the picture area's top-left
+      _continuousKey.currentState?.zoomBy(factor, focal: focal);
+    } else {
+      // the page's own local coordinates start at the picture area's top-left
+      // too (the surrounding Listener is not offset), so the same focal works
+      _pageKeys[_indexNotifier.value]?.currentState?.zoomBy(factor, focal: focal);
+    }
+  }
+
+  void _resetCurrentZoom() {
+    if (settings.cloudViewerLayoutMode == 'continuous') {
+      _continuousKey.currentState?.resetZoom();
+    } else {
+      _pageKeys[_indexNotifier.value]?.currentState?.resetZoom();
+    }
+  }
+
+  // Desktop right click on the picture: the viewer actions plus zoom, fit and
+  // immersive mode, each with its keyboard shortcut shown next to the label.
+  Future<void> _showViewerContextMenu(Offset globalPosition) async {
+    final entry = _currentEntry;
+    if (entry == null || !isDesktopPlatform) return;
+    final l10n = context.l10n;
+    final action = await showMenu<String>(
+      context: context,
+      position: desktopMenuPosition(context, globalPosition),
+      items: [
+        desktopMenuItem(value: 'save', leading: const Icon(Icons.download_outlined), label: l10n.cloudSaveToPhone, shortcut: 'S'),
+        desktopMenuItem(value: 'reveal', leading: const Icon(Icons.folder_open_outlined), label: l10n.cloudRevealInFolder, shortcut: 'O'),
+        desktopMenuItem(value: 'copy', leading: const Icon(Icons.link), label: l10n.cloudCopyLink, shortcut: 'C'),
+        const PopupMenuDivider(height: 8),
+        desktopMenuItem(value: 'zoomIn', leading: const Icon(Icons.zoom_in), label: l10n.cloudDesktopZoomIn, shortcut: '+'),
+        desktopMenuItem(value: 'zoomOut', leading: const Icon(Icons.zoom_out), label: l10n.cloudDesktopZoomOut, shortcut: '-'),
+        desktopMenuItem(value: 'fit', leading: const Icon(Icons.fit_screen_outlined), label: l10n.cloudDesktopZoomFit, shortcut: '0'),
+        const PopupMenuDivider(height: 8),
+        desktopMenuItem(
+          value: 'immersive',
+          leading: Icon(_immersive ? Icons.fullscreen_exit : Icons.fullscreen),
+          label: _immersive ? l10n.cloudDesktopExitImmersive : l10n.cloudViewerImmersive,
+          shortcut: 'I',
+        ),
+        desktopMenuItem(value: 'close', leading: const Icon(Icons.close), label: l10n.cloudDesktopClose, shortcut: 'Esc'),
+      ],
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'save':
+        await _saveEntry(entry);
+      case 'reveal':
+        await _shareEntry(entry);
+      case 'copy':
+        await _copyEntryLink(entry);
+      case 'zoomIn':
+        _zoomCurrentBy(_wheelZoomStep);
+      case 'zoomOut':
+        _zoomCurrentBy(1 / _wheelZoomStep);
+      case 'fit':
+        _resetCurrentZoom();
+      case 'immersive':
+        _toggleImmersive(!_immersive);
+      case 'close':
+        Navigator.pop(context, _currentFolderUrl);
+    }
   }
 
   void _onBlockPagingChanged() {
@@ -307,6 +536,9 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
 
   @override
   void dispose() {
+    _desktopScope?.detach();
+    _desktopScope = null;
+    _pageKeys.clear();
     // leaving the viewer must not keep this album's full images decoded for
     // the next one (the pages themselves are gone, so nothing is live)
     for (final image in _prefetchedFullImages.values) {
@@ -719,6 +951,7 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
         _entries = newEntries;
         _currentFolderUrl = next.url;
         _indexNotifier.value = 0;
+        _pageKeys.clear();
       });
       widget.onFolderChanged?.call(next.url);
       if (settings.cloudViewerLayoutMode == 'continuous') {
@@ -1225,6 +1458,7 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
     final hasRight = (showProgressBar && barPos == 'right') || (showStrip && stripPos == 'right');
 
     final topInset = _immersive ? 0.0 : (MediaQuery.paddingOf(context).top + 52);
+    _lastTopInset = topInset;
     // the picture area has to end above the strip and the bar: they are drawn
     // translucent over it, so a contained portrait photo lost its lower edge
     // under them until the user entered immersive mode
@@ -1264,6 +1498,7 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
           onPointerMove: _onViewerPointerMove,
           onPointerUp: _onViewerPointerUp,
           onPointerCancel: _onViewerPointerUp,
+          onPointerSignal: _onViewerPointerSignal,
           child: Stack(
             children: [
               // the picture is laid out above the strip and the bar instead of
@@ -1291,6 +1526,7 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
                         onOverscroll: _handleOverscroll,
                         onScrollBack: _resetOverscroll,
                         onTap: _onImmersiveTapScreen,
+                        onSecondaryTap: isDesktopPlatform ? _showViewerContextMenu : null,
                         isMagnifying: _magnifying,
                       )
                     : NotificationListener<ScrollNotification>(
@@ -1327,15 +1563,22 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
                                 // it is one of the transfers this viewer started,
                                 // and has to be abandoned when the viewer closes
                                 _startedFullImageUris.add(entry.uri);
-                                return _RemoteImagePage(
-                                  // switching albums replaces the entries: a page
-                                  // keyed by the old picture kept its zoom/pan
-                                  key: ValueKey(entry.uri),
-                                  entry: entry,
-                                  onBlockPaging: (value) => _blockPaging.value = value,
-                                  onTap: _onImmersiveTapScreen,
-                                  onUserInteractionStart: _onUserInteractionStart,
-                                  onUserInteractionEnd: _onUserInteractionEnd,
+                                // the outer key is stateful per index so the desktop
+                                // shortcuts can zoom the picture on screen; the
+                                // old-picture identity stays on the inner page
+                                return KeyedSubtree(
+                                  key: _pageKeys.putIfAbsent(index, GlobalKey<_RemoteImagePageState>.new),
+                                  child: _RemoteImagePage(
+                                    // switching albums replaces the entries: a page
+                                    // keyed by the old picture kept its zoom/pan
+                                    key: ValueKey(entry.uri),
+                                    entry: entry,
+                                    onBlockPaging: (value) => _blockPaging.value = value,
+                                    onTap: _onImmersiveTapScreen,
+                                    onUserInteractionStart: _onUserInteractionStart,
+                                    onUserInteractionEnd: _onUserInteractionEnd,
+                                    onSecondaryTap: isDesktopPlatform ? _showViewerContextMenu : null,
+                                  ),
                                 );
                               },
                             ),
@@ -1731,6 +1974,8 @@ class _StripScrollPhysics extends ClampingScrollPhysics {
   @override
   bool shouldAcceptUserOffset(ScrollMetrics position) {
     if (isLocked()) return false;
+    // Ctrl + wheel zooms the picture (handled by the viewer root), not paging
+    if (isDesktopPlatform && HardwareKeyboard.instance.isControlPressed) return false;
     return super.shouldAcceptUserOffset(position);
   }
 }
@@ -1754,6 +1999,7 @@ class _ContinuousStripView extends StatefulWidget {
   final ValueChanged<double>? onOverscroll;
   final VoidCallback? onScrollBack;
   final VoidCallback? onTap;
+  final Future<void> Function(Offset globalPosition)? onSecondaryTap;
   final bool isMagnifying;
 
   const new({
@@ -1772,6 +2018,7 @@ class _ContinuousStripView extends StatefulWidget {
     this.onOverscroll,
     this.onScrollBack,
     this.onTap,
+    this.onSecondaryTap,
     this.isMagnifying = false,
   });
 
@@ -2039,6 +2286,46 @@ class _ContinuousStripViewState extends State<_ContinuousStripView> with TickerP
       ..scaleByDouble(scale, scale, 1, 1);
   }
 
+  // Desktop zoom: same 1..6 range as the pinch gesture, around the pointer or
+  // the viewport centre.
+  void zoomBy(double factor, {Offset? focal}) {
+    final size = context.size ?? Size.zero;
+    final matrix = _transformationController.value;
+    final current = matrix.getMaxScaleOnAxis();
+    final next = (current * factor).clamp(1.0, 6.0);
+    if ((next - current).abs() < 0.001) return;
+    final p = focal ?? Offset(size.width / 2, size.height / 2);
+    final t = matrix.getTranslation();
+    // the picture point under the pointer stays under it while scaling
+    final sx = (p.dx - t.x) / current;
+    final sy = (p.dy - t.y) / current;
+    final tx = (p.dx - sx * next).clamp(size.width - size.width * next, 0.0);
+    final ty = (p.dy - sy * next).clamp(size.height - size.height * next, 0.0);
+    _transformationController.value = Matrix4.identity()
+      ..translateByDouble(tx, ty, 0, 1)
+      ..scaleByDouble(next, next, 1, 1);
+  }
+
+  bool get isZoomed => _zoomed;
+
+  // Pans the zoomed picture, clamped like the pinch gesture does.
+  void panBy(Offset delta) {
+    final size = context.size ?? Size.zero;
+    final matrix = _transformationController.value;
+    final scale = matrix.getMaxScaleOnAxis();
+    if (scale <= 1.01) return;
+    final t = matrix.getTranslation();
+    final tx = (t.x + delta.dx).clamp(size.width - size.width * scale, 0.0);
+    final ty = (t.y + delta.dy).clamp(size.height - size.height * scale, 0.0);
+    matrix.setTranslationRaw(tx, ty, 0);
+  }
+
+  void resetZoom() {
+    if (!_zoomed) return;
+    _zoomTween = Matrix4Tween(begin: _transformationController.value.clone(), end: Matrix4.identity());
+    _zoomAnimation.forward(from: 0);
+  }
+
   void _onExternalIndexChanged() {
     if (_updatingIndexFromScroll) return;
     scrollToIndex(widget.indexNotifier.value);
@@ -2162,11 +2449,14 @@ class _ContinuousStripViewState extends State<_ContinuousStripView> with TickerP
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: widget.onTap,
+        onSecondaryTapDown: widget.onSecondaryTap == null ? null : (details) => unawaited(widget.onSecondaryTap!(details.globalPosition)),
         onDoubleTapDown: (details) => _doubleTapPosition = details.localPosition,
         onDoubleTap: _handleDoubleTap,
         child: InteractiveViewer(
           transformationController: _transformationController,
           panEnabled: _zoomed && !widget.isMagnifying,
+          // desktop zooms with Ctrl+wheel / keyboard instead
+          scaleEnabled: !isDesktopPlatform,
           minScale: 1.0,
           maxScale: 6.0,
           onInteractionStart: (details) {
@@ -2510,6 +2800,8 @@ class _ViewerPageScrollPhysics extends PageScrollPhysics {
   @override
   bool shouldAcceptUserOffset(ScrollMetrics position) {
     if (isLocked?.call() ?? false) return false;
+    // Ctrl + wheel zooms the picture (handled by the viewer root), not paging
+    if (isDesktopPlatform && HardwareKeyboard.instance.isControlPressed) return false;
     return super.shouldAcceptUserOffset(position);
   }
 }
@@ -2520,6 +2812,8 @@ class _RemoteImagePage extends StatefulWidget {
   final VoidCallback? onTap;
   final VoidCallback? onUserInteractionStart;
   final VoidCallback? onUserInteractionEnd;
+  // desktop: right-click menu
+  final Future<void> Function(Offset globalPosition)? onSecondaryTap;
 
   const new({
     super.key,
@@ -2528,6 +2822,7 @@ class _RemoteImagePage extends StatefulWidget {
     this.onTap,
     this.onUserInteractionStart,
     this.onUserInteractionEnd,
+    this.onSecondaryTap,
   });
 
   @override
@@ -2598,6 +2893,48 @@ class _RemoteImagePageState extends State<_RemoteImagePage> with SingleTickerPro
 
   void _notify() => widget.onBlockPaging(_zoomed || _multiTouch);
 
+  // Desktop zoom: the picture is transformed around `focal` (the pointer for a
+  // wheel zoom, the centre for the keyboard), clamped to the same 1..6 range
+  // the pinch gesture uses.
+  void zoomBy(double factor, {Offset? focal}) {
+    if (!widget.entry.isDecodingSupported) return;
+    final size = context.size ?? Size.zero;
+    final matrix = _transformationController.value;
+    final current = matrix.getMaxScaleOnAxis();
+    final next = (current * factor).clamp(1.0, 6.0);
+    if ((next - current).abs() < 0.001) return;
+    final p = focal ?? Offset(size.width / 2, size.height / 2);
+    final t = matrix.getTranslation();
+    // the picture point under the pointer stays under it while scaling
+    final sx = (p.dx - t.x) / current;
+    final sy = (p.dy - t.y) / current;
+    final tx = (p.dx - sx * next).clamp(size.width - size.width * next, 0.0);
+    final ty = (p.dy - sy * next).clamp(size.height - size.height * next, 0.0);
+    _transformationController.value = Matrix4.identity()
+      ..translateByDouble(tx, ty, 0, 1)
+      ..scaleByDouble(next, next, 1, 1);
+  }
+
+  bool get isZoomed => _zoomed;
+
+  // Pans the zoomed picture, clamped like the pinch gesture does.
+  void panBy(Offset delta) {
+    final size = context.size ?? Size.zero;
+    final matrix = _transformationController.value;
+    final scale = matrix.getMaxScaleOnAxis();
+    if (scale <= 1.01) return;
+    final t = matrix.getTranslation();
+    final tx = (t.x + delta.dx).clamp(size.width - size.width * scale, 0.0);
+    final ty = (t.y + delta.dy).clamp(size.height - size.height * scale, 0.0);
+    matrix.setTranslationRaw(tx, ty, 0);
+  }
+
+  void resetZoom() {
+    if (!_zoomed) return;
+    _zoomTween = Matrix4Tween(begin: _transformationController.value.clone(), end: Matrix4.identity());
+    _zoomAnimation.forward(from: 0);
+  }
+
   void _onPointerDown(PointerDownEvent event) {
     widget.onUserInteractionStart?.call();
     _pointers++;
@@ -2660,11 +2997,15 @@ class _RemoteImagePageState extends State<_RemoteImagePage> with SingleTickerPro
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: widget.onTap,
+        onSecondaryTapDown: widget.onSecondaryTap == null ? null : (details) => unawaited(widget.onSecondaryTap!(details.globalPosition)),
         onDoubleTapDown: (details) => _doubleTapPosition = details.localPosition,
         onDoubleTap: _handleDoubleTap,
         child: InteractiveViewer(
           transformationController: _transformationController,
           panEnabled: _zoomed,
+          // the desktop zooms with Ctrl+wheel / the keyboard instead; the
+          // InteractiveViewer's own wheel handler would double-zoom
+          scaleEnabled: !isDesktopPlatform,
           minScale: 1,
           maxScale: 6,
           onInteractionStart: (details) {

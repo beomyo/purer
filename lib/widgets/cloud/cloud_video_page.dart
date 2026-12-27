@@ -17,12 +17,14 @@ import 'package:purer/services/media/cloud_mime.dart';
 import 'package:purer/services/media/cloud_stream_proxy.dart';
 import 'package:purer/theme/format.dart';
 import 'package:purer/theme/icons.dart';
+import 'package:purer/utils/desktop_input.dart';
 import 'package:purer/utils/platform_compat.dart';
 import 'package:purer/services/windows/windows_support.dart';
 import 'package:purer/widgets/cloud/cloud_transfer_dialog.dart';
 import 'package:purer/widgets/cloud/cloud_video_browser_sheet.dart';
 import 'package:purer/widgets/common/action_mixins/feedback.dart';
 import 'package:purer/widgets/common/basic/scaffold.dart';
+import 'package:purer/widgets/common/desktop_shortcuts.dart';
 import 'package:purer/widgets/common/basic/text/scrolling_text.dart';
 import 'package:purer/widgets/common/extensions/build_context.dart';
 import 'package:purer/widgets/dialogs/purer_dialog.dart';
@@ -30,6 +32,7 @@ import 'package:purer/widgets/viewer/visual/video/video_view.dart';
 import 'package:purer_model/purer_model.dart';
 import 'package:purer_video/purer_video.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -124,6 +127,16 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
   // told apart from a slow network or a slow decoder
   bool _loggedReady = false, _loggedPlaying = false;
 
+  // desktop keys / mouse (only while this page is the top route)
+  DesktopKeyScope? _desktopScope;
+  ModalRoute<dynamic>? _videoRoute;
+  // volume before mute, so unmuting restores it instead of jumping to 100
+  double? _volumeBeforeMute;
+  // on-screen feedback of a desktop volume / speed step
+  Timer? _desktopHudTimer;
+  String? _desktopHud;
+  static const double _desktopVolumeStep = 5;
+
   @override
   void initState() {
     super.initState();
@@ -135,9 +148,268 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     // the next launch (see `_CloudAppState._setup`)
     settings.videoPlaybackActive = true;
     _transformationController.addListener(_onTransformChanged);
+    _installVideoDesktopKeys();
     // a native service needs its direct link before the player can open the
     // stream; WebDAV answers at once (its URL already carries the credentials)
     unawaited(_resolveThenCreate());
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _videoRoute = ModalRoute.of(context);
+  }
+
+  // ---- desktop keys (only while the player is the top route) ----
+
+  void _installVideoDesktopKeys() {
+    if (!isDesktopPlatform) return;
+    final scope =
+        DesktopKeyScope(
+            isCurrent: () => mounted && (_videoRoute?.isCurrent ?? true),
+            onKey: _onVideoDesktopKey,
+          )
+          ..onBack = _videoDesktopBack
+          ..onRefresh = null;
+    scope.attach();
+    _desktopScope = scope;
+  }
+
+  bool _videoDesktopBack() {
+    // Esc leaves fullscreen first, then the page (the root pops the route,
+    // which runs the normal exit-frame capture)
+    if (settings.hideSystemStatusBar) {
+      settings.hideSystemStatusBar = false;
+      return true;
+    }
+    return false;
+  }
+
+  void _showDesktopHud(String text) {
+    if (!mounted) return;
+    setState(() => _desktopHud = text);
+    _desktopHudTimer?.cancel();
+    _desktopHudTimer = Timer(const Duration(milliseconds: 900), () {
+      if (mounted) setState(() => _desktopHud = null);
+    });
+  }
+
+  bool _onVideoDesktopKey(KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) return false;
+    // a focused text field owns the keyboard; a focused button (after a click
+    // or Tab) must not swallow the player's keys (Space would re-trigger it)
+    final focused = FocusManager.instance.primaryFocus;
+    final focusContext = focused?.context;
+    if (focusContext != null && focusContext.findAncestorWidgetOfExactType<EditableText>() != null) return false;
+    final keyboard = HardwareKeyboard.instance;
+    if (keyboard.isControlPressed || keyboard.isAltPressed) return false;
+    final key = event.logicalKey;
+    final repeat = event is KeyRepeatEvent;
+    final controller = _controller;
+    final ready = controller != null && controller.isReady;
+    // play/pause and seek work even while the player is loading; volume/speed
+    // need a controller
+    if (key == LogicalKeyboardKey.space || key == LogicalKeyboardKey.keyK) {
+      if (repeat) return true;
+      if (!ready) return true;
+      if (controller.isPlaying) {
+        unawaited(controller.pause());
+        if (mounted) setState(() => _showControls = true);
+      } else {
+        unawaited(controller.play());
+        _scheduleHideControls();
+      }
+      return true;
+    }
+    if (key == LogicalKeyboardKey.escape) {
+      // Esc's inner steps (leave fullscreen, then leave the page) are handled
+      // by the root through `_videoDesktopBack`, so nothing to do here
+      return false;
+    }
+    if (controller == null) return false;
+    final shift = keyboard.isShiftPressed;
+    if (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowRight) {
+      final delta = desktopSeekDeltaMs(fine: shift, large: false) * (key == LogicalKeyboardKey.arrowLeft ? -1 : 1);
+      final duration = controller.duration;
+      if (duration <= 0) return true;
+      final target = (controller.currentPosition + delta).clamp(0, duration);
+      unawaited(controller.seekTo(target));
+      _showDesktopHud('${delta > 0 ? '+' : '-'}${formatFriendlyDuration(Duration(milliseconds: delta.abs()))} · ${formatFriendlyDuration(Duration(milliseconds: target))}');
+      _scheduleHideControls();
+      return true;
+    }
+    if (key == LogicalKeyboardKey.arrowUp || key == LogicalKeyboardKey.arrowDown) {
+      final delta = (key == LogicalKeyboardKey.arrowUp ? 1 : -1) * _desktopVolumeStep;
+      final muted = controller.isMuted;
+      final base = muted ? (_volumeBeforeMute ?? 100) : controller.volume;
+      final next = stepDesktopVolume(base, delta);
+      _volumeBeforeMute = next;
+      unawaited(controller.setVolume(next));
+      _showDesktopHud('音量 ${next.round()}%');
+      return true;
+    }
+    if (key == LogicalKeyboardKey.keyM) {
+      if (repeat) return true;
+      final muted = controller.isMuted;
+      if (muted) {
+        final restore = _volumeBeforeMute ?? 100;
+        _volumeBeforeMute = null;
+        unawaited(controller.setVolume(restore > 0 ? restore : 100));
+        _showDesktopHud('音量 ${(restore > 0 ? restore : 100).round()}%');
+      } else {
+        _volumeBeforeMute = controller.volume;
+        unawaited(controller.mute(true));
+        _showDesktopHud('已静音');
+      }
+      return true;
+    }
+    if (key == LogicalKeyboardKey.bracketLeft || key == LogicalKeyboardKey.bracketRight) {
+      if (!controller.canSetSpeedNotifier.value) return true;
+      final next = stepDesktopSpeed(controller.speed, CloudVideoPage._speeds, up: key == LogicalKeyboardKey.bracketRight);
+      if ((next - controller.speed).abs() < 0.001) return true;
+      unawaited(controller.setSpeed(next));
+      _showDesktopHud(_formatSpeed(next));
+      return true;
+    }
+    if (key == LogicalKeyboardKey.keyF) {
+      if (repeat) return true;
+      settings.hideSystemStatusBar = !settings.hideSystemStatusBar;
+      return true;
+    }
+    if (key == LogicalKeyboardKey.keyO) {
+      if (repeat) return true;
+      unawaited(_showVideoBrowser());
+      return true;
+    }
+    if (key == LogicalKeyboardKey.keyR && shift) {
+      if (repeat) return true;
+      unawaited(_retry());
+      return true;
+    }
+    return false;
+  }
+
+  // Desktop right click on the picture: the player actions and their keys.
+  Future<void> _showVideoContextMenu(Offset globalPosition) async {
+    if (!isDesktopPlatform) return;
+    final controller = _controller;
+    final l10n = context.l10n;
+    final playing = controller?.isPlaying ?? false;
+    final muted = controller?.isMuted ?? false;
+    final action = await showMenu<String>(
+      context: context,
+      position: desktopMenuPosition(context, globalPosition),
+      items: [
+        if (controller != null) ...[
+          desktopMenuItem(
+            value: 'playPause',
+            leading: Icon(playing ? AIcons.pause : AIcons.play),
+            label: l10n.cloudDesktopPlayPause,
+            shortcut: 'Space',
+            enabled: controller.isReady,
+          ),
+          desktopMenuItem(value: 'mute', leading: Icon(muted ? AIcons.unmute : AIcons.mute), label: l10n.cloudDesktopMute, shortcut: 'M'),
+          const PopupMenuDivider(height: 8),
+          desktopMenuItem(value: 'volumeUp', leading: const Icon(Icons.volume_up_outlined), label: l10n.cloudDesktopVolumeUp, shortcut: '↑'),
+          desktopMenuItem(value: 'volumeDown', leading: const Icon(Icons.volume_down_outlined), label: l10n.cloudDesktopVolumeDown, shortcut: '↓'),
+          desktopMenuItem(value: 'speedUp', leading: const Icon(Icons.fast_forward_outlined), label: l10n.cloudDesktopSpeedUp, shortcut: ']'),
+          desktopMenuItem(value: 'speedDown', leading: const Icon(Icons.fast_rewind_outlined), label: l10n.cloudDesktopSpeedDown, shortcut: '['),
+          const PopupMenuDivider(height: 8),
+          desktopMenuItem(value: 'list', leading: const Icon(Icons.video_library_outlined), label: l10n.cloudDesktopVideoList, shortcut: 'O'),
+        ],
+        desktopMenuItem(value: 'fullscreen', leading: const Icon(Icons.fullscreen), label: l10n.settingsFullScreen, shortcut: 'F'),
+        desktopMenuItem(value: 'save', leading: const Icon(Icons.download_outlined), label: l10n.cloudSaveToPhone),
+        desktopMenuItem(value: 'reveal', leading: const Icon(Icons.folder_open_outlined), label: l10n.cloudRevealInFolder),
+        desktopMenuItem(value: 'copy', leading: const Icon(Icons.link), label: l10n.cloudCopyLink),
+      ],
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'playPause':
+        if (controller == null || !controller.isReady) return;
+        if (playing) {
+          unawaited(controller.pause());
+        } else {
+          unawaited(controller.play());
+        }
+      case 'mute':
+        if (controller == null) return;
+        if (muted) {
+          final restore = _volumeBeforeMute ?? 100;
+          _volumeBeforeMute = null;
+          unawaited(controller.setVolume(restore > 0 ? restore : 100));
+        } else {
+          _volumeBeforeMute = controller.volume;
+          unawaited(controller.mute(true));
+        }
+      case 'volumeUp':
+        if (controller == null) return;
+        final base = controller.isMuted ? (_volumeBeforeMute ?? 100) : controller.volume;
+        final next = stepDesktopVolume(base, _desktopVolumeStep);
+        _volumeBeforeMute = next;
+        unawaited(controller.setVolume(next));
+      case 'volumeDown':
+        if (controller == null) return;
+        final base = controller.isMuted ? (_volumeBeforeMute ?? 100) : controller.volume;
+        final next = stepDesktopVolume(base, -_desktopVolumeStep);
+        _volumeBeforeMute = next;
+        unawaited(controller.setVolume(next));
+      case 'speedUp':
+        if (controller == null) return;
+        unawaited(controller.setSpeed(stepDesktopSpeed(controller.speed, CloudVideoPage._speeds, up: true)));
+      case 'speedDown':
+        if (controller == null) return;
+        unawaited(controller.setSpeed(stepDesktopSpeed(controller.speed, CloudVideoPage._speeds, up: false)));
+      case 'list':
+        await _showVideoBrowser();
+      case 'fullscreen':
+        settings.hideSystemStatusBar = !settings.hideSystemStatusBar;
+      case 'save':
+        await _onMenuAction(_VideoMenuAction.save);
+      case 'reveal':
+        await _onMenuAction(_VideoMenuAction.share);
+      case 'copy':
+        await _onMenuAction(_VideoMenuAction.copyLink);
+    }
+  }
+
+  // Desktop wheel over the player: volume up / down by one step.
+  void _onDesktopPointerSignal(PointerSignalEvent event) {
+    if (!isDesktopPlatform || event is! PointerScrollEvent) return;
+    final dy = event.scrollDelta.dy;
+    if (dy == 0) return;
+    if (HardwareKeyboard.instance.isControlPressed) {
+      // Ctrl + wheel zooms the video around the pointer
+      GestureBinding.instance.pointerSignalResolver.register(event, (_) => _zoomVideoAt(dy < 0 ? 1.15 : 1 / 1.15, event.localPosition));
+      return;
+    }
+    final controller = _controller;
+    if (controller == null) return;
+    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+      final base = controller.isMuted ? (_volumeBeforeMute ?? 100) : controller.volume;
+      final next = stepDesktopVolume(base, dy < 0 ? _desktopVolumeStep : -_desktopVolumeStep);
+      _volumeBeforeMute = next;
+      unawaited(controller.setVolume(next));
+      _showDesktopHud('音量 ${next.round()}%');
+    });
+  }
+
+  // Ctrl+wheel / +/- zoom of the video around the pointer (0.2x shrink fits a
+  // big video into a small area, 5x is the pinch limit).
+  void _zoomVideoAt(double factor, Offset focal) {
+    final matrix = _transformationController.value;
+    final current = matrix.getMaxScaleOnAxis();
+    final next = (current * factor).clamp(.2, 5.0);
+    if ((next - current).abs() < 0.001) return;
+    final t = matrix.getTranslation();
+    final sx = (focal.dx - t.x) / current;
+    final sy = (focal.dy - t.y) / current;
+    final tx = focal.dx - sx * next;
+    final ty = focal.dy - sy * next;
+    _transformationController.value = Matrix4.identity()
+      ..translateByDouble(tx, ty, 0, 1)
+      ..scaleByDouble(next, next, 1, 1);
+    _scheduleHideControls();
   }
 
   Future<void> _resolveThenCreate() async {
@@ -167,7 +439,6 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     }
   }
 
-
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // a background kill (the user dismissing the task, the system reclaiming a
@@ -182,6 +453,9 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     // a resolve or a resume prompt still in flight must not build a player
     // after the page is gone
     _openGeneration++;
+    _desktopScope?.detach();
+    _desktopScope = null;
+    _desktopHudTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     settings.videoPlaybackActive = false;
     _hideTimer?.cancel();
@@ -357,16 +631,18 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
       }
     });
     _loadWatchdog = Timer(_loadWatchdogDuration, () => unawaited(_onLoadWatchdog(controller, startedAt)));
-    unawaited(controller.untilReady.then((_) {
-      if (!mounted || !identical(_controller, controller)) return;
-      _loadWatchdog?.cancel();
-      _loadWatchdog = null;
-      if (!_loggedReady) {
-        _loggedReady = true;
-        purerLog.info(PurerLogCategory.video, '首帧就绪 ${DateTime.now().difference(startedAt).inMilliseconds}ms $url');
-      }
-      unawaited(_resumeAndPlay(controller, resume));
-    }));
+    unawaited(
+      controller.untilReady.then((_) {
+        if (!mounted || !identical(_controller, controller)) return;
+        _loadWatchdog?.cancel();
+        _loadWatchdog = null;
+        if (!_loggedReady) {
+          _loggedReady = true;
+          purerLog.info(PurerLogCategory.video, '首帧就绪 ${DateTime.now().difference(startedAt).inMilliseconds}ms $url');
+        }
+        unawaited(_resumeAndPlay(controller, resume));
+      }),
+    );
     _progressTimer?.cancel();
     _progressTimer = Timer.periodic(const Duration(seconds: 5), (_) => _saveProgress());
     _scheduleHideControls();
@@ -899,6 +1175,25 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
     );
   }
 
+  Widget _buildDesktopHud(BuildContext context, String text) {
+    return Align(
+      alignment: const Alignment(0, -.75),
+      child: IgnorePointer(
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          decoration: BoxDecoration(
+            color: Colors.black54,
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Text(
+            text,
+            style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w500),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildSpeedHud(BuildContext context) {
     final speed = _controller?.speed ?? settings.videoLongPressSpeed;
     return Align(
@@ -944,11 +1239,13 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
                 onPointerMove: _onPointerMove,
                 onPointerUp: _onPointerUp,
                 onPointerCancel: _onPointerCancel,
+                onPointerSignal: _onDesktopPointerSignal,
                 child: GestureDetector(
                   // tap toggles the controls, long press speeds up playback,
                   // while two fingers pinch to zoom
                   behavior: HitTestBehavior.opaque,
                   onTap: _toggleControls,
+                  onSecondaryTapDown: isDesktopPlatform ? (details) => unawaited(_showVideoContextMenu(details.globalPosition)) : null,
                   onLongPressStart: _onLongPressStart,
                   onLongPressEnd: _onLongPressEnd,
                   onDoubleTap: _resetZoom,
@@ -958,6 +1255,9 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
                     // area, e.g. while doing something else beside it
                     minScale: .2,
                     maxScale: 5,
+                    // on desktop the wheel is the volume, not a zoom: Ctrl+wheel
+                    // zooms the picture instead (handled by the page)
+                    scaleEnabled: !isDesktopPlatform,
                     panEnabled: _transformed,
                     onInteractionEnd: _snapZoom,
                     child: Center(
@@ -1027,6 +1327,7 @@ class _CloudVideoPageState extends State<CloudVideoPage> with FeedbackMixin, Wid
                 ),
               ),
             ),
+          if (_desktopHud != null) _buildDesktopHud(context, _desktopHud!),
           // the top bar is drawn even without a player: the back button is the
           // only way out when opening a video failed, and the bars used to be
           // hidden in exactly that case

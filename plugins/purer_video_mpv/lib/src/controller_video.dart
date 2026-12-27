@@ -560,6 +560,12 @@ class MpvVideoController(
   Future<void> mute(bool muted) => _mkPlayer.setVolume(muted ? 0 : 100);
 
   @override
+  double get volume => _mkPlayer.state.volume;
+
+  @override
+  Future<void> setVolume(double volume) => _mkPlayer.setVolume(volume.clamp(0.0, 100.0));
+
+  @override
   double get speed => _mkPlayer.state.rate / slowMotionFactor;
 
   @override

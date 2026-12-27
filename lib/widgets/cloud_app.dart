@@ -192,6 +192,9 @@ class _CloudAppState extends State<CloudApp> with WidgetsBindingObserver {
                   final darkTheme = themeBrightness == PurerThemeBrightness.black ? Themes.blackTheme(darkAccent, initialized, knownLocale) : Themes.darkTheme(darkAccent, initialized, knownLocale);
                   return MaterialApp(
                     title: appTitle,
+                    // the desktop shortcuts (Alt+Left / Esc) pop the top route
+                    // through this key, from above the Navigator
+                    navigatorKey: DesktopKeyScope.navigatorKey,
                     home: AnimatedSwitcher(
                       duration: const Duration(milliseconds: 280),
                       switchInCurve: Curves.easeOutCubic,
@@ -208,8 +211,8 @@ class _CloudAppState extends State<CloudApp> with WidgetsBindingObserver {
                     ],
                     supportedLocales: supportedLocales,
                     scrollBehavior: const CloudScrollBehavior(),
-                    // Esc/Backspace go back and F11 toggles the borderless full
-                    // screen on desktop (no system back button there)
+                    // desktop keys (Esc, Alt+Left/Right/Up, F11, F5) work at
+                    // every level: dialogs, viewer, player, folder browser
                     builder: (context, child) => DesktopShortcuts(
                       child: MediaQueryDataProvider(child: child!),
                     ),

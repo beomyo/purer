@@ -1,5 +1,6 @@
 import 'package:purer/services/windows/windows_support.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 // Turns a vertical mouse wheel into horizontal scrolling for a horizontal
@@ -26,6 +27,8 @@ class _HorizontalMouseWheelState extends State<HorizontalMouseWheel> {
     if (event is! PointerScrollEvent) return;
     // a real horizontal wheel/trackpad already works; only fill in the vertical
     if (event.scrollDelta.dx != 0 || event.scrollDelta.dy == 0) return;
+    // Ctrl + wheel changes the mosaic column count (the page above handles it)
+    if (HardwareKeyboard.instance.isControlPressed) return;
     GestureBinding.instance.pointerSignalResolver.register(event, _handle);
   }
 
