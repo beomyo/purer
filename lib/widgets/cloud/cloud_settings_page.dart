@@ -5,6 +5,8 @@ import 'package:purer/model/settings/modules/cloud.dart';
 import 'package:purer/model/settings/settings.dart';
 import 'package:purer/model/source/cloud/cloud_server.dart';
 import 'package:purer/services/log/purer_log.dart';
+import 'package:purer/services/windows/windows_support.dart';
+import 'package:purer/widgets/cloud/cloud_shortcuts_settings_page.dart';
 import 'package:purer/services/media/cloud_disk_cache.dart';
 import 'package:purer/services/media/cloud_fetch_service.dart';
 import 'package:purer/services/media/cloud_media_cache.dart';
@@ -78,6 +80,15 @@ class CloudSettingsPage extends StatelessWidget {
                 value: settings.hideSystemStatusBar,
                 onChanged: (value) => settings.hideSystemStatusBar = value,
               ),
+              // desktop only: the keyboard shortcuts are customizable
+              if (isDesktopPlatform)
+                ListTile(
+                  leading: const Icon(Icons.keyboard_outlined),
+                  title: Text(l10n.cloudDesktopSettingsEntry),
+                  subtitle: Text(l10n.cloudDesktopSettingsSubtitle),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => openCloudShortcutsSettings(context),
+                ),
               const Divider(),
               // "播放行为" covers resumption, long-press speed, the title and
               // decoding; the old header repeated the resumption row verbatim

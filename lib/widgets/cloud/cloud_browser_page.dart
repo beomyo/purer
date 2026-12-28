@@ -24,6 +24,7 @@ import 'package:purer/theme/format.dart';
 import 'package:purer/theme/icons.dart';
 import 'package:purer/utils/cloud_url.dart';
 import 'package:purer/utils/desktop_input.dart';
+import 'package:purer/utils/desktop_shortcuts_config.dart';
 import 'package:purer/utils/file_utils.dart';
 import 'package:purer/utils/platform_compat.dart';
 import 'package:purer/services/windows/windows_support.dart';
@@ -2266,14 +2267,14 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       context: context,
       position: desktopMenuPosition(context, globalPosition),
       items: [
-        if (!_selectionMode) desktopMenuItem(value: 'open', leading: Icon(image ? Icons.image_outlined : Icons.play_circle_outline), label: l10n.cloudDesktopOpen, shortcut: 'Enter'),
+        if (!_selectionMode) desktopMenuItem(value: 'open', leading: Icon(image ? Icons.image_outlined : Icons.play_circle_outline), label: l10n.cloudDesktopOpen, shortcutAction: DesktopAction.open),
         desktopMenuItem(value: 'select', leading: const Icon(Icons.check_box_outlined), label: l10n.cloudBatchSelect),
         const PopupMenuDivider(height: 8),
         desktopMenuItem(value: 'save', leading: const Icon(Icons.download_outlined), label: l10n.cloudSaveToPhone),
         desktopMenuItem(value: 'copy', leading: const Icon(Icons.link), label: l10n.cloudCopyLink),
-        desktopMenuItem(value: 'rename', leading: const Icon(Icons.drive_file_rename_outline), label: l10n.entryActionRename, shortcut: 'F2'),
+        desktopMenuItem(value: 'rename', leading: const Icon(Icons.drive_file_rename_outline), label: l10n.entryActionRename, shortcutAction: DesktopAction.rename),
         desktopMenuItem(value: 'move', leading: const Icon(Icons.drive_file_move_outline), label: l10n.entryActionMove),
-        desktopMenuItem(value: 'delete', leading: const Icon(Icons.delete_outline), label: l10n.entryActionDelete, shortcut: 'Del'),
+        desktopMenuItem(value: 'delete', leading: const Icon(Icons.delete_outline), label: l10n.entryActionDelete, shortcutAction: DesktopAction.delete),
       ],
     );
     if (!mounted || action == null) return;
@@ -2310,7 +2311,7 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
       context: context,
       position: desktopMenuPosition(context, globalPosition),
       items: [
-        desktopMenuItem(value: 'open', leading: const Icon(AIcons.folder), label: l10n.cloudDesktopOpen, shortcut: 'Enter'),
+        desktopMenuItem(value: 'open', leading: const Icon(AIcons.folder), label: l10n.cloudDesktopOpen, shortcutAction: DesktopAction.open),
         desktopMenuItem(value: 'select', leading: const Icon(Icons.check_box_outlined), label: l10n.cloudBatchSelect),
         const PopupMenuDivider(height: 8),
         desktopMenuItem(value: 'move', leading: const Icon(Icons.drive_file_move_outline), label: l10n.entryActionMove),
@@ -2375,123 +2376,127 @@ class _CloudBrowserPageState extends State<CloudBrowserPage> with TickerProvider
 
   // Desktop key handler for this page. Only the topmost current page receives
   // keys (see DesktopKeyScope), so the viewer's own handler wins while it is
-  // open. Returns true when the key was consumed.
+  // open. The bindings are user-configurable: the router matches the action's
+  // current key and calls this with the action id.
   DesktopKeyScope? _desktopScope;
 
   void _installDesktopKeys() {
     if (!isDesktopPlatform) return;
     final scope = DesktopKeyScope(
       isCurrent: () => mounted && (_route?.isCurrent ?? true),
-      onKey: _onDesktopKey,
+      actions: const {
+        DesktopAction.focusUp,
+        DesktopAction.focusDown,
+        DesktopAction.focusLeft,
+        DesktopAction.focusRight,
+        DesktopAction.open,
+        DesktopAction.selectToggle,
+        DesktopAction.selectAll,
+        DesktopAction.rename,
+        DesktopAction.delete,
+      },
+      onAction: _onDesktopAction,
     );
-    scope
-      ..onRefresh = () {
-        if (_state.value == _LoadState.loading) return true;
-        unawaited(_fetch(keepContent: true));
-        return true;
-      }
-      ..onBack = _desktopBack
-      ..onForward = _desktopForward
-      ..onParent = _desktopParent;
     scope.attach();
     _desktopScope = scope;
   }
 
-  bool _desktopBack() {
-    // selection mode leaves first, then the folder trail, then the route
-    if (_selectionMode) {
-      _exitSelectionMode();
-      return true;
-    }
-    if (_trailIndex > 0) {
-      _goBack();
-      return true;
-    }
-    return false;
-  }
-
-  bool _desktopForward() {
-    if (_trailIndex >= _trail.length - 1) return false;
-    _navigateTo(_trail[_trailIndex + 1]);
-    return true;
-  }
-
-  bool _desktopParent() {
-    final parent = _parentOf(_currentUrl);
-    if (parent == null) return false;
-    _navigateTo(parent);
-    return true;
-  }
-
-  bool _onDesktopKey(KeyEvent event) {
-    if (event is! KeyDownEvent && event is! KeyRepeatEvent) return false;
+  bool _onDesktopAction(DesktopAction action, KeyEvent event) {
     // a focused text field owns the keyboard; a focused button (after a click
     // or Tab) must not swallow the folder's arrow/Enter keys
     final focused = FocusManager.instance.primaryFocus;
     final focusContext = focused?.context;
     if (focusContext != null && focusContext.findAncestorWidgetOfExactType<EditableText>() != null) return false;
-    final keyboard = HardwareKeyboard.instance;
-    final key = event.logicalKey;
-    if (key == LogicalKeyboardKey.keyA && keyboard.isControlPressed && !keyboard.isAltPressed) {
-      if (!_selectionMode) _startSelectionMode();
-      final visible = _visibleMedia;
-      final folders = _visibleFolders;
-      final all = (visible.isEmpty || visible.every(_selectedEntries.contains)) && (folders.isEmpty || folders.every(_selectedFolders.contains));
-      if (!all) _toggleSelectAll();
-      return true;
-    }
-    if (keyboard.isControlPressed || keyboard.isAltPressed) return false;
-    if (key == LogicalKeyboardKey.arrowUp || key == LogicalKeyboardKey.arrowDown || key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowRight) {
-      if (event is KeyRepeatEvent) return true;
-      _moveFocusByKey(key);
-      return true;
-    }
-    if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) {
-      _activateFocused();
-      return true;
-    }
-    if (key == LogicalKeyboardKey.space) {
-      // Space toggles the selection of the focused entry in selection mode;
-      // otherwise it does what Enter does
-      final focused = _focusedItem();
-      if (_selectionMode) {
-        if (focused?.entry != null) _toggleSelectEntry(focused!.entry!);
-        if (focused?.folder != null) _toggleSelectFolder(focused!.folder!);
-      } else {
-        _activateFocused();
-      }
-      return true;
-    }
-    if (key == LogicalKeyboardKey.delete) {
-      if (_selectionMode && _selectionCount > 0) {
-        unawaited(_deleteSelectedEntries());
+    final repeat = event is KeyRepeatEvent;
+    switch (action) {
+      case DesktopAction.focusUp:
+        if (!repeat) _moveFocusByKey(LogicalKeyboardKey.arrowUp);
         return true;
-      }
-      final focused = _focusedItem();
-      if (focused?.entry != null) {
-        _startSelectionMode(focused!.entry);
-        unawaited(_deleteSelectedEntries());
+      case DesktopAction.focusDown:
+        if (!repeat) _moveFocusByKey(LogicalKeyboardKey.arrowDown);
         return true;
-      }
-      return false;
+      case DesktopAction.focusLeft:
+        if (!repeat) _moveFocusByKey(LogicalKeyboardKey.arrowLeft);
+        return true;
+      case DesktopAction.focusRight:
+        if (!repeat) _moveFocusByKey(LogicalKeyboardKey.arrowRight);
+        return true;
+      case DesktopAction.open:
+        if (!repeat) _activateFocused();
+        return true;
+      case DesktopAction.selectToggle:
+        // Space toggles the selection of the focused entry in selection mode;
+        // otherwise it does what Enter does
+        if (repeat) return true;
+        final focused = _focusedItem();
+        if (_selectionMode) {
+          if (focused?.entry != null) _toggleSelectEntry(focused!.entry!);
+          if (focused?.folder != null) _toggleSelectFolder(focused!.folder!);
+        } else {
+          _activateFocused();
+        }
+        return true;
+      case DesktopAction.selectAll:
+        if (!_selectionMode) _startSelectionMode();
+        final visible = _visibleMedia;
+        final folders = _visibleFolders;
+        final all = (visible.isEmpty || visible.every(_selectedEntries.contains)) && (folders.isEmpty || folders.every(_selectedFolders.contains));
+        if (!all) _toggleSelectAll();
+        return true;
+      case DesktopAction.rename:
+        if (repeat) return true;
+        final focused = _focusedItem();
+        final entry = focused?.entry;
+        if (entry != null) {
+          if (!_selectionMode) _startSelectionMode(entry);
+          unawaited(_renameSelectedEntry());
+          return true;
+        }
+        final folder = focused?.folder;
+        if (folder != null) {
+          unawaited(_renameFolder(folder));
+          return true;
+        }
+        return true;
+      case DesktopAction.delete:
+        if (repeat) return true;
+        if (_selectionMode && _selectionCount > 0) {
+          unawaited(_deleteSelectedEntries());
+          return true;
+        }
+        final focused = _focusedItem();
+        if (focused?.entry != null) {
+          _startSelectionMode(focused!.entry);
+          unawaited(_deleteSelectedEntries());
+        }
+        return true;
+      case DesktopAction.refresh:
+        if (_state.value == _LoadState.loading) return true;
+        unawaited(_fetch(keepContent: true));
+        return true;
+      case DesktopAction.back:
+        // selection mode leaves first, then the folder trail, then the route
+        if (_selectionMode) {
+          _exitSelectionMode();
+          return true;
+        }
+        if (_trailIndex > 0) {
+          _goBack();
+          return true;
+        }
+        return false;
+      case DesktopAction.forward:
+        if (_trailIndex >= _trail.length - 1) return false;
+        _navigateTo(_trail[_trailIndex + 1]);
+        return true;
+      case DesktopAction.parent:
+        final parent = _parentOf(_currentUrl);
+        if (parent == null) return false;
+        _navigateTo(parent);
+        return true;
+      default:
+        return false;
     }
-    if (key == LogicalKeyboardKey.f2) {
-      final focused = _focusedItem();
-      final entry = focused?.entry;
-      if (entry != null) {
-        if (!_selectionMode) _startSelectionMode(entry);
-        unawaited(_renameSelectedEntry());
-        return true;
-      }
-      final folder = focused?.folder;
-      if (folder != null) {
-        unawaited(_renameFolder(folder));
-        return true;
-      }
-      return false;
-    }
-    if (key == LogicalKeyboardKey.keyA && keyboard.isControlPressed) return false;
-    return false;
   }
 
   // ---- keyboard focus model for the folder contents ----

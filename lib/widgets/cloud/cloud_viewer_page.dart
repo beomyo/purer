@@ -13,6 +13,7 @@ import 'package:purer/services/common/services.dart';
 import 'package:purer/services/media/cloud_client.dart';
 import 'package:purer/services/media/cloud_fetch_service.dart';
 import 'package:purer/theme/icons.dart';
+import 'package:purer/utils/desktop_shortcuts_config.dart';
 import 'package:purer/utils/platform_compat.dart';
 import 'package:purer/services/windows/windows_support.dart';
 import 'package:purer/widgets/common/action_mixins/feedback.dart';
@@ -165,98 +166,98 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
 
   void _installViewerDesktopKeys() {
     if (!isDesktopPlatform) return;
-    final scope =
-        DesktopKeyScope(
-            isCurrent: () => mounted && (_viewerRoute?.isCurrent ?? true),
-            onKey: _onViewerDesktopKey,
-          )
-          ..onBack = _viewerDesktopBack
-          ..onRefresh = null;
+    final scope = DesktopKeyScope(
+      isCurrent: () => mounted && (_viewerRoute?.isCurrent ?? true),
+      actions: const {
+        DesktopAction.viewerPrev,
+        DesktopAction.viewerNext,
+        DesktopAction.viewerFirst,
+        DesktopAction.viewerLast,
+        DesktopAction.viewerAutoFlip,
+        DesktopAction.viewerImmersive,
+        DesktopAction.viewerSave,
+        DesktopAction.viewerReveal,
+        DesktopAction.viewerCopyLink,
+        DesktopAction.viewerZoomIn,
+        DesktopAction.viewerZoomOut,
+        DesktopAction.viewerZoomFit,
+      },
+      onAction: _onViewerDesktopAction,
+    );
     scope.attach();
     _desktopScope = scope;
   }
 
-  bool _viewerDesktopBack() {
-    // Esc leaves immersive mode first, then a zoomed picture returns to fit,
-    // then the viewer itself (the root pops the route, which the PopScope
-    // below turns into the folder result)
-    if (_immersive) {
-      _toggleImmersive(false);
-      return true;
-    }
-    final zoomed = settings.cloudViewerLayoutMode == 'continuous' ? (_continuousKey.currentState?.isZoomed ?? false) : (_pageKeys[_indexNotifier.value]?.currentState?.isZoomed ?? false);
-    if (zoomed) {
-      _resetCurrentZoom();
-      return true;
-    }
-    return false;
-  }
-
-  bool _onViewerDesktopKey(KeyEvent event) {
-    if (event is! KeyDownEvent && event is! KeyRepeatEvent) return false;
+  bool _onViewerDesktopAction(DesktopAction action, KeyEvent event) {
     // a focused text field owns the keyboard; a focused button (after a click
     // or Tab) must not swallow the viewer's picture keys
     final focused = FocusManager.instance.primaryFocus;
     final focusContext = focused?.context;
     if (focusContext != null && focusContext.findAncestorWidgetOfExactType<EditableText>() != null) return false;
-    final keyboard = HardwareKeyboard.instance;
-    final key = event.logicalKey;
-    final ctrl = keyboard.isControlPressed;
-    if (ctrl || keyboard.isAltPressed) return false;
     final repeat = event is KeyRepeatEvent;
-    if (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowUp || key == LogicalKeyboardKey.pageUp) {
-      _stepImage(-1);
-      return true;
+    switch (action) {
+      case DesktopAction.back:
+        // the key's inner steps: leave immersive mode first, then a zoomed
+        // picture returns to fit, then the viewer itself (the root pops the
+        // route, which the PopScope below turns into the folder result)
+        if (_immersive) {
+          _toggleImmersive(false);
+          return true;
+        }
+        final zoomed = settings.cloudViewerLayoutMode == 'continuous' ? (_continuousKey.currentState?.isZoomed ?? false) : (_pageKeys[_indexNotifier.value]?.currentState?.isZoomed ?? false);
+        if (zoomed) {
+          _resetCurrentZoom();
+          return true;
+        }
+        return false;
+      case DesktopAction.viewerPrev:
+        if (!repeat) _stepImage(-1);
+        return true;
+      case DesktopAction.viewerNext:
+        if (!repeat) _stepImage(1);
+        return true;
+      case DesktopAction.viewerFirst:
+        if (!repeat) _goTo(0, animate: true);
+        return true;
+      case DesktopAction.viewerLast:
+        if (!repeat) _goTo(_entries.length - 1, animate: true);
+        return true;
+      case DesktopAction.viewerAutoFlip:
+        if (!repeat) _toggleAutoPageFlip();
+        return true;
+      case DesktopAction.viewerImmersive:
+        if (!repeat) _toggleImmersive(!_immersive);
+        return true;
+      case DesktopAction.viewerSave:
+        if (!repeat) {
+          final entry = _currentEntry;
+          if (entry != null) unawaited(_saveEntry(entry));
+        }
+        return true;
+      case DesktopAction.viewerReveal:
+        if (!repeat) {
+          final entry = _currentEntry;
+          if (entry != null) unawaited(_shareEntry(entry));
+        }
+        return true;
+      case DesktopAction.viewerCopyLink:
+        if (!repeat) {
+          final entry = _currentEntry;
+          if (entry != null) unawaited(_copyEntryLink(entry));
+        }
+        return true;
+      case DesktopAction.viewerZoomIn:
+        if (!repeat) _zoomCurrentBy(_wheelZoomStep);
+        return true;
+      case DesktopAction.viewerZoomOut:
+        if (!repeat) _zoomCurrentBy(1 / _wheelZoomStep);
+        return true;
+      case DesktopAction.viewerZoomFit:
+        if (!repeat) _resetCurrentZoom();
+        return true;
+      default:
+        return false;
     }
-    if (key == LogicalKeyboardKey.arrowRight || key == LogicalKeyboardKey.arrowDown || key == LogicalKeyboardKey.pageDown) {
-      _stepImage(1);
-      return true;
-    }
-    if (repeat) return false;
-    if (key == LogicalKeyboardKey.home) {
-      _goTo(0, animate: true);
-      return true;
-    }
-    if (key == LogicalKeyboardKey.end) {
-      _goTo(_entries.length - 1, animate: true);
-      return true;
-    }
-    if (key == LogicalKeyboardKey.space) {
-      _toggleAutoPageFlip();
-      return true;
-    }
-    if (key == LogicalKeyboardKey.keyI) {
-      _toggleImmersive(!_immersive);
-      return true;
-    }
-    if (key == LogicalKeyboardKey.keyS) {
-      final entry = _currentEntry;
-      if (entry != null) unawaited(_saveEntry(entry));
-      return true;
-    }
-    if (key == LogicalKeyboardKey.keyO) {
-      final entry = _currentEntry;
-      if (entry != null) unawaited(_shareEntry(entry));
-      return true;
-    }
-    if (key == LogicalKeyboardKey.keyC) {
-      final entry = _currentEntry;
-      if (entry != null) unawaited(_copyEntryLink(entry));
-      return true;
-    }
-    if (key == LogicalKeyboardKey.equal || key == LogicalKeyboardKey.add || key == LogicalKeyboardKey.numpadAdd) {
-      _zoomCurrentBy(_wheelZoomStep);
-      return true;
-    }
-    if (key == LogicalKeyboardKey.minus || key == LogicalKeyboardKey.numpadSubtract) {
-      _zoomCurrentBy(1 / _wheelZoomStep);
-      return true;
-    }
-    if (key == LogicalKeyboardKey.digit0 || key == LogicalKeyboardKey.numpad0) {
-      _resetCurrentZoom();
-      return true;
-    }
-    return false;
   }
 
   // Moves to the picture `delta` positions away (clamped to the album).
@@ -334,21 +335,21 @@ class _CloudViewerPageState extends State<CloudViewerPage> with FeedbackMixin {
       context: context,
       position: desktopMenuPosition(context, globalPosition),
       items: [
-        desktopMenuItem(value: 'save', leading: const Icon(Icons.download_outlined), label: l10n.cloudSaveToPhone, shortcut: 'S'),
-        desktopMenuItem(value: 'reveal', leading: const Icon(Icons.folder_open_outlined), label: l10n.cloudRevealInFolder, shortcut: 'O'),
-        desktopMenuItem(value: 'copy', leading: const Icon(Icons.link), label: l10n.cloudCopyLink, shortcut: 'C'),
+        desktopMenuItem(value: 'save', leading: const Icon(Icons.download_outlined), label: l10n.cloudSaveToPhone, shortcutAction: DesktopAction.viewerSave),
+        desktopMenuItem(value: 'reveal', leading: const Icon(Icons.folder_open_outlined), label: l10n.cloudRevealInFolder, shortcutAction: DesktopAction.viewerReveal),
+        desktopMenuItem(value: 'copy', leading: const Icon(Icons.link), label: l10n.cloudCopyLink, shortcutAction: DesktopAction.viewerCopyLink),
         const PopupMenuDivider(height: 8),
-        desktopMenuItem(value: 'zoomIn', leading: const Icon(Icons.zoom_in), label: l10n.cloudDesktopZoomIn, shortcut: '+'),
-        desktopMenuItem(value: 'zoomOut', leading: const Icon(Icons.zoom_out), label: l10n.cloudDesktopZoomOut, shortcut: '-'),
-        desktopMenuItem(value: 'fit', leading: const Icon(Icons.fit_screen_outlined), label: l10n.cloudDesktopZoomFit, shortcut: '0'),
+        desktopMenuItem(value: 'zoomIn', leading: const Icon(Icons.zoom_in), label: l10n.cloudDesktopZoomIn, shortcutAction: DesktopAction.viewerZoomIn),
+        desktopMenuItem(value: 'zoomOut', leading: const Icon(Icons.zoom_out), label: l10n.cloudDesktopZoomOut, shortcutAction: DesktopAction.viewerZoomOut),
+        desktopMenuItem(value: 'fit', leading: const Icon(Icons.fit_screen_outlined), label: l10n.cloudDesktopZoomFit, shortcutAction: DesktopAction.viewerZoomFit),
         const PopupMenuDivider(height: 8),
         desktopMenuItem(
           value: 'immersive',
           leading: Icon(_immersive ? Icons.fullscreen_exit : Icons.fullscreen),
           label: _immersive ? l10n.cloudDesktopExitImmersive : l10n.cloudViewerImmersive,
-          shortcut: 'I',
+          shortcutAction: DesktopAction.viewerImmersive,
         ),
-        desktopMenuItem(value: 'close', leading: const Icon(Icons.close), label: l10n.cloudDesktopClose, shortcut: 'Esc'),
+        desktopMenuItem(value: 'close', leading: const Icon(Icons.close), label: l10n.cloudDesktopClose, shortcutAction: DesktopAction.back),
       ],
     );
     if (!mounted || action == null) return;

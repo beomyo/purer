@@ -76,7 +76,8 @@ Dart 侧改动（集中在平台分支，不动业务逻辑）：
 | 右键菜单 | 长按/更多 | 右键条目/图片/视频弹出操作菜单（带快捷键提示） |
 | 看图翻页/缩放 | 滑动手势/双指 | ←→/PageUp/PageDown/Home/End/滚轮翻页，Space 自动翻页，Ctrl+滚轮 或 +/-/0 缩放 |
 | 视频播放控制 | 点按/滑动 | Space/K 播放、←→ 快退快进、↑↓/滚轮 音量、M 静音、[ ] 倍速、F 全屏、O 播放列表 |
-| 快捷操作总览 | — | F1 或 ?（`showDesktopShortcutsHelp`） |
+| 快捷操作总览 | — | F1（`showDesktopShortcutsHelp`，内容按当前绑定生成） |
+| 自定义快捷键 | — | 设置页「快捷键」→ `CloudShortcutsSettingsPage`：点一行录下新按键，冲突提示，单项/全部恢复默认 |
 
 ## 构建（Windows exe 在 Windows 本机构建；apk 在 WSL 构建）
 

@@ -252,6 +252,9 @@ class SettingKeys {
   static const cloudDiskCacheSizeMbKey = 'cloud_disk_cache_size_mb';
   // diagnostic operation log (network, thumbnails, scraping)
   static const cloudLogEnabledKey = 'cloud_log_enabled';
+  // user overrides of the desktop keyboard shortcuts: JSON map of
+  // actionId -> binding (`ctrl+alt+keyA`); absent actions use their default
+  static const desktopShortcutsKey = 'desktop_shortcuts';
 
   // legacy keys, kept to migrate existing configurations
   static const legacyCloudServersKey = 'webdav_servers';

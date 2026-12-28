@@ -573,6 +573,13 @@ mixin CloudSettings on SettingsAccess {
 
   set cloudLogEnabled(bool newValue) => set(SettingKeys.cloudLogEnabledKey, newValue);
 
+  // desktop keyboard shortcut overrides: the raw stored JSON (null until the
+  // user changes one). The resolved bindings live in
+  // `lib/utils/desktop_shortcuts_config.dart`, which reads this value.
+  String? get desktopShortcutsJson => getString(SettingKeys.desktopShortcutsKey);
+
+  set desktopShortcutsJson(String? newValue) => set(SettingKeys.desktopShortcutsKey, newValue);
+
   bool get cloudVideoDurationVisible => getBool(SettingKeys.cloudVideoDurationKey) ?? true;
 
   set cloudVideoDurationVisible(bool newValue) => set(SettingKeys.cloudVideoDurationKey, newValue);
