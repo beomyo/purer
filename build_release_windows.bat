@@ -40,8 +40,10 @@ if not defined SEVENZIP echo WARNING: 7z.exe not found; the media_kit Windows bu
 echo Flutter: %FLUTTER%
 if defined SEVENZIP echo 7-Zip:   %SEVENZIP%
 
-"%FLUTTER%" pub get || goto :error
-"%FLUTTER%" build windows --release -t lib/main_cloud.dart || goto :error
+REM flutter.bat is a batch file: without CALL, cmd transfers control to it and
+REM never returns, so the build below would silently never run.
+call "%FLUTTER%" pub get || goto :error
+call "%FLUTTER%" build windows --release -t lib/main_cloud.dart || goto :error
 
 echo.
 echo Bundle: build\windows\x64\runner\Release
